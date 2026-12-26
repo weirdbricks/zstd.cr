@@ -1,0 +1,879 @@
+module Zstd
+  class Decoder
+    LL_BASE = [0_i64, 1_i64, 2_i64, 3_i64, 4_i64, 5_i64, 6_i64, 7_i64,
+               8_i64, 9_i64, 10_i64, 11_i64, 12_i64, 13_i64, 14_i64, 15_i64,
+               16_i64, 18_i64, 20_i64, 22_i64, 24_i64, 28_i64, 32_i64, 40_i64,
+               48_i64, 64_i64, 128_i64, 256_i64, 512_i64, 1024_i64, 2048_i64,
+               4096_i64, 8192_i64, 16384_i64, 32768_i64, 65536_i64]
+    LL_BITS = [0, 0, 0, 0, 0, 0, 0, 0,
+               0, 0, 0, 0, 0, 0, 0, 0,
+               1, 1, 1, 1, 2, 2, 3, 3,
+               4, 6, 7, 8, 9, 10, 11, 12,
+               13, 14, 15, 16]
+    ML_BASE = [3_i64, 4_i64, 5_i64, 6_i64, 7_i64, 8_i64, 9_i64, 10_i64,
+               11_i64, 12_i64, 13_i64, 14_i64, 15_i64, 16_i64, 17_i64, 18_i64,
+               19_i64, 20_i64, 21_i64, 22_i64, 23_i64, 24_i64, 25_i64, 26_i64,
+               27_i64, 28_i64, 29_i64, 30_i64, 31_i64, 32_i64, 33_i64, 34_i64,
+               35_i64, 37_i64, 39_i64, 41_i64, 43_i64, 47_i64, 51_i64, 59_i64,
+               67_i64, 83_i64, 99_i64, 131_i64, 259_i64, 515_i64, 1027_i64,
+               2051_i64, 4099_i64, 8195_i64, 16387_i64, 32771_i64, 65539_i64]
+    ML_BITS = [0, 0, 0, 0, 0, 0, 0, 0,
+               0, 0, 0, 0, 0, 0, 0, 0,
+               0, 0, 0, 0, 0, 0, 0, 0,
+               0, 0, 0, 0, 0, 0, 0, 0,
+               1, 1, 1, 1, 2, 2, 3, 3,
+               4, 4, 5, 7, 8, 9, 10, 11,
+               12, 13, 14, 15, 16]
+
+    class FrameState
+      getter output : Array(UInt8)
+      getter block_max : UInt64
+      getter budget : UInt64?
+      getter fcs : UInt64?
+      getter window_size : UInt64
+      property huffman : Huffman::DecodeTable?
+      property ll_table : FSE::DecodeTable?
+      property of_table : FSE::DecodeTable?
+      property ml_table : FSE::DecodeTable?
+      property r1 : UInt64
+      property r2 : UInt64
+      property r3 : UInt64
+
+      def initialize(@block_max : UInt64, @budget : UInt64?,
+                     @fcs : UInt64?, @window_size : UInt64)
+        @output = Array(UInt8).new
+        @huffman = nil
+        @ll_table = nil
+        @of_table = nil
+        @ml_table = nil
+        @r1 = 1_u64
+        @r2 = 4_u64
+        @r3 = 8_u64
+        @block_start = 0
+      end
+
+      def start_block : Nil
+        @block_start = @output.size
+      end
+
+      def check_additional(additional : Int64) : Nil
+        new_frame_size = @output.size.to_i64 + additional
+        if frame_size = @fcs
+          if new_frame_size.to_u64 > frame_size
+            raise CorruptionError.new("decoded data exceeds frame content size")
+          end
+        end
+        if limit = @budget
+          if new_frame_size.to_u64 > limit
+            raise LimitError.new("decompressed size exceeds max_size")
+          end
+        end
+        if new_frame_size - @block_start.to_i64 > @block_max.to_i64
+          raise CorruptionError.new("block decompressed size exceeds block maximum")
+        end
+      end
+
+      def append_slice(bytes : Bytes) : Nil
+        check_additional(bytes.size.to_i64)
+        @output.concat(bytes)
+      end
+
+      def append_fill(byte : UInt8, count : Int32) : Nil
+        check_additional(count.to_i64)
+        count.times { @output << byte }
+      end
+
+      def append_match(offset : Int32, length : Int32) : Nil
+        check_additional(length.to_i64)
+        length.times do
+          @output << @output[@output.size - offset]
+        end
+      end
+    end
+
+    class SequenceContext
+      getter reader : BitReader
+      getter ll_table : FSE::DecodeTable
+      getter of_table : FSE::DecodeTable
+      getter ml_table : FSE::DecodeTable
+      getter literals : Bytes
+      getter frame_state : FrameState
+      property ll_state : Int32
+      property of_state : Int32
+      property ml_state : Int32
+      property lit_cursor : Int32
+      property r1 : UInt64
+      property r2 : UInt64
+      property r3 : UInt64
+
+      def initialize(@reader : BitReader, @ll_table : FSE::DecodeTable,
+                     @of_table : FSE::DecodeTable, @ml_table : FSE::DecodeTable,
+                     @literals : Bytes, @frame_state : FrameState,
+                     @ll_state : Int32, @of_state : Int32, @ml_state : Int32)
+        @lit_cursor = 0
+        @r1 = @frame_state.r1
+        @r2 = @frame_state.r2
+        @r3 = @frame_state.r3
+      end
+    end
+
+    getter max_size : Int32?
+    getter max_window_size : UInt64
+    getter? verify_checksum : Bool
+
+    @predefined_ll : FSE::DecodeTable?
+    @predefined_of : FSE::DecodeTable?
+    @predefined_ml : FSE::DecodeTable?
+
+    def initialize(@max_size : Int32? = nil,
+                   @max_window_size : UInt64 = DEFAULT_MAX_WINDOW_SIZE,
+                   @verify_checksum : Bool = true)
+      @predefined_ll = nil
+      @predefined_of = nil
+      @predefined_ml = nil
+    end
+
+    def decompress(data : Bytes) : Bytes
+      io = IO::Memory.new
+      decompress_to_io(data, io)
+      io.to_slice.dup
+    end
+
+    def decompress_to_io(data : Bytes, output : IO) : UInt64
+      if data.empty?
+        raise CorruptionError.new("empty zstd input")
+      end
+      pos = 0
+      total = 0_u64
+      data_size = data.size
+      while pos < data_size
+        if data_size - pos < 4
+          raise CorruptionError.new("truncated zstd frame magic")
+        end
+        magic = Zstd.read_u32_le(data, pos)
+        if magic == MAGIC
+          frame_output, next_pos = decode_frame(data, pos, total)
+          unless frame_output.empty?
+            output.write(frame_output.to_unsafe.to_slice(frame_output.size))
+          end
+          total += frame_output.size.to_u64
+          pos = next_pos
+        elsif FrameHeader.skippable_magic?(magic)
+          pos = skip_skippable_frame(data, pos)
+        else
+          raise CorruptionError.new("invalid zstd frame magic 0x#{magic.to_s(16)}")
+        end
+      end
+      total
+    end
+
+    private def skip_skippable_frame(data : Bytes, pos : Int32) : Int32
+      if data.size - pos < 8
+        raise CorruptionError.new("truncated skippable frame header")
+      end
+      skip_size = Zstd.read_u32_le(data, pos + 4).to_u64
+      available = (data.size - pos - 8).to_u64
+      if skip_size > available
+        raise CorruptionError.new("truncated skippable frame payload")
+      end
+      pos + 8 + skip_size.to_i32
+    end
+
+    private def frame_budget(total_before : UInt64) : UInt64?
+      limit = @max_size
+      return unless limit
+      if limit < 0
+        raise LimitError.new("max_size must not be negative")
+      end
+      max = limit.to_u64
+      if total_before > max
+        raise LimitError.new("decompressed size exceeds max_size #{limit}")
+      end
+      max - total_before
+    end
+
+    private def validate_frame_header(header : FrameHeader, total_before : UInt64) : {UInt64?, UInt64?}
+      window_size = header.window_size
+      if window_size > @max_window_size
+        raise LimitError.new("window size #{window_size} exceeds maximum #{@max_window_size}")
+      end
+      if did = header.dictionary_id
+        if did != 0
+          raise UnsupportedError.new("dictionary id #{did} is not supported")
+        end
+      end
+      budget = frame_budget(total_before)
+      fcs = header.frame_content_size
+      if fcs
+        if fcs > Int32::MAX.to_u64
+          raise LimitError.new("frame content size #{fcs} is too large")
+        end
+        if remaining = budget
+          if fcs > remaining
+            raise LimitError.new("frame content size #{fcs} exceeds max_size")
+          end
+        end
+      end
+      {budget, fcs}
+    end
+
+    private def decode_frame(data : Bytes, offset : Int32, total_before : UInt64) : {Array(UInt8), Int32}
+      header = FrameHeader.parse(data, offset)
+      pos = offset + header.header_size
+      budget, fcs = validate_frame_header(header, total_before)
+      window_size = header.window_size
+      max_block = MAX_BLOCK_SIZE.to_u64
+      block_max = window_size < max_block ? window_size : max_block
+      state = FrameState.new(block_max, budget, fcs, window_size)
+      pos = decode_frame_blocks(data, pos, state)
+      pos = decode_frame_checksum(data, pos, state, header)
+      validate_frame_size(state, fcs)
+      {state.output, pos}
+    end
+
+    private def decode_frame_blocks(data : Bytes, pos : Int32, state : FrameState) : Int32
+      loop do
+        if data.size - pos < 3
+          raise CorruptionError.new("truncated zstd block header")
+        end
+        block_header = Zstd.read_u24_le(data, pos)
+        pos += 3
+        last_block = (block_header & 1_u32) != 0
+        block_type = ((block_header >> 1) & 3_u32).to_u8
+        block_size = (block_header >> 3).to_u64
+        pos = decode_frame_block(data, pos, block_type, block_size, state)
+        return pos if last_block
+      end
+    end
+
+    private def decode_frame_block(data : Bytes, pos : Int32, block_type : UInt8,
+                                   block_size : UInt64, state : FrameState) : Int32
+      if block_size > state.block_max
+        raise CorruptionError.new("block size exceeds block maximum")
+      end
+      case block_type
+      when BlockType::RAW
+        decode_raw_block(data, pos, block_size, state)
+      when BlockType::RLE
+        decode_rle_block(data, pos, block_size, state)
+      when BlockType::COMPRESSED
+        decode_compressed_block_content(data, pos, block_size, state)
+      else
+        raise CorruptionError.new("reserved zstd block type")
+      end
+    end
+
+    private def decode_raw_block(data : Bytes, pos : Int32, block_size : UInt64,
+                                 state : FrameState) : Int32
+      if block_size > (data.size - pos).to_u64
+        raise CorruptionError.new("truncated raw block")
+      end
+      size = block_size.to_i32
+      state.start_block
+      state.append_slice(data[pos, size])
+      pos + size
+    end
+
+    private def decode_rle_block(data : Bytes, pos : Int32, block_size : UInt64,
+                                 state : FrameState) : Int32
+      if data.size - pos < 1
+        raise CorruptionError.new("truncated RLE block")
+      end
+      byte = data[pos]
+      size = block_size.to_i32
+      state.start_block
+      state.append_fill(byte, size)
+      pos + 1
+    end
+
+    private def decode_compressed_block_content(data : Bytes, pos : Int32,
+                                                block_size : UInt64,
+                                                state : FrameState) : Int32
+      if block_size > (data.size - pos).to_u64
+        raise CorruptionError.new("truncated compressed block")
+      end
+      size = block_size.to_i32
+      content = data[pos, size]
+      state.start_block
+      decode_compressed_block(content, state)
+      pos + size
+    end
+
+    private def decode_frame_checksum(data : Bytes, pos : Int32, state : FrameState,
+                                      header : FrameHeader) : Int32
+      return pos unless header.content_checksum?
+      if data.size - pos < 4
+        raise CorruptionError.new("truncated zstd content checksum")
+      end
+      expected_checksum = Zstd.read_u32_le(data, pos)
+      pos += 4
+      if @verify_checksum
+        frame_bytes = if state.output.empty?
+                        Bytes.empty
+                      else
+                        state.output.to_unsafe.to_slice(state.output.size)
+                      end
+        actual_checksum = (XXH64.digest(frame_bytes, 0_u64) & 0xFFFFFFFF_u64).to_u32
+        if actual_checksum != expected_checksum
+          raise CorruptionError.new("zstd content checksum mismatch")
+        end
+      end
+      pos
+    end
+
+    private def validate_frame_size(state : FrameState, fcs : UInt64?) : Nil
+      if expected_fcs = fcs
+        if state.output.size.to_u64 != expected_fcs
+          raise CorruptionError.new("decoded frame size does not match frame content size")
+        end
+      end
+    end
+
+    private def decode_compressed_block(content : Bytes, state : FrameState) : Nil
+      if content.empty?
+        raise CorruptionError.new("empty compressed block")
+      end
+      first_byte = content[0]
+      lit_type = first_byte & 3_u8
+      size_format = (first_byte >> 2) & 3_u8
+      literals, lit_section_size = decode_literals_section(content, lit_type, size_format, state)
+      seq_data = content[lit_section_size, content.size - lit_section_size]
+      decode_sequences(seq_data, literals, state)
+    end
+
+    private def decode_literals_section(content : Bytes, lit_type : UInt8,
+                                        size_format : UInt8,
+                                        state : FrameState) : {Bytes, Int32}
+      if lit_type <= 1_u8
+        decode_raw_rle_literals(content, lit_type, size_format, state)
+      else
+        decode_huffman_literals(content, lit_type, size_format, state)
+      end
+    end
+
+    private def raw_literals_header(content : Bytes, first_byte : UInt8,
+                                    size_format : UInt8) : {Int32, Int32}
+      case size_format
+      when 0_u8, 2_u8
+        {1, (first_byte >> 3).to_i32}
+      when 1_u8
+        if content.size < 2
+          raise CorruptionError.new("truncated literals header")
+        end
+        {2, (Zstd.read_u16_le(content, 0).to_u32 >> 4).to_i32}
+      else
+        if content.size < 3
+          raise CorruptionError.new("truncated literals header")
+        end
+        {3, (Zstd.read_u24_le(content, 0) >> 4).to_i32}
+      end
+    end
+
+    private def decode_raw_rle_literals(content : Bytes, lit_type : UInt8,
+                                        size_format : UInt8,
+                                        state : FrameState) : {Bytes, Int32}
+      lh_size, regen = raw_literals_header(content, content[0], size_format)
+      if regen.to_u64 > state.block_max
+        raise CorruptionError.new("literals size exceeds block maximum")
+      end
+      if lit_type == 0_u8
+        if lh_size.to_i64 + regen.to_i64 > content.size.to_i64
+          raise CorruptionError.new("truncated raw literals")
+        end
+        {content[lh_size, regen], lh_size + regen}
+      else
+        if lh_size >= content.size
+          raise CorruptionError.new("truncated RLE literals")
+        end
+        byte = content[lh_size]
+        literals = Bytes.new(regen) { byte }
+        {literals, lh_size + 1}
+      end
+    end
+
+    private def compressed_literals_header(content : Bytes, size_format : UInt8) : {Int32, Int32, Int32, Int32}
+      case size_format
+      when 0_u8, 1_u8
+        value = Zstd.read_u24_le(content, 0)
+        regen = ((value >> 4) & 0x3FF_u32).to_i32
+        comp_size = ((value >> 14) & 0x3FF_u32).to_i32
+        streams = size_format == 0_u8 ? 1 : 4
+        {3, regen, comp_size, streams}
+      when 2_u8
+        if content.size < 4
+          raise CorruptionError.new("truncated literals header")
+        end
+        value = Zstd.read_u32_le(content, 0)
+        regen = ((value >> 4) & 0x3FFF_u32).to_i32
+        comp_size = ((value >> 18) & 0x3FFF_u32).to_i32
+        {4, regen, comp_size, 4}
+      else
+        if content.size < 5
+          raise CorruptionError.new("truncated literals header")
+        end
+        value = Zstd.read_u32_le(content, 0).to_u64 | (content[4].to_u64 << 32)
+        regen = ((value >> 4) & 0x3FFFF_u64).to_i32
+        comp_size = ((value >> 22) & 0x3FFFF_u64).to_i32
+        {5, regen, comp_size, 4}
+      end
+    end
+
+    private def resolve_huffman_table(lit_type : UInt8, lit_content : Bytes,
+                                      state : FrameState) : {Huffman::DecodeTable, Bytes}
+      if lit_type == 2_u8
+        parsed, consumed = Huffman.read_table(lit_content)
+        if consumed <= 0 || consumed > lit_content.size
+          raise CorruptionError.new("invalid huffman table size")
+        end
+        state.huffman = parsed
+        {parsed, lit_content[consumed, lit_content.size - consumed]}
+      else
+        previous = state.huffman
+        if previous.nil?
+          raise CorruptionError.new("treeless literals without previous huffman table")
+        end
+        {previous, lit_content}
+      end
+    end
+
+    private def decode_huffman_literals(content : Bytes, lit_type : UInt8,
+                                        size_format : UInt8,
+                                        state : FrameState) : {Bytes, Int32}
+      if content.size < 3
+        raise CorruptionError.new("truncated literals header")
+      end
+      lh_size, regen, comp_size, nb_streams = compressed_literals_header(content, size_format)
+      if comp_size <= 0
+        raise CorruptionError.new("invalid compressed literals size")
+      end
+      if regen.to_u64 > state.block_max
+        raise CorruptionError.new("literals size exceeds block maximum")
+      end
+      if nb_streams == 4 && regen < 6
+        raise CorruptionError.new("too few literals for four streams")
+      end
+      if lh_size.to_i64 + comp_size.to_i64 > content.size.to_i64
+        raise CorruptionError.new("truncated compressed literals")
+      end
+      lit_content = content[lh_size, comp_size]
+      table, streams_data = resolve_huffman_table(lit_type, lit_content, state)
+      literals = decode_huffman_streams(table, streams_data, regen, nb_streams)
+      {literals, lh_size + comp_size}
+    end
+
+    private def decode_huffman_streams(table : Huffman::DecodeTable, streams_data : Bytes,
+                                       regen : Int32, nb_streams : Int32) : Bytes
+      if nb_streams == 1
+        decode_single_huffman_stream(table, streams_data, regen)
+      else
+        decode_four_huffman_streams(table, streams_data, regen)
+      end
+    end
+
+    private def decode_single_huffman_stream(table : Huffman::DecodeTable,
+                                             streams_data : Bytes, regen : Int32) : Bytes
+      decoded = table.decode_stream(streams_data, regen)
+      if decoded.size != regen
+        raise CorruptionError.new("huffman stream size mismatch")
+      end
+      decoded
+    end
+
+    private def huffman_stream_lengths(streams_data : Bytes) : {Int32, Int32, Int32, Int32}
+      if streams_data.size < 10
+        raise CorruptionError.new("truncated huffman jump table")
+      end
+      len1 = Zstd.read_u16_le(streams_data, 0).to_i32
+      len2 = Zstd.read_u16_le(streams_data, 2).to_i32
+      len3 = Zstd.read_u16_le(streams_data, 4).to_i32
+      remaining = streams_data.size - 6
+      if len1 < 1 || len2 < 1 || len3 < 1
+        raise CorruptionError.new("invalid huffman jump table")
+      end
+      total123 = len1.to_i64 + len2.to_i64 + len3.to_i64
+      if total123 > remaining.to_i64
+        raise CorruptionError.new("invalid huffman jump table")
+      end
+      len4 = remaining - total123.to_i32
+      if len4 < 1
+        raise CorruptionError.new("invalid huffman jump table")
+      end
+      {len1, len2, len3, len4}
+    end
+
+    private def decode_huffman_slice(table : Huffman::DecodeTable, data : Bytes,
+                                     offset : Int32, length : Int32,
+                                     expected : Int32) : Bytes
+      decoded = table.decode_stream(data[offset, length], expected)
+      if decoded.size != expected
+        raise CorruptionError.new("huffman stream size mismatch")
+      end
+      decoded
+    end
+
+    private def decode_four_huffman_streams(table : Huffman::DecodeTable,
+                                            streams_data : Bytes, regen : Int32) : Bytes
+      len1, len2, len3, len4 = huffman_stream_lengths(streams_data)
+      segment_size = (regen + 3) // 4
+      last_size = regen - 3 * segment_size
+      if last_size < 0
+        raise CorruptionError.new("invalid huffman stream sizes")
+      end
+      pos = 6
+      stream1 = decode_huffman_slice(table, streams_data, pos, len1, segment_size)
+      pos += len1
+      stream2 = decode_huffman_slice(table, streams_data, pos, len2, segment_size)
+      pos += len2
+      stream3 = decode_huffman_slice(table, streams_data, pos, len3, segment_size)
+      pos += len3
+      stream4 = decode_huffman_slice(table, streams_data, pos, len4, last_size)
+      io = IO::Memory.new(regen)
+      io.write(stream1)
+      io.write(stream2)
+      io.write(stream3)
+      io.write(stream4)
+      result = io.to_slice
+      if result.size != regen
+        raise CorruptionError.new("huffman stream size mismatch")
+      end
+      result.dup
+    end
+
+    private def parse_sequence_count(seq_data : Bytes) : {Int32, Int32}
+      first_byte = seq_data[0].to_i32
+      cursor = 1
+      if first_byte == 0
+        if cursor != seq_data.size
+          raise CorruptionError.new("extraneous data in empty sequences section")
+        end
+        return {0, cursor}
+      end
+      if first_byte < 128
+        {first_byte, cursor}
+      elsif first_byte < 255
+        if seq_data.size - cursor < 1
+          raise CorruptionError.new("truncated sequence count")
+        end
+        count = ((first_byte - 128) << 8) + seq_data[cursor].to_i32
+        {count, cursor + 1}
+      else
+        if seq_data.size - cursor < 2
+          raise CorruptionError.new("truncated sequence count")
+        end
+        count = seq_data[cursor].to_i32 + (seq_data[cursor + 1].to_i32 << 8) + 0x7F00
+        {count, cursor + 2}
+      end
+    end
+
+    private def parse_sequence_modes(seq_data : Bytes, cursor : Int32) : {UInt8, UInt8, UInt8, Int32}
+      if seq_data.size - cursor < 1
+        raise CorruptionError.new("missing sequence modes byte")
+      end
+      modes = seq_data[cursor]
+      if (modes & 3_u8) != 0
+        raise CorruptionError.new("reserved sequence mode bits set")
+      end
+      ll_mode = (modes >> 6) & 3_u8
+      of_mode = (modes >> 4) & 3_u8
+      ml_mode = (modes >> 2) & 3_u8
+      {ll_mode, of_mode, ml_mode, cursor + 1}
+    end
+
+    private def sequence_bitstream(seq_data : Bytes, cursor : Int32) : Bytes
+      if cursor >= seq_data.size
+        raise CorruptionError.new("missing sequence bitstream")
+      end
+      bitstream = seq_data[cursor, seq_data.size - cursor]
+      if bitstream[bitstream.size - 1] == 0_u8
+        raise CorruptionError.new("invalid sequence bitstream terminator")
+      end
+      bitstream
+    end
+
+    private def decode_sequences(seq_data : Bytes, literals : Bytes, state : FrameState) : Nil
+      if seq_data.empty?
+        raise CorruptionError.new("missing sequences section")
+      end
+      nb_seq, cursor = parse_sequence_count(seq_data)
+      if nb_seq == 0
+        state.append_slice(literals)
+        return
+      end
+      ll_mode, of_mode, ml_mode, cursor = parse_sequence_modes(seq_data, cursor)
+      ll_table, cursor = build_sequence_table(ll_mode, state.ll_table, :ll, seq_data, cursor)
+      of_table, cursor = build_sequence_table(of_mode, state.of_table, :of, seq_data, cursor)
+      ml_table, cursor = build_sequence_table(ml_mode, state.ml_table, :ml, seq_data, cursor)
+      state.ll_table = ll_table
+      state.of_table = of_table
+      state.ml_table = ml_table
+      bitstream = sequence_bitstream(seq_data, cursor)
+      reader = BitReader.new(bitstream)
+      ll_state = read_bits_checked(reader, ll_table.accuracy_log).to_i32
+      of_state = read_bits_checked(reader, of_table.accuracy_log).to_i32
+      ml_state = read_bits_checked(reader, ml_table.accuracy_log).to_i32
+      context = SequenceContext.new(reader, ll_table, of_table, ml_table,
+        literals, state, ll_state, of_state, ml_state)
+      nb_seq.times do |seq_index|
+        decode_one_sequence(context, seq_index == nb_seq - 1)
+      end
+      finish_sequences(context)
+    end
+
+    private def decode_one_sequence(context : SequenceContext, last : Bool) : Nil
+      ll_entry, of_entry, ml_entry = read_sequence_entries(context)
+      ll_len, ml_len, offset_value = read_sequence_lengths(context.reader, ll_entry, of_entry, ml_entry)
+      offset, r1, r2, r3 = resolve_offset(offset_value, ll_len == 0, context.r1, context.r2, context.r3)
+      context.r1 = r1
+      context.r2 = r2
+      context.r3 = r3
+      execute_sequence(context, ll_len, ml_len, offset)
+      unless last
+        context.ll_state = next_state(context.ll_table, ll_entry, context.reader, "literals length")
+        context.ml_state = next_state(context.ml_table, ml_entry, context.reader, "match length")
+        context.of_state = next_state(context.of_table, of_entry, context.reader, "offset")
+      end
+    end
+
+    private def read_sequence_entries(context : SequenceContext) : {FSE::Entry, FSE::Entry, FSE::Entry}
+      ll_entry = lookup_entry(context.ll_table, context.ll_state, "literals length")
+      of_entry = lookup_entry(context.of_table, context.of_state, "offset")
+      ml_entry = lookup_entry(context.ml_table, context.ml_state, "match length")
+      ll_symbol = ll_entry.symbol
+      ml_symbol = ml_entry.symbol
+      of_symbol = of_entry.symbol
+      if ll_symbol < 0 || ll_symbol >= LL_BASE.size
+        raise CorruptionError.new("invalid literals length code")
+      end
+      if ml_symbol < 0 || ml_symbol >= ML_BASE.size
+        raise CorruptionError.new("invalid match length code")
+      end
+      if of_symbol < 0 || of_symbol > 31
+        raise CorruptionError.new("invalid offset code")
+      end
+      {ll_entry, of_entry, ml_entry}
+    end
+
+    private def read_sequence_lengths(reader : BitReader, ll_entry : FSE::Entry,
+                                      of_entry : FSE::Entry,
+                                      ml_entry : FSE::Entry) : {Int64, Int64, UInt64}
+      of_symbol = of_entry.symbol
+      ll_symbol = ll_entry.symbol
+      ml_symbol = ml_entry.symbol
+      offset_extra = read_bits_checked(reader, of_symbol).to_u64
+      offset_value = (1_u64 << of_symbol) + offset_extra
+      ml_extra = read_bits_checked(reader, ML_BITS[ml_symbol]).to_i64
+      ll_extra = read_bits_checked(reader, LL_BITS[ll_symbol]).to_i64
+      ll_len = LL_BASE[ll_symbol] + ll_extra
+      ml_len = ML_BASE[ml_symbol] + ml_extra
+      {ll_len, ml_len, offset_value}
+    end
+
+    private def resolve_offset(offset_value : UInt64, ll_zero : Bool,
+                               r1 : UInt64, r2 : UInt64,
+                               r3 : UInt64) : {UInt64, UInt64, UInt64, UInt64}
+      if offset_value > 3
+        offset = offset_value - 3
+        return {offset, offset, r1, r2}
+      end
+      case offset_value
+      when 1_u64
+        ll_zero ? {r2, r2, r1, r3} : {r1, r1, r2, r3}
+      when 2_u64
+        ll_zero ? {r3, r3, r1, r2} : {r2, r2, r1, r3}
+      else
+        if ll_zero
+          if r1 == 0
+            raise CorruptionError.new("invalid repeat offset")
+          end
+          offset = r1 - 1
+          {offset, offset, r1, r2}
+        else
+          {r3, r3, r1, r2}
+        end
+      end
+    end
+
+    private def execute_sequence(context : SequenceContext, ll_len : Int64,
+                                 ml_len : Int64, offset : UInt64) : Nil
+      validate_offset(offset, context.frame_state)
+      if ll_len < 0 || context.lit_cursor.to_i64 + ll_len > context.literals.size.to_i64
+        raise CorruptionError.new("literals length exceeds literals buffer")
+      end
+      ll_count = ll_len.to_i32
+      if ll_count > 0
+        context.frame_state.append_slice(context.literals[context.lit_cursor, ll_count])
+        context.lit_cursor += ll_count
+      end
+      if offset > context.frame_state.output.size.to_u64
+        raise CorruptionError.new("match offset exceeds decoded data")
+      end
+      context.frame_state.append_match(offset.to_i32, ml_len.to_i32)
+    end
+
+    private def validate_offset(offset : UInt64, state : FrameState) : Nil
+      if offset == 0 || offset > Int32::MAX.to_u64 || offset > state.window_size
+        raise CorruptionError.new("invalid match offset #{offset}")
+      end
+    end
+
+    private def next_state(table : FSE::DecodeTable, entry : FSE::Entry,
+                           reader : BitReader, kind : String) : Int32
+      updated = entry.baseline + read_bits_checked(reader, entry.nb_bits).to_i32
+      if updated < 0 || updated >= table.entries.size
+        raise CorruptionError.new("invalid #{kind} FSE state transition")
+      end
+      updated
+    end
+
+    private def finish_sequences(context : SequenceContext) : Nil
+      reader = context.reader
+      if reader.bits_remaining != 0 || reader.overread?
+        raise CorruptionError.new("sequence bitstream not fully consumed")
+      end
+      remaining = context.literals.size - context.lit_cursor
+      if remaining > 0
+        context.frame_state.append_slice(context.literals[context.lit_cursor, remaining])
+      end
+      context.frame_state.r1 = context.r1
+      context.frame_state.r2 = context.r2
+      context.frame_state.r3 = context.r3
+    end
+
+    private def lookup_entry(table : FSE::DecodeTable, state : Int32, kind : String) : FSE::Entry
+      if state < 0 || state >= table.entries.size
+        raise CorruptionError.new("invalid #{kind} FSE state")
+      end
+      table[state]
+    end
+
+    private def read_bits_checked(reader : BitReader, count : Int32) : UInt32
+      if count < 0 || count > 31
+        raise CorruptionError.new("invalid bit count #{count}")
+      end
+      return 0_u32 if count == 0
+      value = reader.read_bits(count)
+      if reader.overread?
+        raise CorruptionError.new("sequence bitstream overread")
+      end
+      value
+    end
+
+    private def build_sequence_table(mode : UInt8, previous : FSE::DecodeTable?,
+                                     kind : Symbol, seq_data : Bytes,
+                                     cursor : Int32) : {FSE::DecodeTable, Int32}
+      max_symbol = max_symbol_for(kind)
+      max_accuracy_log = kind == :of ? 8 : 9
+      table, cursor = case mode
+                      when 0_u8
+                        {predefined_table(kind), cursor}
+                      when 1_u8
+                        build_rle_table(kind, max_symbol, seq_data, cursor)
+                      when 2_u8
+                        build_fse_table(kind, max_symbol, max_accuracy_log, seq_data, cursor)
+                      else
+                        {repeat_table(previous, kind), cursor}
+                      end
+      validate_table(table, max_symbol, max_accuracy_log, kind)
+      {table, cursor}
+    end
+
+    private def max_symbol_for(kind : Symbol) : Int32
+      case kind
+      when :ll then 35
+      when :of then 31
+      else          52
+      end
+    end
+
+    private def predefined_table(kind : Symbol) : FSE::DecodeTable
+      case kind
+      when :ll then predefined_ll_table
+      when :of then predefined_of_table
+      else          predefined_ml_table
+      end
+    end
+
+    private def build_rle_table(kind : Symbol, max_symbol : Int32,
+                                seq_data : Bytes, cursor : Int32) : {FSE::DecodeTable, Int32}
+      if cursor >= seq_data.size
+        raise CorruptionError.new("truncated RLE sequence table")
+      end
+      symbol = seq_data[cursor].to_i32
+      if symbol < 0 || symbol > max_symbol
+        raise CorruptionError.new("invalid #{kind} RLE symbol #{symbol}")
+      end
+      {FSE::DecodeTable.rle(symbol), cursor + 1}
+    end
+
+    private def build_fse_table(kind : Symbol, max_symbol : Int32, max_accuracy_log : Int32,
+                                seq_data : Bytes, cursor : Int32) : {FSE::DecodeTable, Int32}
+      if cursor >= seq_data.size
+        raise CorruptionError.new("truncated FSE sequence table")
+      end
+      slice = seq_data[cursor, seq_data.size - cursor]
+      table, consumed = FSE.read_table_description(slice, max_symbol, max_accuracy_log)
+      if consumed <= 0 || consumed > slice.size
+        raise CorruptionError.new("invalid #{kind} FSE table size")
+      end
+      {table, cursor + consumed}
+    end
+
+    private def repeat_table(previous : FSE::DecodeTable?, kind : Symbol) : FSE::DecodeTable
+      if previous.nil?
+        raise CorruptionError.new("repeat mode without previous #{kind} table")
+      end
+      previous
+    end
+
+    private def validate_table(table : FSE::DecodeTable, max_symbol : Int32,
+                               max_accuracy_log : Int32, kind : Symbol) : Nil
+      accuracy_log = table.accuracy_log
+      if accuracy_log < 0 || accuracy_log > max_accuracy_log
+        raise CorruptionError.new("invalid #{kind} FSE accuracy log #{accuracy_log}")
+      end
+      entries = table.entries
+      expected = 1 << accuracy_log
+      if entries.size != expected
+        raise CorruptionError.new("invalid #{kind} FSE table size")
+      end
+      entries.each do |entry|
+        if entry.symbol < 0 || entry.symbol > max_symbol
+          raise CorruptionError.new("invalid #{kind} FSE symbol #{entry.symbol}")
+        end
+        if entry.nb_bits < 0 || entry.nb_bits > accuracy_log
+          raise CorruptionError.new("invalid #{kind} FSE bit count")
+        end
+        if entry.baseline < 0 || entry.baseline >= expected
+          raise CorruptionError.new("invalid #{kind} FSE baseline")
+        end
+      end
+    end
+
+    private def predefined_ll_table : FSE::DecodeTable
+      existing = @predefined_ll
+      return existing if existing
+      table = FSE::DecodeTable.predefined_literals_length
+      validate_table(table, 35, 9, :ll)
+      @predefined_ll = table
+      table
+    end
+
+    private def predefined_of_table : FSE::DecodeTable
+      existing = @predefined_of
+      return existing if existing
+      table = FSE::DecodeTable.predefined_offset
+      validate_table(table, 31, 8, :of)
+      @predefined_of = table
+      table
+    end
+
+    private def predefined_ml_table : FSE::DecodeTable
+      existing = @predefined_ml
+      return existing if existing
+      table = FSE::DecodeTable.predefined_match_length
+      validate_table(table, 52, 9, :ml)
+      @predefined_ml = table
+      table
+    end
+  end
+end

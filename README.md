@@ -1,0 +1,219 @@
+# zstd.cr
+
+Native Zstandard (RFC 8878) compression and decompression in pure Crystal.
+The implementation is written from the public format specification and has no
+C bindings or runtime dependency on libzstd.
+
+## Highlights
+
+- Pure Crystal encoder and decoder for standard Zstandard frames.
+- Frame parsing and `frame_info` inspection, including skippable frames.
+- Raw, RLE, and compressed blocks.
+- Decoder supports raw, RLE, and Huffman-compressed literals, FSE sequence
+  decoding (predefined, RLE, FSE-compressed, and repeat table modes), repeat
+  offsets, frame content size checks, and xxHash64 content checksums.
+- Encoder emits standard frames with raw, RLE, and LZ77 compressed blocks
+  (raw, RLE, or Huffman-compressed literals plus LZ77 sequences encoded with
+  predefined FSE tables), with optional content checksum. Frames from the encoder are readable by the
+  reference `zstd` CLI.
+- `decompress_to_io` writes decoded output to any `IO` instead of returning a
+  single buffer.
+
+## Installation
+
+Add the shard to `shard.yml`:
+
+```yaml
+dependencies:
+  zstd:
+    github: weirdbricks/zstd.cr
+    version: ~> 0.1.0
+```
+
+Then run `shards install`.
+
+## Usage
+
+```crystal
+require "zstd"
+
+compressed = Zstd.compress("hello hello hello")
+original = Zstd.decompress(compressed)
+```
+
+Compress with an explicit level and checksum setting:
+
+```crystal
+data = File.read("input.bin").to_slice.dup
+compressed = Zstd.compress(data, level: 3, checksum: true)
+```
+
+Decompress with limits and checksum verification:
+
+```crystal
+original = Zstd.decompress(
+  compressed,
+  max_size: 16 * 1024 * 1024,
+  max_window_size: 8_u64 * 1024 * 1024,
+  verify_checksum: true)
+```
+
+Write decoded bytes directly to an `IO`:
+
+```crystal
+io = IO::Memory.new
+written = Zstd.decompress_to_io(compressed, io)
+```
+
+Inspect a frame header:
+
+```crystal
+info = Zstd.frame_info(compressed)
+info.window_size         # => UInt64
+info.dictionary_id       # => UInt32?
+info.frame_content_size  # => UInt64?
+info.single_segment?     # => Bool
+info.content_checksum?   # => Bool
+info.descriptor          # => UInt8
+info.header_size         # => Int32
+```
+
+Check for a skippable frame magic:
+
+```crystal
+Zstd.skippable_frame?(0x184D2A50_u32) # => true
+```
+
+Reusable encoder and decoder objects:
+
+```crystal
+encoder = Zstd::Encoder.new(level: 3, checksum: true)
+decoder = Zstd::Decoder.new(
+  max_size: 16 * 1024 * 1024,
+  max_window_size: 8_u64 * 1024 * 1024,
+  verify_checksum: true)
+
+compressed = encoder.compress(data)
+original = decoder.decompress(compressed)
+
+io = IO::Memory.new
+decoder.decompress_to_io(compressed, io)
+```
+
+Errors derive from `Zstd::Error`:
+
+- `CorruptionError` for malformed, truncated, or checksum-mismatched input,
+  including invalid magic and trailing garbage after a frame.
+- `UnsupportedError` for features that are not implemented, such as frames
+  declaring a nonzero dictionary id.
+- `LimitError` for `max_size` or `max_window_size` violations.
+
+```crystal
+begin
+  Zstd.decompress(compressed, max_size: 1024)
+rescue ex : Zstd::LimitError
+  # output would exceed the requested limit
+end
+```
+
+## Support matrix
+
+| Feature | Decoder | Encoder |
+| --- | --- | --- |
+| Standard frames (RFC 8878) | Yes | Yes |
+| Concatenated frames | Yes | n/a |
+| Skippable frames | Yes (skipped) | n/a |
+| Raw blocks | Yes | Yes |
+| RLE blocks | Yes | Yes |
+| Compressed blocks | Yes | Yes |
+| Raw literals | Yes | Yes |
+| RLE literals | Yes | Yes |
+| Huffman-compressed literals | Yes | Yes (direct tree headers, 1 or 4 streams) |
+| Sequences with FSE tables | Yes (predefined, RLE, compressed, repeat) | Yes (predefined tables) |
+| Repeat offsets | Yes | Not emitted |
+| Frame content size field | Parsed and checked | Emitted |
+| xxHash64 content checksum | Verified when enabled | Optional (`checksum: true` by default) |
+| Dictionaries / trained dictionaries | No | No |
+| Streaming input / streaming encoder | No | No |
+| `decompress_to_io` output streaming | Yes | n/a |
+
+Notes and limitations:
+
+- Dictionaries are not supported. A frame declaring a nonzero dictionary id
+  raises `Zstd::UnsupportedError`.
+- The encoder favours a small, clear implementation over ratio: it uses
+  predefined FSE tables for sequences and emits direct Huffman tree headers
+  only when the literal alphabet peaks at byte 128 or below (raw literals are
+  the fallback). Its output is a valid standard frame and decompresses with
+  libzstd/zstd CLI, but compressed sizes are typically larger than libzstd's,
+  especially at higher levels.
+- Levels select match-search effort; the default is `3`, and the spec suite
+  exercises `-5`, `0`, `1`, `3`, `9`, and `19`. Level tuning is not identical to
+  libzstd's level scale. Levels outside `-131072..22` raise `ArgumentError`
+  when constructing an encoder.
+- `max_size` defaults to `nil` (no output size limit) and `max_window_size`
+  defaults to 128 MiB. Pass explicit limits when decoding untrusted input.
+- The API operates on in-memory `Bytes`; only output can be streamed via
+  `decompress_to_io`.
+
+## CLI interoperability
+
+`Zstd.compress` produces standard frames that the reference `zstd` CLI
+can decompress, and `Zstd.decompress` decodes frames produced by the
+`zstd` CLI (including frames using compressed blocks, Huffman literals, and
+FSE sequences, and frames concatenated with skippable frames).
+
+Run the CLI interoperability specs with:
+
+```sh
+scripts/interop.sh
+```
+
+The script runs `crystal spec spec/interop_spec.cr`. If the `zstd` CLI is not
+installed it prints a warning and the CLI-dependent specs report as skipped.
+CI installs the `zstd` package before running specs.
+
+## Development
+
+```sh
+shards install
+just test          # build once, run specs in parallel
+just test-serial   # build once, run specs serially
+just lint          # ameba
+just format-check  # crystal tool format --check src spec bench
+just format        # crystal tool format src spec bench
+just bench         # crystal run bench/bench.cr --release
+scripts/interop.sh
+```
+
+Enable the tracked pre-commit hook with:
+
+```sh
+git config core.hooksPath .githooks
+```
+
+The hook checks for credential-shaped strings in staged lines, runs ameba, and
+typechecks the library plus every spec file and `bench/bench.cr` with
+`--warnings all --error-on-warnings`.
+
+## Testing
+
+Specs use the `weirdbricks/minitest.cr` fork of minitest with
+`describe`/`it`. Shared helpers in `spec/spec_helper.cr` include `bytes_of`,
+`random_bytes`, `zstd_cli`, `zstd_cli_compress`, and `zstd_cli_decompress`.
+
+- `spec/interop_spec.cr` cross-checks frames and checksum flags against the
+  `zstd` CLI in both directions, plus concatenated and skippable frames.
+  CLI-dependent tests skip when `zstd` is unavailable.
+- `spec/roundtrip_spec.cr` covers in-process roundtrips across sizes, patterns,
+  checksum flags, and levels, plus deterministic truncation/mutation and random
+  garbage resilience checks.
+- `spec/error_spec.cr` covers invalid magic, truncated prefixes, reserved
+  descriptor bits and block types, checksum mismatches, limits, dictionary ids,
+  and trailing garbage.
+- Module-level specs cover xxHash64, bitstreams, FSE, Huffman, frame headers,
+  decoder, and encoder internals.
+
+## License
+
+MIT. See `LICENSE`.

@@ -1,0 +1,25 @@
+name: zstd
+version: 0.1.0
+
+repository: weirdbricks/zstd.cr
+homepage: https://github.com/weirdbricks/zstd.cr
+
+description: |
+  Native Zstandard (RFC 8878) compression and decompression in pure Crystal.
+  No C bindings, no libzstd: frame parsing, FSE and Huffman entropy coding,
+  LZ77 match encoding, checksums, and streaming frame support.
+
+authors:
+  - zstd.cr Contributors
+
+crystal: ">= 1.10.0"
+
+license: MIT
+
+development_dependencies:
+  ameba:
+    github: crystal-ameba/ameba
+    version: 1.7.1
+  minitest:
+    github: weirdbricks/minitest.cr
+    tag: v1.8.2-weirdbricks.1

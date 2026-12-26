@@ -1,0 +1,131 @@
+# Agent guide for zstd.cr
+
+## What this project is
+
+`zstd.cr` is a native Zstandard (RFC 8878) compression and decompression
+library written in pure Crystal. It implements the frame format, entropy
+coding, LZ77 matching, and xxHash64 checksum from the public specification.
+
+Hard constraints:
+
+- Pure Crystal only. No C bindings, no `libzstd`, no vendored C implementation,
+  and no new runtime dependencies. `NOTICE` records the specification and
+  xxHash64 provenance.
+- RFC 8878 and the public zstd format description are the authority for wire
+  format details.
+- Public API lives in `src/zstd.cr`; keep signatures compatible with it
+  unless a task explicitly changes the API.
+- Library code targets Crystal `>= 1.10.0` (`shard.yml`). CI tests Crystal
+  `1.10.0` and `1.22.2`.
+
+## Architecture
+
+- `src/zstd.cr` is the public entry point and requires the files under
+  `src/zstd/`.
+- `src/zstd.cr` public module API: `compress`, `decompress`,
+  `decompress_to_io`, `frame_info`, `skippable_frame?`, `VERSION`.
+- `src/zstd/errors.cr` error hierarchy: `Error`, `CorruptionError`,
+  `UnsupportedError`, `LimitError`.
+- `src/zstd/constants.cr` magic values, block size and default limits.
+- `src/zstd/binary.cr` little-endian integer readers/writers.
+- `src/zstd/frame_header.cr` frame header parser and skippable magic
+  check.
+- `src/zstd/xxhash64.cr` xxHash64 implementation used for frame
+  checksums (low 32 bits of XXH64, little-endian).
+- `src/zstd/bitstream.cr` forward and backward bitstream helpers.
+- `src/zstd/fse.cr` finite-state entropy table decoding and predefined
+  table construction; the encoder implements predefined-table state encoding.
+- `src/zstd/huffman.cr` Huffman table decoding, literal decoding, and
+  direct-tree length-limited encoding.
+- `src/zstd/decoder.cr` frame/block decoding, literals and sequences,
+  repeat offsets, checksum and limit enforcement, `decompress_to_io`.
+- `src/zstd/encoder.cr` frame/block encoding, LZ77 match finder,
+  sequence emission, raw/RLE/compressed block selection.
+- `spec/spec_helper.cr` minitest setup and helpers (`bytes_of`,
+  `random_bytes`, `zstd_cli`, `zstd_cli_compress`, `zstd_cli_decompress`).
+- `spec/interop_spec.cr`, `spec/roundtrip_spec.cr`, `spec/error_spec.cr`
+  integration, roundtrip/fuzz, and error specs.
+- `bench/bench.cr` release benchmark (stdlib only, no minitest).
+- `scripts/interop.sh` runs the CLI interoperability specs.
+
+## Build, test, lint
+
+```sh
+shards install
+just test            # build once, run specs with --parallel 4
+just test-serial     # build once, run specs serially
+just lint            # ameba
+just format          # crystal tool format src spec bench
+just format-check    # crystal tool format --check src spec bench
+just bench           # crystal run bench/bench.cr --release
+scripts/interop.sh   # crystal spec spec/interop_spec.cr
+```
+
+`crystal spec` also works directly. CI installs the `zstd` CLI on Alpine so
+interop tests run there.
+
+## Pre-commit hook
+
+Enable with `git config core.hooksPath .githooks`. The hook runs on staged
+changes touching `.cr`, `shard.yml`, `shard.lock`, or `.ameba.yml`:
+
+- scans staged added lines for credential patterns;
+- runs `ameba --no-color` and requires it to be clean;
+- typechecks `src/zstd.cr`, `spec/spec_helper.cr`, every
+  `spec/*_spec.cr`, and `bench/bench.cr` with
+  `crystal build --no-codegen --warnings all --exclude-warnings lib
+  --error-on-warnings`. Warnings are errors, so keep builds warning-free.
+
+Formatting is enforced separately with `just format-check`.
+
+## Minitest rules (weirdbricks/minitest.cr fork)
+
+- Use `describe "..." do` and `it "..." do`; every `it` needs a unique name
+  within its describe class, and describe names must be unique across the
+  suite because they become top-level classes.
+- Spec files `require "./spec_helper"`. Assertions (`assert_equal`, `assert`,
+  `refute`, `assert_nil`, `assert_raises`, `skip`, `flunk`) are minitest
+  methods on the test class, not top-level functions.
+- Tests cannot close over local variables defined in the `describe` body.
+  Put setup and loops inside each `it`, or define helper methods on a module
+  included into `Minitest::Spec`. Loops inside an `it` are fine.
+- Use `assert_raises(SomeError) { ... }`, not Crystal spec's `expect_raises`.
+  `assert_equal expected, actual, "message"`.
+- Tests run in parallel (`--parallel 4`), so keep state per-test and avoid
+  shared mutable globals. Use deterministic seeds for random data.
+- CLI-dependent specs must `skip "zstd CLI not installed" unless zstd_cli` and
+  use the helper methods rather than invoking the CLI directly.
+- `skip` raises, and `assert_raises` returns the caught exception.
+
+## Format gotchas
+
+- FSE and Huffman bitstreams are read backwards from the end of their payload;
+  the end marker/sentinel bit is part of the stream layout. Encoders build
+  backward streams in reverse.
+- Literals section and sequences section ordering inside a compressed block:
+  literals first, then sequences; section sizes are encoded in compact forms.
+- Repeat offsets have three history slots (including the special rules for
+  literal length 0 and offset values 1..3); offset values 1..3 encode
+  repeat-offset selections rather than literal distances.
+- Blocks are at most 128 KiB (`MAX_BLOCK_SIZE`); frame window size comes from
+  the window descriptor unless single-segment, where it is the frame content
+  size. Decoder must enforce `max_window_size`, `max_size`, frame content size
+  consistency, and checksum verification (`verify_checksum`).
+- Checksums are the low 32 bits of XXH64 over the decoded frame content,
+  stored little-endian. Encoder checksum flag controls emission; decoder
+  must skip verification only when `verify_checksum: false`.
+- Skippable frames (`0x184D2A50`..`0x184D2A5F`) carry a 4-byte little-endian
+  payload size and are skipped; concatenated standard frames decode in order.
+- Nonzero dictionary ids are unsupported and must raise `UnsupportedError`;
+  trailing garbage after a frame and truncated input raise
+  `CorruptionError`.
+- Encoder output must be standard frames decodable by the `zstd` CLI; keep
+  raw, RLE, and compressed block support, raw/RLE/Huffman literals, and
+  predefined FSE tables.
+
+## Release process
+
+Tags must be `v<version>` matching `version:` in `shard.yml` exactly; the
+release workflow checks `GITHUB_REF_NAME = v${version}` before creating or
+updating the GitHub release. Bump the version in `shard.yml`, update docs if
+needed, land on the default branch, then push the matching tag.

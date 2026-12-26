@@ -1,0 +1,7 @@
+zstd.cr implements the Zstandard frame format from RFC 8878 and the
+public zstd compression format description.
+
+The xxHash64 implementation follows the public xxHash algorithm by Yann
+Collet (BSD 2-Clause).
+
+No code from libzstd is linked or vendored.

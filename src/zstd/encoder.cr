@@ -1,0 +1,532 @@
+module Zstd
+  class Encoder
+    getter level : Int32
+    getter? checksum : Bool
+
+    HASH_LOG             = 16
+    HASH_SIZE            = 1 << HASH_LOG
+    SINGLE_SEGMENT_LIMIT = 8_u64 * 1024_u64 * 1024_u64
+    MAX_OFFSET           = 8 * 1024 * 1024
+    MAX_MATCH_LENGTH     = 131_074
+
+    LL_BASE = [
+      0, 1, 2, 3, 4, 5, 6, 7,
+      8, 9, 10, 11, 12, 13, 14, 15,
+      16, 18, 20, 22, 24, 28, 32, 40,
+      48, 64, 128, 256, 512, 1024, 2048, 4096,
+      8192, 16384, 32768, 65536,
+    ] of Int32
+
+    LL_BITS = [
+      0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0,
+      1, 1, 1, 1, 2, 2, 3, 3,
+      4, 6, 7, 8, 9, 10, 11, 12,
+      13, 14, 15, 16,
+    ] of Int32
+
+    ML_BASE = [
+      3, 4, 5, 6, 7, 8, 9, 10,
+      11, 12, 13, 14, 15, 16, 17, 18,
+      19, 20, 21, 22, 23, 24, 25, 26,
+      27, 28, 29, 30, 31, 32, 33, 34,
+      35, 37, 39, 41, 43, 47, 51, 59,
+      67, 83, 99, 131, 259, 515, 1027, 2051,
+      4099, 8195, 16387, 32771, 65539,
+    ] of Int32
+
+    ML_BITS = [
+      0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0,
+      1, 1, 1, 1, 2, 2, 3, 3,
+      4, 4, 5, 7, 8, 9, 10, 11,
+      12, 13, 14, 15, 16,
+    ] of Int32
+
+    private struct Sequence
+      getter literals_length : Int32
+      getter offset : Int32
+      getter match_length : Int32
+
+      def initialize(@literals_length : Int32, @offset : Int32, @match_length : Int32)
+      end
+    end
+
+    private class FSECodec
+      getter accuracy_log : Int32
+
+      def initialize(@table : FSE::DecodeTable)
+        @accuracy_log = @table.accuracy_log
+        max_symbol = 0
+        @table.entries.each do |entry|
+          max_symbol = entry.symbol if entry.symbol > max_symbol
+        end
+        @states_by_symbol = Array(Array(Int32)).new(max_symbol + 1) { |_| [] of Int32 }
+        @table.entries.each_with_index do |entry, index|
+          @states_by_symbol[entry.symbol] << index
+        end
+      end
+
+      def encode(codes : Array(Int32)) : {Int32, Array({Int32, Int32})}
+        n = codes.size
+        raise Error.new("cannot encode empty symbol stream") if n == 0
+        states = states_for(codes[n - 1])
+        s_next = states[0]
+        updates = Array({Int32, Int32}).new(n - 1, {0, 0})
+        i = n - 2
+        while i >= 0
+          candidate_states = states_for(codes[i])
+          found_state = -1
+          found_value = 0
+          found_bits = 0
+          candidate_states.each do |state|
+            entry = @table[state]
+            bits = entry.nb_bits
+            baseline = entry.baseline
+            if s_next >= baseline && s_next < baseline + (1 << bits)
+              found_state = state
+              found_value = s_next - baseline
+              found_bits = bits
+              break
+            end
+          end
+          if found_state < 0
+            raise Error.new("failed to find FSE predecessor state")
+          end
+          updates[i] = {found_value, found_bits}
+          s_next = found_state
+          i -= 1
+        end
+        {s_next, updates}
+      end
+
+      private def states_for(symbol : Int32) : Array(Int32)
+        if symbol < 0 || symbol >= @states_by_symbol.size
+          raise Error.new("symbol #{symbol} outside FSE table")
+        end
+        states = @states_by_symbol[symbol]
+        if states.empty?
+          raise Error.new("symbol #{symbol} absent from FSE table")
+        end
+        states
+      end
+    end
+
+    def initialize(@level : Int32 = DEFAULT_LEVEL, @checksum : Bool = true)
+      if @level < MIN_LEVEL || @level > MAX_LEVEL
+        raise ArgumentError.new("invalid zstd compression level #{@level}")
+      end
+    end
+
+    def compress(data : String) : Bytes
+      compress(data.to_slice)
+    end
+
+    def compress(data : Bytes) : Bytes
+      io = IO::Memory.new
+      write_frame_header(io, data.size)
+      write_blocks(io, data)
+      if @checksum
+        write_u32_le_value(io, (XXH64.digest(data) & 0xFFFF_FFFF_u64).to_u32)
+      end
+      io.to_slice.dup
+    end
+
+    private def write_frame_header(io : IO, length : Int32) : Nil
+      write_u32_le_value(io, MAGIC)
+      size = length.to_u64
+      single_segment = size <= SINGLE_SEGMENT_LIMIT
+      fcs_flag = if size <= 255_u64
+                   0_u8
+                 elsif size <= 65_791_u64
+                   1_u8
+                 elsif size <= 0xFFFF_FFFF_u64
+                   2_u8
+                 else
+                   3_u8
+                 end
+      descriptor = ((fcs_flag.to_u32 << 6) |
+                    (single_segment ? 0x20_u32 : 0_u32) |
+                    (@checksum ? 0x04_u32 : 0_u32)).to_u8
+      io.write_byte(descriptor)
+      io.write_byte(0x68_u8) unless single_segment
+      case fcs_flag
+      when 0_u8
+        io.write_byte(size.to_u8)
+      when 1_u8
+        write_u16_le_value(io, (size - 256_u64).to_u16)
+      when 2_u8
+        write_u32_le_value(io, size.to_u32)
+      else
+        write_u64_le_value(io, size)
+      end
+    end
+
+    private def write_blocks(io : IO, data : Bytes) : Nil
+      if data.empty?
+        write_block_header(io, true, BlockType::RAW, 0)
+        return
+      end
+      offset = 0
+      while offset < data.size
+        chunk_size = Math.min(MAX_BLOCK_SIZE, data.size - offset)
+        chunk = data[offset, chunk_size]
+        write_chunk(io, chunk, offset + chunk_size >= data.size)
+        offset += chunk_size
+      end
+    end
+
+    private def write_u16_le_value(io : IO, value : UInt16) : Nil
+      io.write_byte((value & 0xFF_u16).to_u8)
+      io.write_byte(((value >> 8) & 0xFF_u16).to_u8)
+    end
+
+    private def write_u24_le_value(io : IO, value : UInt32) : Nil
+      io.write_byte((value & 0xFF_u32).to_u8)
+      io.write_byte(((value >> 8) & 0xFF_u32).to_u8)
+      io.write_byte(((value >> 16) & 0xFF_u32).to_u8)
+    end
+
+    private def write_u32_le_value(io : IO, value : UInt32) : Nil
+      io.write_byte((value & 0xFF_u32).to_u8)
+      io.write_byte(((value >> 8) & 0xFF_u32).to_u8)
+      io.write_byte(((value >> 16) & 0xFF_u32).to_u8)
+      io.write_byte(((value >> 24) & 0xFF_u32).to_u8)
+    end
+
+    private def write_u64_le_value(io : IO, value : UInt64) : Nil
+      write_u32_le_value(io, (value & 0xFFFF_FFFF_u64).to_u32)
+      write_u32_le_value(io, ((value >> 32) & 0xFFFF_FFFF_u64).to_u32)
+    end
+
+    private def write_chunk(io : IO, chunk : Bytes, last : Bool) : Nil
+      if all_same_byte?(chunk)
+        write_block_header(io, last, BlockType::RLE, chunk.size)
+        io.write_byte(chunk[0])
+        return
+      end
+      compressed = encode_compressed_block(chunk)
+      if compressed
+        if compressed.size < chunk.size
+          write_block_header(io, last, BlockType::COMPRESSED, compressed.size)
+          io.write(compressed)
+          return
+        end
+      end
+      write_block_header(io, last, BlockType::RAW, chunk.size)
+      io.write(chunk)
+    end
+
+    private def write_block_header(io : IO, last : Bool, block_type : UInt8, size : Int32) : Nil
+      value = (last ? 1_u32 : 0_u32) |
+              (block_type.to_u32 << 1) |
+              (size.to_u32 << 3)
+      write_u24_le_value(io, value)
+    end
+
+    private def all_same_byte?(chunk : Bytes) : Bool
+      first = chunk[0]
+      i = 1
+      while i < chunk.size
+        return false if chunk[i] != first
+        i += 1
+      end
+      true
+    end
+
+    private def chain_depth : Int32
+      if @level <= 1
+        4
+      elsif @level <= 3
+        16
+      elsif @level <= 8
+        32
+      else
+        64
+      end
+    end
+
+    private def encode_compressed_block(chunk : Bytes) : Bytes?
+      len = chunk.size
+      literals = IO::Memory.new
+      sequences = [] of Sequence
+      head = Array(Int32).new(HASH_SIZE, -1)
+      prev = Array(Int32).new(len, -1)
+      depth = chain_depth
+      anchor = 0
+      pos = 0
+      while pos + 2 < len
+        candidate, match_len = find_match(chunk, pos, head, prev, depth)
+        if candidate >= 0 && match_len >= 3
+          lit_len = pos - anchor
+          literals.write(chunk[anchor, lit_len]) if lit_len > 0
+          sequences << Sequence.new(lit_len, pos - candidate, match_len)
+          insert_end = pos + match_len
+          i = pos
+          while i < insert_end
+            insert_position(chunk, i, head, prev)
+            i += 1
+          end
+          pos = insert_end
+          anchor = pos
+        else
+          insert_position(chunk, pos, head, prev)
+          pos += 1
+        end
+      end
+      return if sequences.empty?
+      if anchor < len
+        literals.write(chunk[anchor, len - anchor])
+      end
+      build_compressed_block(literals.to_slice, sequences)
+    end
+
+    private def insert_position(chunk : Bytes, pos : Int32,
+                                head : Array(Int32), prev : Array(Int32)) : Nil
+      return if pos + 2 >= chunk.size
+      h = hash3(chunk, pos)
+      prev[pos] = head[h]
+      head[h] = pos
+    end
+
+    private def find_match(chunk : Bytes, pos : Int32, head : Array(Int32),
+                           prev : Array(Int32), depth : Int32) : {Int32, Int32}
+      h = hash3(chunk, pos)
+      candidate = head[h]
+      best_pos = -1
+      best_len = 2
+      max_len = Math.min(chunk.size - pos, MAX_MATCH_LENGTH)
+      steps = 0
+      while candidate >= 0 && steps < depth
+        offset = pos - candidate
+        if offset > 0 && offset <= MAX_OFFSET
+          if chunk[candidate] == chunk[pos] &&
+             chunk[candidate + 1] == chunk[pos + 1] &&
+             chunk[candidate + 2] == chunk[pos + 2]
+            len = 3
+            while len < max_len && chunk[candidate + len] == chunk[pos + len]
+              len += 1
+            end
+            if len > best_len
+              best_len = len
+              best_pos = candidate
+              break if best_len >= max_len
+            end
+          end
+        end
+        candidate = prev[candidate]
+        steps += 1
+      end
+      {best_pos, best_len}
+    end
+
+    private def hash3(chunk : Bytes, pos : Int32) : Int32
+      key = chunk[pos].to_u32 | (chunk[pos + 1].to_u32 << 8) | (chunk[pos + 2].to_u32 << 16)
+      ((key &* 0x9E3779B1_u32) >> (32 - HASH_LOG)).to_i32
+    end
+
+    private def ll_code_for(length : Int32) : {Int32, Int32, Int32}
+      code = LL_BASE.size - 1
+      while code > 0 && length < LL_BASE[code]
+        code -= 1
+      end
+      bits = LL_BITS[code]
+      {code, bits, length - LL_BASE[code]}
+    end
+
+    private def ml_code_for(length : Int32) : {Int32, Int32, Int32}
+      code = ML_BASE.size - 1
+      while code > 0 && length < ML_BASE[code]
+        code -= 1
+      end
+      bits = ML_BITS[code]
+      {code, bits, length - ML_BASE[code]}
+    end
+
+    private def of_code_for(offset : Int32) : {Int32, Int32, Int32}
+      offset_value = offset + 3
+      code = offset_value.bit_length - 1
+      {code, code, offset_value - (1 << code)}
+    end
+
+    private def build_compressed_block(literals : Bytes, sequences : Array(Sequence)) : Bytes?
+      n = sequences.size
+      return if n == 0
+      ll_codes = Array(Int32).new(n)
+      of_codes = Array(Int32).new(n)
+      ml_codes = Array(Int32).new(n)
+      ll_extras = Array({Int32, Int32}).new(n)
+      of_extras = Array({Int32, Int32}).new(n)
+      ml_extras = Array({Int32, Int32}).new(n)
+      sequences.each do |seq|
+        ll_code, ll_bits, ll_extra = ll_code_for(seq.literals_length)
+        ml_code, ml_bits, ml_extra = ml_code_for(seq.match_length)
+        of_code, of_bits, of_extra = of_code_for(seq.offset)
+        ll_codes << ll_code
+        ll_extras << {ll_extra, ll_bits}
+        ml_codes << ml_code
+        ml_extras << {ml_extra, ml_bits}
+        of_codes << of_code
+        of_extras << {of_extra, of_bits}
+      end
+      ll_codec = FSECodec.new(FSE::DecodeTable.predefined_literals_length)
+      ml_codec = FSECodec.new(FSE::DecodeTable.predefined_match_length)
+      of_codec = FSECodec.new(FSE::DecodeTable.predefined_offset)
+      ll_state, ll_updates = ll_codec.encode(ll_codes)
+      ml_state, ml_updates = ml_codec.encode(ml_codes)
+      of_state, of_updates = of_codec.encode(of_codes)
+      ops = [] of {UInt64, Int32}
+      ops << {ll_state.to_u64, ll_codec.accuracy_log}
+      ops << {of_state.to_u64, of_codec.accuracy_log}
+      ops << {ml_state.to_u64, ml_codec.accuracy_log}
+      i = 0
+      while i < n
+        ll_extra, ll_bits = ll_extras[i]
+        ml_extra, ml_bits = ml_extras[i]
+        of_extra, of_bits = of_extras[i]
+        ops << {of_extra.to_u64, of_bits} if of_bits > 0
+        ops << {ml_extra.to_u64, ml_bits} if ml_bits > 0
+        ops << {ll_extra.to_u64, ll_bits} if ll_bits > 0
+        if i < n - 1
+          ll_value, ll_update_bits = ll_updates[i]
+          ml_value, ml_update_bits = ml_updates[i]
+          of_value, of_update_bits = of_updates[i]
+          ops << {ll_value.to_u64, ll_update_bits} if ll_update_bits > 0
+          ops << {ml_value.to_u64, ml_update_bits} if ml_update_bits > 0
+          ops << {of_value.to_u64, of_update_bits} if of_update_bits > 0
+        end
+        i += 1
+      end
+      writer = BitWriter.new
+      j = ops.size - 1
+      while j >= 0
+        value, bits = ops[j]
+        writer.write_bits(value, bits) if bits > 0
+        j -= 1
+      end
+      bitstream = writer.finish
+      io = IO::Memory.new
+      write_best_literals_section(io, literals)
+      write_sequences_header(io, n)
+      io.write_byte(0_u8)
+      io.write(bitstream)
+      io.to_slice.dup
+    end
+
+    private def write_best_literals_section(io : IO, literals : Bytes) : Nil
+      best = raw_literals_section(literals)
+      if rle = rle_literals_section(literals)
+        best = rle if rle.size < best.size
+      end
+      if huffman = huffman_literals_section(literals)
+        best = huffman if huffman.size < best.size
+      end
+      io.write(best)
+    end
+
+    private def raw_literals_section(literals : Bytes) : Bytes
+      io = IO::Memory.new
+      write_raw_rle_literals_header(io, 0_u8, literals.size)
+      io.write(literals) unless literals.empty?
+      io.to_slice.dup
+    end
+
+    private def rle_literals_section(literals : Bytes) : Bytes?
+      return if literals.empty?
+      first = literals[0]
+      i = 1
+      while i < literals.size
+        return if literals[i] != first
+        i += 1
+      end
+      io = IO::Memory.new
+      write_raw_rle_literals_header(io, 1_u8, literals.size)
+      io.write_byte(first)
+      io.to_slice.dup
+    end
+
+    private def write_raw_rle_literals_header(io : IO, block_type : UInt8,
+                                              regen : Int32) : Nil
+      if regen <= 31
+        io.write_byte(((regen << 3).to_u8) | block_type)
+      elsif regen <= 4095
+        b0 = block_type | (1_u8 << 2) | (((regen & 0x0F) << 4).to_u8)
+        b1 = ((regen >> 4) & 0xFF).to_u8
+        io.write_byte(b0)
+        io.write_byte(b1)
+      else
+        b0 = block_type | (3_u8 << 2) | (((regen & 0x0F) << 4).to_u8)
+        b1 = ((regen >> 4) & 0xFF).to_u8
+        b2 = ((regen >> 12) & 0xFF).to_u8
+        io.write_byte(b0)
+        io.write_byte(b1)
+        io.write_byte(b2)
+      end
+    end
+
+    private def huffman_literals_section(literals : Bytes) : Bytes?
+      table = Huffman::EncodeTable.build(literals)
+      return unless table
+      tree = table.tree_description
+      regen = literals.size
+      if regen <= 1023
+        stream = table.encode_stream(literals)
+        comp = tree.size + stream.size
+        return if comp > 1023
+        value = 2_u32 | (regen.to_u32 << 4) | (comp.to_u32 << 14)
+        io = IO::Memory.new
+        write_u24_le_value(io, value)
+        io.write(tree)
+        io.write(stream)
+        io.to_slice.dup
+      else
+        segment = (regen + 3) // 4
+        last_segment = regen - 3 * segment
+        streams = [
+          table.encode_stream(literals[0, segment]),
+          table.encode_stream(literals[segment, segment]),
+          table.encode_stream(literals[2 * segment, segment]),
+          table.encode_stream(literals[3 * segment, last_segment]),
+        ]
+        return if streams.any? { |stream| stream.size > 0xFFFF }
+        comp = tree.size + 6 + streams.sum(&.size)
+        if regen <= 16383 && comp <= 16383
+          value = 2_u32 | (2_u32 << 2) | (regen.to_u32 << 4) | (comp.to_u32 << 18)
+          io = IO::Memory.new
+          write_u32_le_value(io, value)
+          write_four_stream_literals(io, tree, streams)
+        elsif regen <= 262143 && comp <= 262143
+          value = 2_u64 | (3_u64 << 2) | (regen.to_u64 << 4) | (comp.to_u64 << 22)
+          io = IO::Memory.new
+          write_u32_le_value(io, (value & 0xFFFF_FFFF_u64).to_u32)
+          io.write_byte(((value >> 32) & 0xFF_u64).to_u8)
+          write_four_stream_literals(io, tree, streams)
+        end
+      end
+    end
+
+    private def write_four_stream_literals(io : IO, tree : Bytes,
+                                           streams : Array(Bytes)) : Bytes
+      io.write(tree)
+      3.times { |i| write_u16_le_value(io, streams[i].size.to_u16) }
+      streams.each { |stream| io.write(stream) }
+      io.to_slice.dup
+    end
+
+    private def write_sequences_header(io : IO, count : Int32) : Nil
+      if count < 128
+        io.write_byte(count.to_u8)
+      elsif count < 0x7F00
+        io.write_byte((128 + (count >> 8)).to_u8)
+        io.write_byte((count & 0xFF).to_u8)
+      else
+        remaining = count - 0x7F00
+        io.write_byte(0xFF_u8)
+        io.write_byte((remaining & 0xFF).to_u8)
+        io.write_byte(((remaining >> 8) & 0xFF).to_u8)
+      end
+    end
+  end
+end

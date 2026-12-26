@@ -1,0 +1,9 @@
+/docs/
+/lib/
+/bin/
+/.shards/
+*.dwarf
+/zstd
+/.crystal-build-cache/
+/spec/tmp/
+/.minitest_all.*
