@@ -618,7 +618,7 @@ describe "Zstd::LibZstd Dctx decompress_stream" do
 
   it "returns nonzero hints while output-full with exhausted input" do
     data = bytes_of("output full exhausted input " * 200)
-    compressed = Zstd.compress(data)
+    compressed = Zstd.compress(data, checksum: false)
     dctx = Zstd::LibZstd.create_dctx
     out_data = Bytes.new(64)
     out_buf = Zstd::LibZstd::OutBuffer.new(out_data)
