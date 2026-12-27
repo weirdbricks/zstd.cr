@@ -86,8 +86,17 @@ module FormattedDictionarySpecHelpers
   # with `dictionary`, in fixed chunks into fixed output buffers.
   def fd_streaming_decode(compressed : Bytes, dictionary : Bytes?,
                           input_chunk : Int32 = 5,
-                          output_size : Int32 = 7) : Bytes
-    decoder = Zstd::StreamingDecoder.new(dictionary: dictionary)
+                          output_size : Int32 = 7,
+                          max_size : Int32? = nil) : Bytes
+    decoder = Zstd::StreamingDecoder.new(dictionary: dictionary,
+      max_size: max_size)
+    fd_complete_stream(decoder, compressed, input_chunk, output_size)
+  end
+
+  # Feeds all of `compressed` to an existing decoder and drains
+  # pending output without ending the stream.
+  def fd_feed_all(decoder : Zstd::StreamingDecoder, compressed : Bytes,
+                  input_chunk : Int32 = 5, output_size : Int32 = 7) : Bytes
     collected = IO::Memory.new
     offset = 0
     while offset < compressed.size
@@ -105,6 +114,21 @@ module FormattedDictionarySpecHelpers
       end
       offset = end_pos
     end
+    while decoder.pending_output_size > 0
+      buffer = Bytes.new(output_size)
+      result = decoder.next_output(buffer)
+      collected.write(buffer[0, result.output_produced]) if result.output_produced > 0
+      flunk "streaming decoder made no progress draining" if result.output_produced == 0
+    end
+    collected.to_slice.dup
+  end
+
+  # Feeds and finishes a complete frame stream on `decoder`.
+  def fd_complete_stream(decoder : Zstd::StreamingDecoder, compressed : Bytes,
+                         input_chunk : Int32 = 5,
+                         output_size : Int32 = 7) : Bytes
+    collected = IO::Memory.new
+    collected.write(fd_feed_all(decoder, compressed, input_chunk, output_size))
     loop do
       buffer = Bytes.new(output_size)
       result = decoder.finish(buffer)
@@ -115,6 +139,72 @@ module FormattedDictionarySpecHelpers
       end
     end
     collected.to_slice.dup
+  end
+
+  # Drains `decoder` through end_input/close in tiny buffers until the
+  # terminal status is reached, returning produced bytes.
+  def fd_end_input_collect(decoder : Zstd::StreamingDecoder,
+                           output_size : Int32 = 7,
+                           use_close : Bool = false) : Bytes
+    collected = IO::Memory.new
+    loop do
+      buffer = Bytes.new(output_size)
+      result = use_close ? decoder.close(buffer) : decoder.end_input(buffer)
+      collected.write(buffer[0, result.output_produced]) if result.output_produced > 0
+      break if decoder.finished?
+      if result.needs_input? && result.output_produced == 0 &&
+         decoder.pending_output_size == 0
+        flunk "streaming decoder made no progress ending input"
+      end
+    end
+    collected.to_slice.dup
+  end
+
+  # Streams `data` through a fresh StreamingEncoder with `dictionary`
+  # in fixed input/output chunks, finishing the frame.
+  def fd_streaming_encode(data : Bytes, dictionary : Bytes?,
+                          input_chunk : Int32 = 4096,
+                          output_size : Int32 = 4096) : Bytes
+    encoder = Zstd::StreamingEncoder.new(dictionary: dictionary)
+    collected = IO::Memory.new
+    offset = 0
+    while offset < data.size
+      end_pos = Math.min(offset + input_chunk, data.size)
+      chunk = data[offset, end_pos - offset]
+      in_chunk = 0
+      while in_chunk < chunk.size
+        buffer = Bytes.new(output_size)
+        result = encoder.feed(chunk[in_chunk, chunk.size - in_chunk], buffer)
+        collected.write(buffer[0, result.output_written]) if result.output_written > 0
+        in_chunk += result.input_consumed
+        flunk "streaming encoder made no progress" if result.input_consumed == 0 && result.output_written == 0
+      end
+      offset = end_pos
+    end
+    loop do
+      buffer = Bytes.new(output_size)
+      result = encoder.finish(buffer)
+      collected.write(buffer[0, result.output_written]) if result.output_written > 0
+      break if result.frame_complete?
+      flunk "streaming encoder did not finish" if result.output_written == 0
+    end
+    collected.to_slice.dup
+  end
+
+  # Block type bytes (0 raw, 1 RLE, 2 compressed) of a single frame.
+  def fd_block_types(frame : Bytes) : Array(UInt8)
+    types = [] of UInt8
+    pos = Zstd.frame_info(frame).header_size
+    loop do
+      value = Zstd.read_u24_le(frame, pos)
+      pos += 3
+      btype = ((value >> 1) & 3_u32).to_u8
+      size = (value >> 3).to_i32
+      types << btype
+      pos += btype == 1_u8 ? 1 : size
+      break if (value & 1_u32) != 0
+    end
+    types
   end
 
   # Builds a hand-made formatted dictionary: content history plus
@@ -154,15 +244,15 @@ module FormattedDictionarySpecHelpers
   # repeat slots and any earlier sequences). The decoded output is
   # whatever this construction produces; tests compare against an
   # independently computed expectation.
-  def fd_hand_frame(dict_content_ignored : Bytes?, did_flag : UInt8, did : UInt32,
-                    literals : Bytes, treeless : Bool,
-                    sequences : Array({Int32, Int32, Int32}),
-                    trailing : Bytes) : Bytes
+  # Builds the compressed block payload used by hand frames: order-3
+  # repeat-mode sequence tables (so the dictionary/previous block must
+  # provide the tables) and raw or treeless literals.
+  def fd_hand_block_payload(literals : Bytes, treeless : Bool,
+                            sequences : Array({Int32, Int32, Int32})) : Bytes
     # Sequences are {ll_len, ml_len, offset_value}.
     ll_codes = sequences.map { |seq| fd_ll_code(seq[0]) }
     ml_codes = sequences.map { |seq| fd_ml_code(seq[1]) }
     of_codes = sequences.map { |seq| fd_of_code(seq[2]) }
-    _ = dict_content_ignored
     ll_plan = Zstd::FSE::EncodeCodec.new(
       Zstd::FSE::DecodeTable.predefined_literals_length)
     of_plan = Zstd::FSE::EncodeCodec.new(
@@ -207,8 +297,22 @@ module FormattedDictionarySpecHelpers
     end
     block.write_byte(0xFC_u8) # LL/OF/ML modes all 3 (repeat), reserved bits 0
     block.write(bitstream)
-    payload = block.to_slice.dup
+    block.to_slice.dup
+  end
 
+  def fd_block_header(last : Bool, block_type : UInt8, size : Int32) : Bytes
+    value = (last ? 1_u32 : 0_u32) | (block_type.to_u32 << 1) |
+            (size.to_u32 << 3)
+    Bytes[(value & 0xFF).to_u8, ((value >> 8) & 0xFF).to_u8,
+      ((value >> 16) & 0xFF).to_u8]
+  end
+
+  def fd_hand_frame(dict_content_ignored : Bytes?, did_flag : UInt8, did : UInt32,
+                    literals : Bytes, treeless : Bool,
+                    sequences : Array({Int32, Int32, Int32}),
+                    trailing : Bytes) : Bytes
+    _ = dict_content_ignored
+    payload = fd_hand_block_payload(literals, treeless, sequences)
     io = IO::Memory.new
     Zstd.write_u32_le(io, Zstd::MAGIC)
     # Non-single-segment (window descriptor 0x00 = 1 KiB window), no
@@ -222,12 +326,60 @@ module FormattedDictionarySpecHelpers
     when 2_u8 then Zstd.write_u16_le(io, did.to_u16)
     when 3_u8 then Zstd.write_u32_le(io, did)
     end
-    header = (payload.size.to_u32 << 3) | (2_u32 << 1) | 1_u32
-    io.write_byte((header & 0xFF).to_u8)
-    io.write_byte(((header >> 8) & 0xFF).to_u8)
-    io.write_byte(((header >> 16) & 0xFF).to_u8)
+    io.write(fd_block_header(true, 2_u8, payload.size))
     io.write(payload)
     io.to_slice.dup
+  end
+
+  # Builds a multi-block hand frame with 4-byte dictionary id `did`,
+  # 1 KiB window, no FCS/checksum, and caller-supplied blocks as
+  # {block_type, declared_size, payload, last} tuples.
+  def fd_hand_multi_frame(did : UInt32,
+                          blocks : Array({UInt8, Int32, Bytes, Bool})) : Bytes
+    io = IO::Memory.new
+    Zstd.write_u32_le(io, Zstd::MAGIC)
+    io.write_byte(3_u8)    # dictionary-id flag 3: 4-byte id follows
+    io.write_byte(0x00_u8) # window descriptor: 1 KiB
+    Zstd.write_u32_le(io, did)
+    blocks.each do |block_type, size, payload, last|
+      io.write(fd_block_header(last, block_type, size))
+      io.write(payload)
+    end
+    io.to_slice.dup
+  end
+
+  # Applies one compressed block's literals and repeat-offset sequences
+  # to shared history/output/repeat state (the same independent model as
+  # fd_expected_output) and returns the updated repeats.
+  def fd_apply_compressed(history : Array(UInt8), output : Array(UInt8),
+                          literals : Bytes,
+                          sequences : Array({Int32, Int32, Int32}),
+                          repeats : {Int64, Int64, Int64}) : {Int64, Int64, Int64}
+    lit_cursor = 0
+    r1, r2, r3 = repeats
+    sequences.each do |ll_len, ml_len, offset_value|
+      ll_len.times do
+        byte = literals[lit_cursor]
+        lit_cursor += 1
+        output << byte
+        history << byte
+      end
+      nr = fd_resolve_repeat(offset_value, ll_len == 0, {r1, r2, r3})
+      offset = nr[0]
+      r1, r2, r3 = nr[1], nr[2], nr[3]
+      ml_len.times do
+        byte = history[history.size - offset.to_i32]
+        output << byte
+        history << byte
+      end
+    end
+    while lit_cursor < literals.size
+      byte = literals[lit_cursor]
+      lit_cursor += 1
+      output << byte
+      history << byte
+    end
+    {r1, r2, r3}
   end
 
   def fd_ll_code(len : Int32) : Int32
@@ -854,5 +1006,231 @@ describe "zstd formatted dictionary encoder and LibZstd" do
     assert_equal(data, Zstd.decompress(frame, dictionary: dict),
       "raw dictionary roundtrip unchanged")
     assert_raises(Zstd::CorruptionError) { Zstd.decompress(frame) }
+  end
+end
+
+describe "zstd formatted dictionary streaming multi-block lifecycle" do
+  it "streams multi-block formatted dictionary encode and decode with tiny buffers" do
+    content = bytes_of("formatted dictionary content alpha beta gamma delta epsilon zeta eta theta " * 10)
+    repeats = {37_u32, 120_u32, 400_u32}
+    id = 0x7440_0001_u32
+    dict = fd_hand_dict(content, id: id, repeats: repeats)
+    builder = IO::Memory.new
+    index = 0
+    while builder.size < 300_000
+      builder.write(content)
+      builder.write_byte((97 + (index * 7) % 26).to_u8)
+      index += 1
+    end
+    data = builder.to_slice[0, 300_000].dup
+    frame = fd_streaming_encode(data, dict, input_chunk: 4099,
+      output_size: 113)
+    info = Zstd.frame_info(frame)
+    assert_equal id, info.dictionary_id, "streaming frame emits formatted dictionary id"
+    assert_nil info.frame_content_size, "streaming frame has unknown content size"
+    types = fd_block_types(frame)
+    assert types.size >= 3, "expected multi-block frame, got #{types.size} blocks"
+    assert types.includes?(Zstd::BlockType::COMPRESSED),
+      "expected compressed blocks under formatted dictionary: #{types.inspect}"
+    assert_equal data, Zstd.decompress(frame, dictionary: dict),
+      "one-shot decode of multi-block streaming formatted dictionary frame"
+    assert_equal data, fd_streaming_decode(frame, dict, input_chunk: 5,
+      output_size: 7), "multi-block formatted dictionary streaming decode"
+    assert_raises(Zstd::UnsupportedError) { Zstd.decompress(frame) }
+    wrong = fd_hand_dict(content, id: id + 1, repeats: repeats)
+    assert_raises(Zstd::CorruptionError) do
+      Zstd.decompress(frame, dictionary: wrong)
+    end
+  end
+
+  it "decoder reset re-seeds formatted dictionary entropy and repeat state" do
+    content = bytes_of("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    repeats = {10_u32, 20_u32, 30_u32}
+    id = 0x7440_0002_u32
+    dict = fd_hand_dict(content, id: id, repeats: repeats)
+    literals = bytes_of("ab")
+    sequences = [{0, 4, 1}, {2, 3, 1}, {0, 3, 2}]
+    frame = fd_hand_frame(content, 3_u8, id, literals, false, sequences,
+      Bytes.empty)
+    expected = fd_expected_output(content, literals, sequences, repeats)
+    decoder = Zstd::StreamingDecoder.new(dictionary: dict)
+    assert_equal expected, fd_complete_stream(decoder, frame, 3, 5),
+      "formatted dictionary repeat tables/offsets decode before reset"
+    assert decoder.finished?, "first frame finished"
+    decoder.reset
+    refute decoder.finished?, "reset clears finished"
+    assert_equal 0, decoder.history_size, "reset clears retained history"
+    assert_equal 0, decoder.frames_completed, "reset clears frame count"
+    assert_equal id, decoder.dictionary_id, "formatted dictionary id retained"
+    assert_equal content, decoder.dictionary,
+      "formatted dictionary content retained across reset"
+    assert_equal expected, fd_complete_stream(decoder, frame, 5, 7),
+      "reset re-seeds formatted dictionary tables and repeat offsets"
+    # Reset mid-frame also discards partial state and re-seeds from the
+    # retained formatted dictionary.
+    mid = Zstd::StreamingDecoder.new(dictionary: dict)
+    part = frame[0, frame.size // 2]
+    mid.feed(part, Bytes.new(3))
+    mid.reset
+    assert_equal 0, mid.history_size, "mid-frame reset clears history"
+    assert_equal expected, fd_complete_stream(mid, frame, 3, 5),
+      "mid-frame reset re-seeds formatted dictionary state"
+  end
+
+  it "accepts open-ended formatted dictionary streams via end_input and close" do
+    content = bytes_of("formatted open stream dictionary content alpha beta gamma " * 8)
+    repeats = {100_u32, 200_u32, 300_u32}
+    id = 0x7440_0003_u32
+    dict = fd_hand_dict(content, id: id, repeats: repeats)
+    first = bytes_of("formatted open stream dictionary content alpha beta gamma " * 20)
+    second = bytes_of("second flushed formatted dictionary open part " * 15)
+    expected = first + second
+    encoder = Zstd::StreamingEncoder.new(dictionary: dict)
+    collected = IO::Memory.new
+    buffer = Bytes.new(128)
+    [first, second].each do |part|
+      offset = 0
+      while offset < part.size
+        result = encoder.feed(part[offset, part.size - offset], buffer)
+        collected.write(buffer[0, result.output_written]) if result.output_written > 0
+        offset += result.input_consumed
+        flunk "formatted open feed stalled" if result.input_consumed == 0 && result.output_written == 0
+      end
+      loop do
+        result = encoder.flush(buffer)
+        collected.write(buffer[0, result.output_written]) if result.output_written > 0
+        break unless result.needs_more_output?
+        flunk "formatted open flush stalled" if result.output_written == 0
+      end
+    end
+    loop do
+      result = encoder.close(buffer)
+      collected.write(buffer[0, result.output_written]) if result.output_written > 0
+      break if result.closed? || result.frame_complete?
+      flunk "formatted open close stalled" if result.output_written == 0
+    end
+    open_frame = collected.to_slice.dup
+    assert_equal id, Zstd.frame_info(open_frame).dictionary_id,
+      "open formatted dictionary frame carries its id"
+    strict = Zstd::StreamingDecoder.new(dictionary: dict)
+    assert_equal expected, fd_feed_all(strict, open_frame, 3, 5),
+      "open formatted dictionary prefix decodes incrementally"
+    assert_raises(Zstd::CorruptionError) { strict.finish(Bytes.new(16)) }
+    refute strict.finished?, "rejected strict finish stays unfinished"
+    [false, true].each do |use_close|
+      decoder = Zstd::StreamingDecoder.new(dictionary: dict)
+      opened = IO::Memory.new
+      opened.write(fd_feed_all(decoder, open_frame, 5, 7))
+      opened.write(fd_end_input_collect(decoder, 7, use_close: use_close))
+      assert_equal expected, opened.to_slice.dup,
+        "open formatted dictionary stream decodes via #{use_close ? "close" : "end_input"}"
+      assert decoder.open_ended?, "open formatted dictionary stream is open-ended"
+      decoder.reset
+      refute decoder.open_ended?, "reset clears open-ended"
+      complete = Zstd.compress(expected, dictionary: dict)
+      assert_equal expected, fd_complete_stream(decoder, complete, 5, 7),
+        "reset after open end re-seeds formatted dictionary for a complete frame"
+    end
+  end
+
+  it "enforces streaming max_size output budgets with a formatted dictionary" do
+    content = bytes_of("formatted budget dictionary content alpha beta gamma delta " * 8)
+    repeats = {64_u32, 180_u32, 320_u32}
+    dict = fd_hand_dict(content, id: 0x7440_0004_u32, repeats: repeats)
+    data = bytes_of("formatted budget dictionary content alpha beta gamma delta " * 20)
+    frame = Zstd.compress(data, dictionary: dict)
+    assert_equal data, fd_streaming_decode(frame, dict, input_chunk: 3,
+      output_size: 5, max_size: data.size),
+      "max_size equal to actual output succeeds with formatted dictionary"
+    assert_raises(Zstd::LimitError) do
+      fd_streaming_decode(frame, dict, input_chunk: 3, output_size: 5,
+        max_size: data.size - 1)
+    end
+    joined = fd_concat(frame, frame)
+    expected = fd_concat(data, data)
+    assert_equal expected, fd_streaming_decode(joined, dict, input_chunk: 7,
+      output_size: 3, max_size: data.size * 2),
+      "concatenated formatted dictionary frames share an output-only budget"
+    assert_raises(Zstd::LimitError) do
+      fd_streaming_decode(joined, dict, max_size: data.size * 2 - 1)
+    end
+  end
+
+  it "interleaves raw and RLE blocks with compressed blocks under a formatted dictionary" do
+    content = bytes_of("abcdefghijklmnopqrstuvwxyz0123456789")
+    repeats = {10_u32, 20_u32, 30_u32}
+    id = 0x1234_5678_u32
+    dict = fd_hand_dict(content, id: id, repeats: repeats)
+    lit1 = bytes_of("ab")
+    seq1 = [{0, 4, 1}, {2, 3, 1}, {0, 3, 2}]
+    block1 = fd_hand_block_payload(lit1, false, seq1)
+    rle_count = 4
+    rle_byte = 'Q'.ord.to_u8
+    raw = bytes_of("RAW!")
+    lit4 = bytes_of("cd")
+    seq4 = [{2, 4, 1}, {0, 3, 2}]
+    block4 = fd_hand_block_payload(lit4, false, seq4)
+    frame = fd_hand_multi_frame(id, [
+      {2_u8, block1.size, block1, false},
+      {1_u8, rle_count, Bytes[rle_byte], false},
+      {0_u8, raw.size, raw, false},
+      {2_u8, block4.size, block4, true},
+    ])
+    history = content.to_a
+    output = [] of UInt8
+    rep = {10_i64, 20_i64, 30_i64}
+    rep = fd_apply_compressed(history, output, lit1, seq1, rep)
+    rle_count.times do
+      output << rle_byte
+      history << rle_byte
+    end
+    raw.each do |byte|
+      output << byte
+      history << byte
+    end
+    fd_apply_compressed(history, output, lit4, seq4, rep)
+    expected = output.to_unsafe.to_slice(output.size).dup
+    assert_equal [Zstd::BlockType::COMPRESSED, Zstd::BlockType::RLE,
+                  Zstd::BlockType::RAW, Zstd::BlockType::COMPRESSED],
+      fd_block_types(frame), "hand frame block types"
+    assert_equal expected, Zstd.decompress(frame, dictionary: dict),
+      "mixed block formatted dictionary frame decodes one-shot"
+    assert_equal expected, fd_streaming_decode(frame, dict, input_chunk: 7,
+      output_size: 5), "mixed block formatted dictionary frame decodes streaming"
+  end
+end
+
+describe "zstd formatted dictionary LibZstd lifecycle" do
+  it "decodes open-ended and reset frames through Dctx with a formatted dictionary" do
+    content = bytes_of("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    repeats = {10_u32, 20_u32, 30_u32}
+    id = 0x7440_0006_u32
+    dict = fd_hand_dict(content, id: id, repeats: repeats)
+    literals = bytes_of("ab")
+    sequences = [{0, 4, 1}, {2, 3, 1}, {0, 3, 2}]
+    payload = fd_hand_block_payload(literals, false, sequences)
+    expected = fd_expected_output(content, literals, sequences, repeats)
+    dctx = Zstd::LibZstd.create_dctx(dictionary: dict)
+    open_frame = fd_hand_multi_frame(id, [{2_u8, payload.size, payload, false}])
+    open_out = Bytes.new(4096)
+    open_buf = Zstd::LibZstd::OutBuffer.new(open_out)
+    open_in = Zstd::LibZstd::InBuffer.new(open_frame)
+    open_result = dctx.decompress_stream(open_buf, open_in)
+    refute open_result.frame_complete?, "unterminated hand frame is not complete"
+    end_result = dctx.end_input(open_buf)
+    assert end_result.open_ended?, "Dctx end_input accepts open dictionary frame"
+    assert_equal expected, open_out[0, open_buf.pos],
+      "Dctx decodes open formatted dictionary frame"
+    dctx.reset
+    complete_frame = fd_hand_multi_frame(id, [{2_u8, payload.size, payload, true}])
+    complete_out = Bytes.new(4096)
+    complete_buf = Zstd::LibZstd::OutBuffer.new(complete_out)
+    complete_in = Zstd::LibZstd::InBuffer.new(complete_frame)
+    complete_result = dctx.decompress_stream(complete_buf, complete_in)
+    assert complete_result.frame_complete?,
+      "Dctx completes formatted dictionary frame after reset"
+    assert_equal expected, complete_out[0, complete_buf.pos],
+      "Dctx reset re-seeds formatted dictionary tables and repeats"
+    dctx.free
   end
 end

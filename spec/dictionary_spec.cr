@@ -22,8 +22,39 @@ module DictionarySpecHelpers
   # buffers, and returns the reassembled output. Raises on no-progress.
   def dict_streaming_decode(compressed : Bytes, dictionary : Bytes?,
                             input_chunk : Int32 = 7,
-                            output_size : Int32 = 16) : Bytes
-    decoder = Zstd::StreamingDecoder.new(dictionary: dictionary)
+                            output_size : Int32 = 16,
+                            max_size : Int32? = nil) : Bytes
+    decoder = Zstd::StreamingDecoder.new(dictionary: dictionary,
+      max_size: max_size)
+    dict_complete_stream(decoder, compressed, input_chunk, output_size)
+  end
+
+  # Feeds all of `compressed` to an existing decoder in fixed input
+  # chunks / output buffers, drains pending output, then finishes a
+  # complete frame stream, returning all produced bytes.
+  def dict_complete_stream(decoder : Zstd::StreamingDecoder,
+                           compressed : Bytes, input_chunk : Int32 = 7,
+                           output_size : Int32 = 16) : Bytes
+    collected = IO::Memory.new
+    collected.write(dict_feed_all(decoder, compressed, input_chunk, output_size))
+    loop do
+      buffer = Bytes.new(output_size)
+      result = decoder.finish(buffer)
+      collected.write(buffer[0, result.output_produced]) if result.output_produced > 0
+      break if decoder.finished?
+      if result.output_produced == 0 && decoder.pending_output_size == 0
+        flunk "streaming decoder did not finish"
+      end
+    end
+    collected.to_slice.dup
+  end
+
+  # Feeds all of `compressed` to `decoder` (in fixed input chunks into
+  # fixed output buffers) and drains pending output, without ending
+  # the stream. Used for open-ended and reset lifecycle specs.
+  def dict_feed_all(decoder : Zstd::StreamingDecoder, compressed : Bytes,
+                    input_chunk : Int32 = 7,
+                    output_size : Int32 = 16) : Bytes
     collected = IO::Memory.new
     offset = 0
     while offset < compressed.size
@@ -41,16 +72,106 @@ module DictionarySpecHelpers
       end
       offset = end_pos
     end
+    while decoder.pending_output_size > 0
+      buffer = Bytes.new(output_size)
+      result = decoder.next_output(buffer)
+      collected.write(buffer[0, result.output_produced]) if result.output_produced > 0
+      flunk "streaming decoder made no progress draining" if result.output_produced == 0
+    end
+    collected.to_slice.dup
+  end
+
+  # Drains `decoder` through end_input/close in tiny buffers until the
+  # open or complete end is accepted, returning produced bytes.
+  def dict_end_input_collect(decoder : Zstd::StreamingDecoder,
+                             output_size : Int32 = 16,
+                             use_close : Bool = false) : Bytes
+    collected = IO::Memory.new
     loop do
       buffer = Bytes.new(output_size)
-      result = decoder.finish(buffer)
+      result = use_close ? decoder.close(buffer) : decoder.end_input(buffer)
       collected.write(buffer[0, result.output_produced]) if result.output_produced > 0
       break if decoder.finished?
-      if result.output_produced == 0 && decoder.pending_output_size == 0
-        flunk "streaming decoder did not finish"
+      if result.needs_input? && result.output_produced == 0 &&
+         decoder.pending_output_size == 0
+        flunk "streaming decoder made no progress ending input"
       end
     end
     collected.to_slice.dup
+  end
+
+  # Streams `data` through a fresh StreamingEncoder configured with
+  # `dictionary`, in fixed input chunks into fixed output buffers, and
+  # finishes the frame.
+  def dict_streaming_encode(data : Bytes, dictionary : Bytes?,
+                            input_chunk : Int32 = 4096,
+                            output_size : Int32 = 4096) : Bytes
+    encoder = Zstd::StreamingEncoder.new(dictionary: dictionary)
+    collected = IO::Memory.new
+    offset = 0
+    while offset < data.size
+      end_pos = Math.min(offset + input_chunk, data.size)
+      chunk = data[offset, end_pos - offset]
+      in_chunk = 0
+      while in_chunk < chunk.size
+        buffer = Bytes.new(output_size)
+        result = encoder.feed(chunk[in_chunk, chunk.size - in_chunk], buffer)
+        collected.write(buffer[0, result.output_written]) if result.output_written > 0
+        in_chunk += result.input_consumed
+        flunk "streaming encoder made no progress" if result.input_consumed == 0 && result.output_written == 0
+      end
+      offset = end_pos
+    end
+    loop do
+      buffer = Bytes.new(output_size)
+      result = encoder.finish(buffer)
+      collected.write(buffer[0, result.output_written]) if result.output_written > 0
+      break if result.frame_complete?
+      flunk "streaming encoder did not finish" if result.output_written == 0
+    end
+    collected.to_slice.dup
+  end
+
+  # Streams `data` with an explicit per-call output cap through a fresh
+  # encoder configured with `dictionary` (feed/finish capped at `cap`).
+  def dict_capped_streaming_encode(data : Bytes, dictionary : Bytes?,
+                                   cap : Int32) : Bytes
+    encoder = Zstd::StreamingEncoder.new(dictionary: dictionary)
+    collected = IO::Memory.new
+    offset = 0
+    while offset < data.size
+      buffer = Bytes.new(cap)
+      result = encoder.feed(data[offset, data.size - offset], buffer)
+      assert result.output_written <= cap, "cap #{cap} respected"
+      collected.write(buffer[0, result.output_written]) if result.output_written > 0
+      offset += result.input_consumed
+      flunk "capped encoder made no progress" if result.input_consumed == 0 && result.output_written == 0
+    end
+    loop do
+      buffer = Bytes.new(cap)
+      result = encoder.finish(buffer)
+      assert result.output_written <= cap, "finish cap #{cap} respected"
+      collected.write(buffer[0, result.output_written]) if result.output_written > 0
+      break if result.frame_complete?
+      flunk "capped finish made no progress" if result.output_written == 0
+    end
+    collected.to_slice.dup
+  end
+
+  # Block type bytes (0 raw, 1 RLE, 2 compressed) of a single frame.
+  def dict_block_types(frame : Bytes) : Array(UInt8)
+    types = [] of UInt8
+    pos = Zstd.frame_info(frame).header_size
+    loop do
+      value = Zstd.read_u24_le(frame, pos)
+      pos += 3
+      btype = ((value >> 1) & 3_u32).to_u8
+      size = (value >> 3).to_i32
+      types << btype
+      pos += btype == 1_u8 ? 1 : size
+      break if (value & 1_u32) != 0
+    end
+    types
   end
 
   # Runs the zstd CLI with `-D dictfile` plus `args`, feeding `input`
@@ -459,5 +580,221 @@ describe "zstd dictionary window crossing regression" do
       "one-shot decode crosses the window with a dictionary")
     assert_equal(data, dict_streaming_decode(frame, dict),
       "streaming decode crosses the window with a dictionary")
+  end
+end
+
+describe "zstd raw dictionary streaming multi-block lifecycle" do
+  it "streams multi-block raw dictionary encode and decode with tiny buffers" do
+    dict = dict_text
+    rng = Random.new(74_001_u64)
+    builder = IO::Memory.new
+    while builder.size < 300_000
+      builder.write(dict_payload)
+      builder.write_byte((97 + rng.rand(16)).to_u8)
+    end
+    data = builder.to_slice[0, 300_000].dup
+    frame = dict_streaming_encode(data, dict, input_chunk: 4099,
+      output_size: 97)
+    types = dict_block_types(frame)
+    assert types.size >= 3, "expected multi-block frame, got #{types.size} blocks"
+    assert types.includes?(Zstd::BlockType::COMPRESSED),
+      "expected compressed blocks under dictionary: #{types.inspect}"
+    assert_equal data, Zstd.decompress(frame, dictionary: dict),
+      "one-shot decode of multi-block streaming dictionary frame"
+    assert_nil Zstd.frame_info(frame).frame_content_size,
+      "streaming frame has unknown content size"
+    assert_equal data, dict_streaming_decode(frame, dict, input_chunk: 5,
+      output_size: 7), "multi-block streaming dictionary decode"
+  end
+
+  it "reset re-seeds a raw dictionary for the streaming decoder" do
+    dict = dict_text
+    first = bytes_of("dictionary reset first payload " * 30)
+    second = bytes_of("dictionary reset second payload " * 25)
+    frame1 = Zstd.compress(first, dictionary: dict)
+    frame2 = Zstd.compress(second, dictionary: dict)
+    decoder = Zstd::StreamingDecoder.new(dictionary: dict)
+    assert_equal first, dict_complete_stream(decoder, frame1, 3, 5),
+      "first frame before reset"
+    assert decoder.finished?, "first frame finished"
+    decoder.reset
+    refute decoder.finished?, "reset clears finished"
+    assert_equal 0, decoder.history_size, "history cleared between frames"
+    assert_equal dict, decoder.dictionary, "raw dictionary retained across reset"
+    assert_equal second, dict_complete_stream(decoder, frame2, 5, 7),
+      "second frame re-seeds the raw dictionary after reset"
+  end
+
+  it "enforces streaming max_size against actual output with a raw dictionary" do
+    dict = dict_text
+    data = dict_payload
+    frame = Zstd.compress(data, dictionary: dict)
+    assert_equal data, dict_streaming_decode(frame, dict, input_chunk: 3,
+      output_size: 5, max_size: data.size),
+      "max_size equal to frame output succeeds with dictionary"
+    assert_raises(Zstd::LimitError) do
+      dict_streaming_decode(frame, dict, input_chunk: 3, output_size: 5,
+        max_size: data.size - 1)
+    end
+    joined = IO::Memory.new
+    joined.write(frame)
+    joined.write(frame)
+    expected = IO::Memory.new
+    expected.write(data)
+    expected.write(data)
+    assert_equal expected.to_slice.dup,
+      dict_streaming_decode(joined.to_slice.dup, dict, input_chunk: 7,
+        output_size: 3, max_size: data.size * 2),
+      "concatenated dictionary frames share an output-only budget"
+    assert_raises(Zstd::LimitError) do
+      dict_streaming_decode(joined.to_slice.dup, dict,
+        max_size: data.size * 2 - 1)
+    end
+  end
+
+  it "streams capped output with a raw dictionary identically to unlimited" do
+    dict = dict_text
+    data = bytes_of("The quick brown fox jumps over the lazy dog. " * 4000)
+    expected = dict_streaming_encode(data, dict, input_chunk: 8192,
+      output_size: 1 << 20)
+    [1, 7, 16_383].each do |cap|
+      capped = dict_capped_streaming_encode(data, dict, cap)
+      assert_equal expected, capped, "cap #{cap} matches unlimited dictionary frame"
+      assert_equal data, Zstd.decompress(capped, dictionary: dict),
+        "cap #{cap} dictionary frame decodes"
+    end
+    # Explicit max_output budgets leave the remainder of the caller's
+    # buffer untouched and still complete a valid dictionary frame.
+    short = dict_payload
+    encoder = Zstd::StreamingEncoder.new(dictionary: dict)
+    collected = IO::Memory.new
+    offset = 0
+    while offset < short.size
+      buffer = Bytes.new(64) { 0xA5_u8 }
+      result = encoder.feed_into(short[offset, short.size - offset], buffer, 16)
+      assert result.output_written <= 16, "feed_into cap respected"
+      (result.output_written...buffer.size).each do |i|
+        assert_equal 0xA5_u8, buffer[i], "bytes past explicit feed cap untouched"
+      end
+      collected.write(buffer[0, result.output_written]) if result.output_written > 0
+      offset += result.input_consumed
+      flunk "explicit cap stalled" if result.input_consumed == 0 && result.output_written == 0
+    end
+    loop do
+      buffer = Bytes.new(64) { 0xA5_u8 }
+      result = encoder.finish_into(buffer, 13)
+      assert result.output_written <= 13, "finish_into cap respected"
+      (result.output_written...buffer.size).each do |i|
+        assert_equal 0xA5_u8, buffer[i], "bytes past explicit finish cap untouched"
+      end
+      collected.write(buffer[0, result.output_written]) if result.output_written > 0
+      break if result.frame_complete?
+      flunk "explicit finish stalled" if result.output_written == 0
+    end
+    assert_equal short, Zstd.decompress(collected.to_slice.dup, dictionary: dict),
+      "explicit max_output dictionary frame decodes"
+  end
+
+  it "interleaves raw and RLE blocks with compressed blocks under a raw dictionary" do
+    dict = dict_text
+    rng = Random.new(74_002_u64)
+    compressed_part = bytes_of("The quick brown fox jumps over the lazy dog. " * 20)
+    rle_part = Bytes.new(500, 'A'.ord.to_u8)
+    raw_part = Bytes.new(512) { rng.rand(256).to_u8 }
+    tail_part = bytes_of("The quick brown fox jumps over the lazy dog. " * 50)
+    encoder = Zstd::StreamingEncoder.new(dictionary: dict)
+    collected = IO::Memory.new
+    buffer = Bytes.new(4096)
+    states = [] of {Int32, Int32, Int32}
+    [compressed_part, rle_part, raw_part].each do |part|
+      offset = 0
+      while offset < part.size
+        result = encoder.feed(part[offset, part.size - offset], buffer)
+        collected.write(buffer[0, result.output_written]) if result.output_written > 0
+        offset += result.input_consumed
+        flunk "mixed encoder feed stalled" if result.input_consumed == 0 && result.output_written == 0
+      end
+      loop do
+        result = encoder.flush(buffer)
+        collected.write(buffer[0, result.output_written]) if result.output_written > 0
+        break unless result.needs_more_output?
+        flunk "mixed encoder flush stalled" if result.output_written == 0
+      end
+      states << encoder.repeat_offsets
+    end
+    assert_equal states[0], states[1], "RLE block leaves repeat offsets untouched"
+    assert_equal states[1], states[2], "raw block leaves repeat offsets untouched"
+    offset = 0
+    while offset < tail_part.size
+      result = encoder.feed(tail_part[offset, tail_part.size - offset], buffer)
+      collected.write(buffer[0, result.output_written]) if result.output_written > 0
+      offset += result.input_consumed
+      flunk "mixed encoder tail feed stalled" if result.input_consumed == 0 && result.output_written == 0
+    end
+    loop do
+      result = encoder.finish(buffer)
+      collected.write(buffer[0, result.output_written]) if result.output_written > 0
+      break if result.frame_complete?
+      flunk "mixed encoder finish stalled" if result.output_written == 0
+    end
+    frame = collected.to_slice.dup
+    types = dict_block_types(frame)
+    assert_equal [Zstd::BlockType::COMPRESSED, Zstd::BlockType::RLE,
+                  Zstd::BlockType::RAW, Zstd::BlockType::COMPRESSED], types,
+      "encoder block types for mixed dictionary frame"
+    expected = IO::Memory.new
+    [compressed_part, rle_part, raw_part, tail_part].each { |part| expected.write(part) }
+    assert_equal expected.to_slice.dup, Zstd.decompress(frame, dictionary: dict),
+      "mixed block dictionary frame decodes one-shot"
+    assert_equal expected.to_slice.dup,
+      dict_streaming_decode(frame, dict, input_chunk: 11, output_size: 9),
+      "mixed block dictionary frame decodes streaming"
+    assert_raises(Zstd::CorruptionError) { Zstd.decompress(frame) }
+  end
+
+  it "accepts open-ended raw dictionary streams via end_input and close" do
+    dict = dict_text
+    first = bytes_of("The quick brown fox jumps over the lazy dog. " * 30)
+    second = bytes_of("second flushed dictionary open stream part " * 25)
+    expected = first + second
+    encoder = Zstd::StreamingEncoder.new(dictionary: dict)
+    collected = IO::Memory.new
+    buffer = Bytes.new(128)
+    [first, second].each do |part|
+      offset = 0
+      while offset < part.size
+        result = encoder.feed(part[offset, part.size - offset], buffer)
+        collected.write(buffer[0, result.output_written]) if result.output_written > 0
+        offset += result.input_consumed
+        flunk "open dictionary feed stalled" if result.input_consumed == 0 && result.output_written == 0
+      end
+      loop do
+        result = encoder.flush(buffer)
+        collected.write(buffer[0, result.output_written]) if result.output_written > 0
+        break unless result.needs_more_output?
+        flunk "open dictionary flush stalled" if result.output_written == 0
+      end
+    end
+    loop do
+      result = encoder.close(buffer)
+      collected.write(buffer[0, result.output_written]) if result.output_written > 0
+      break if result.closed? || result.frame_complete?
+      flunk "open dictionary close stalled" if result.output_written == 0
+    end
+    open_frame = collected.to_slice.dup
+    strict = Zstd::StreamingDecoder.new(dictionary: dict)
+    assert_equal expected, dict_feed_all(strict, open_frame, 5, 7),
+      "open dictionary prefix decodes incrementally"
+    assert_raises(Zstd::CorruptionError) { strict.finish(Bytes.new(16)) }
+    refute strict.finished?, "rejected strict finish stays unfinished"
+    [false, true].each do |use_close|
+      decoder = Zstd::StreamingDecoder.new(dictionary: dict)
+      opened = IO::Memory.new
+      opened.write(dict_feed_all(decoder, open_frame, 3, 5))
+      opened.write(dict_end_input_collect(decoder, 5, use_close: use_close))
+      assert_equal expected, opened.to_slice.dup,
+        "open dictionary stream decodes via #{use_close ? "close" : "end_input"}"
+      assert decoder.open_ended?, "open dictionary stream is open-ended"
+    end
   end
 end
