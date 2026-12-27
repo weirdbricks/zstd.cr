@@ -2502,6 +2502,76 @@ describe "zstd streaming decoder bounded sliding history" do
   end
 end
 
+describe "zstd streaming decoder circular history regression" do
+  it "decodes multi-block compressed frames across many small windows" do
+    block = Bytes.new(900) { |i| (((i * 37) + 11) % 251).to_u8 }
+    io = IO::Memory.new
+    while io.size < 260_000
+      io.write(block)
+      io.write(block)
+      io.write(("abc" * 40).to_slice)
+    end
+    data = io.to_slice[0, 260_000].dup
+    encoder = Zstd::StreamingEncoder.new(level: 9, window_size: 1024_u64)
+    output = IO::Memory.new
+    encoder.compress_to_io(IO::Memory.new(data), output, chunk_size: 4096)
+    frame = output.to_slice.dup
+    assert_equal 1024_u64, Zstd.frame_info(frame).window_size,
+      "fixture window is 1 KiB"
+    assert(sd_block_header_offsets(frame).size >= 2,
+      "fixture spans multiple blocks")
+    assert_equal data, Zstd.decompress(frame),
+      "one-shot decoder agrees on fixture"
+    [97, 4096].each do |out_size|
+      decoder = Zstd::StreamingDecoder.new
+      max_history = 0
+      observe = ->(d : Zstd::StreamingDecoder) {
+        if d.current_frame?
+          assert_equal 1024_u64, d.current_window_size, "current window"
+          assert d.history_size <= 1024,
+            "history #{d.history_size} exceeds 1 KiB window"
+          max_history = Math.max(max_history, d.history_size)
+        end
+      }
+      collected = IO::Memory.new
+      collected.write(sd_collect_observed(decoder, frame, out_size, &observe))
+      collected.write(sd_finish_observed(decoder, &observe))
+      assert_equal data, collected.to_slice,
+        "multi-block compressed output=#{out_size}"
+      assert_equal 1024, max_history,
+        "history plateaued at the 1 KiB window"
+      assert_equal 0, decoder.history_size, "history released at frame end"
+    end
+  end
+
+  it "streams raw blocks across many windows with full-window history" do
+    window = 512_u64 * 1024_u64
+    payload = Bytes.new(1_300_000) { |i| (((i * 29) + 5) % 256).to_u8 }
+    frame = sd_windowed_raw_frame(payload, window)
+    assert_equal window, Zstd.frame_info(frame).window_size,
+      "fixture window is 512 KiB"
+    decoder = Zstd::StreamingDecoder.new
+    max_history = 0
+    saw_plateau = false
+    observe = ->(d : Zstd::StreamingDecoder) {
+      if d.current_frame?
+        assert d.history_size.to_u64 <= window,
+          "history #{d.history_size} exceeds window #{window}"
+        max_history = Math.max(max_history, d.history_size)
+        saw_plateau = true if d.history_size == window.to_i32
+      end
+    }
+    collected = IO::Memory.new
+    collected.write(sd_collect_observed(decoder, frame, 4096, &observe))
+    collected.write(sd_finish_observed(decoder, &observe))
+    assert_equal payload, collected.to_slice, "raw multi-window output"
+    assert_equal window.to_i32, max_history,
+      "history plateaued at the 512 KiB window"
+    assert saw_plateau, "observed full window history"
+    assert_equal 0, decoder.history_size, "history released at frame end"
+  end
+end
+
 describe "zstd streaming decoder open stream end" do
   it "accepts two flushed encoder blocks with no final block via end_input" do
     first = ("flush boundary open stream first part " * 40).to_slice.dup

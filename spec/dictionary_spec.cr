@@ -377,6 +377,30 @@ describe "zstd raw dictionary larger than window" do
       "streaming dict larger than window roundtrips")
   end
 
+  it "streams multi-block frames with a dictionary larger than the window" do
+    dict = Bytes.new(4096) { |i| (((i * 13) + 7) % 251).to_u8 }
+    chunk = dict[dict.size - 900, 900]
+    builder = IO::Memory.new
+    while builder.size < 260_000
+      builder.write(chunk)
+      builder.write(bytes_of("interleaved dictionary filler "))
+    end
+    data = builder.to_slice[0, 260_000].dup
+    encoder = Zstd::StreamingEncoder.new(level: 9, window_size: 1024_u64,
+      dictionary: dict)
+    output = IO::Memory.new
+    encoder.compress_to_io(IO::Memory.new(data), output, chunk_size: 4096)
+    frame = output.to_slice.dup
+    assert_equal 1024_u64, Zstd.frame_info(frame).window_size,
+      "declared window is 1 KiB"
+    assert(dict_block_types(frame).size >= 2, "fixture spans multiple blocks")
+    assert_equal data, Zstd.decompress(frame, dictionary: dict),
+      "one-shot decode with large dictionary and small window"
+    assert_equal data,
+      dict_streaming_decode(frame, dict, input_chunk: 13, output_size: 89),
+      "streaming multi-block decode with large dictionary and small window"
+  end
+
   it "decodes a frame whose offset exceeds the window via early dictionary addressing" do
     # CLI-produced single-segment frame (window == FCS == 40) whose
     # first match refers 10033 bytes back into a 10033-byte raw

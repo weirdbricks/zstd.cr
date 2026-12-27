@@ -466,7 +466,10 @@ flush-every-chunk/block patterns, checksum-enabled vs checksum-disabled
 decode, and per-operation GC allocation totals plus RSS/peak-RSS
 (from `/proc/self/status` on Linux; unavailable metrics print `n/a`).
 Every row verifies the roundtrip and the process exits non-zero on any
-mismatch. Pass `--help` for `--size`/`--windows`/`--patterns`/`--reps`/
+mismatch. `StreamingDecoder` keeps its sliding window in a circular
+history ring, so block boundaries evict oldest bytes in constant time
+and copy only the new block's bytes instead of the whole window
+(issue #52). Pass `--help` for `--size`/`--windows`/`--patterns`/`--reps`/
 `--section` options; build with
 `crystal build bench/streaming.cr --release -o /tmp/zstd-streaming-bench`
 for repeated runs.
