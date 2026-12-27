@@ -1687,17 +1687,77 @@ describe "zstd streaming decoder header error parity" do
     end
   end
 
-  it "raises LimitError on oversized content size at header splits" do
+  it "accepts 2^40 declared content size on open prefixes" do
+    payload = bytes_of("hi")
+    # Reproduction for issue #48: window 1 KiB, 8-byte FCS 2^40,
+    # non-final raw block "hi", no max_size budget.
+    open_frame = sd_hand_open_frame(payload, 0xC0_u8, content_size: 1_u64 << 40)
+    info = Zstd.frame_info(open_frame)
+    assert_equal 1_u64 << 40, info.frame_content_size, "2^40 declared FCS"
+    assert_equal 1024_u64, info.window_size, "1 KiB declared window"
+    # The one-shot decoder still rejects it because its Bytes result
+    # requires Int32-sized frames.
+    assert_raises(Zstd::LimitError) { Zstd.decompress(open_frame) }
+    # Streaming accepts the open prefix and reports OpenEnded.
+    bytes, status = sd_decode_open(open_frame, input_chunk: 1, output_size: 1)
+    assert_equal payload, bytes, "2^40 open prefix output"
+    assert_equal Zstd::StreamingDecoder::Status::OpenEnded, status,
+      "2^40 open prefix status"
+    # Header-only open prefix also ends OpenEnded.
+    header_only = open_frame[0, info.header_size]
+    bytes2, status2 = sd_decode_open(header_only, input_chunk: 1, output_size: 1)
+    assert_equal Bytes.empty, bytes2, "2^40 header-only output"
+    assert_equal Zstd::StreamingDecoder::Status::OpenEnded, status2,
+      "2^40 header-only status"
+    # Strict finish still rejects the open frame as truncated.
+    decoder = Zstd::StreamingDecoder.new
+    assert_equal payload, sd_collect(decoder, open_frame, 2),
+      "fed 2^40 open prefix output"
+    assert_raises(Zstd::CorruptionError) { decoder.finish(Bytes.new(16)) }
+    # Actual output beyond max_size raises LimitError incrementally,
+    # regardless of the huge declared FCS.
+    assert_raises(Zstd::LimitError) do
+      sd_decode_open(open_frame, input_chunk: 1, output_size: 1, max_size: 1)
+    end
+  end
+
+  it "accepts declared content sizes at and above Int64::MAX" do
+    payload = bytes_of("hi")
+    [Int64::MAX.to_u64, Int64::MAX.to_u64 + 1_u64, UInt64::MAX].each do |fcs|
+      open_frame = sd_hand_open_frame(payload, 0xC0_u8, content_size: fcs)
+      assert_equal fcs, Zstd.frame_info(open_frame).frame_content_size,
+        "wire FCS #{fcs}"
+      bytes, status = sd_decode_open(open_frame, input_chunk: 1, output_size: 1)
+      assert_equal payload, bytes, "open prefix output for FCS #{fcs}"
+      assert_equal Zstd::StreamingDecoder::Status::OpenEnded, status,
+        "open prefix status for FCS #{fcs}"
+      # Complete frame whose actual size differs from the huge declared
+      # size is a strict CorruptionError (no signed overflow).
+      complete = sd_hand_frame(payload, 0xC0_u8, content_size: fcs)
+      assert_raises(Zstd::CorruptionError) do
+        streaming_decode(complete, input_chunk: 1, output_size: 1)
+      end
+      # The deferred declared-FCS budget check still raises LimitError
+      # in UInt64 arithmetic.
+      assert_raises(Zstd::LimitError) do
+        streaming_decode(complete, max_size: 16)
+      end
+    end
+  end
+
+  it "defers 2^40 FCS max_size rejection until the final block" do
     payload = bytes_of("oversized content size")
-    # Frame content size 2^40 via the 8-byte field, no max_size budget
-    # issue other than the explicit cap below.
     frame = sd_hand_frame(payload, 0xC0_u8, window_size: 1024_u64,
       content_size: 1_u64 << 40)
-    # Complete-frame decoder rejects it as exceeding Int32 range.
-    assert_raises(Zstd::LimitError) { Zstd.decompress(frame) }
-    # With a small max_size the streaming decoder raises LimitError
-    # as soon as the header completes, at any split.
     header_size = Zstd.frame_info(frame).header_size
+    # Header bytes alone are accepted even with max_size 1024: no
+    # LimitError until the final block header arrives.
+    decoder = Zstd::StreamingDecoder.new(max_size: 1024)
+    decoder.feed(frame[0, header_size], Bytes.new(16))
+    assert_equal 1_u64 << 40,
+      decoder.frame_header.try(&.frame_content_size),
+      "header accepted with 2^40 FCS before final block"
+    # Feeding the final block header raises LimitError at every split.
     (0..header_size).each do |split|
       decoder = Zstd::StreamingDecoder.new(max_size: 1024)
       assert_raises(Zstd::LimitError) do
