@@ -222,13 +222,22 @@ How you end a streaming session matters:
 
 | Operation | Effect |
 | --- | --- |
-| encoder `feed` | Absorb input; encode each full block as it fills (`Last_Block = 0` only). |
-| encoder `flush` | Emit buffered input as a non-final block right away; frame and state carry on, so the receiver can consume those bytes immediately. |
-| encoder `finish` | Write the final block (and checksum, if enabled). The frame is complete; `reset` before reuse. |
-| encoder `close` | Flush buffered input as a non-final block, drain it, and seal the frame *without* a final block or checksum. Once fully drained (`closed?`, `Status::Closed`), the emitted bytes are a valid open (unterminated) frame prefix decodable by the streaming decoder's `end_input`. A capped call returning `NeedMoreOutput` has not delivered its flushed block yet; keep calling until `closed?` before treating the bytes as a prefix. |
-| encoder `abandon` | Cancel immediately *without* emitting anything further: discard buffered input and any undrained pending output, with no final block or checksum. Not prefix-preserving: previously delivered bytes may end mid-header, mid-block, or mid-checksum (whenever an earlier call returned `NeedMoreOutput` with pending output undrained), so the decoder's `end_input` rejects them as truncated. Only a fully drained `close` guarantees a decodable open prefix. |
+| encoder `feed` | Absorb input; encode each full block as it fills (`Last_Block = 0` only). Raises `Error` without consuming input once finalization has started (a capped `finish` emitted the final block). |
+| encoder `flush` | Emit buffered input as a non-final block right away; frame and state carry on, so the receiver can consume those bytes immediately. Raises `Error` without writing once finalization has started. |
+| encoder `finish` | Write the final block (and checksum, if enabled). The frame is complete; `reset` before reuse. Under a capped output buffer the final block may be emitted before all output drains (`NeedMoreOutput`): finalization is latched from that point, so repeat `finish` until `FrameComplete`. |
+| encoder `close` | Flush buffered input as a non-final block, drain it, and seal the frame *without* a final block or checksum. Once fully drained (`closed?`, `Status::Closed`), the emitted bytes are a valid open (unterminated) frame prefix decodable by the streaming decoder's `end_input`. A capped call returning `NeedMoreOutput` has not delivered its flushed block yet; keep calling until `closed?` before treating the bytes as a prefix. If a capped `finish` already emitted the final block and is draining, `close` drains that finish and returns `FrameComplete` instead of open-sealing the finalized frame. |
+| encoder `abandon` | Cancel immediately *without* emitting anything further: discard buffered input and any undrained pending output, with no final block or checksum. Not prefix-preserving: previously delivered bytes may end mid-header, mid-block, or mid-checksum (whenever an earlier call returned `NeedMoreOutput` with pending output undrained), so the decoder's `end_input` rejects them as truncated. Only a fully drained `close` guarantees a decodable open prefix. Abandoning while a capped `finish` is draining still cancels: it discards the undrained tail and reports `Closed`. |
 | decoder `finish` | Strict: the stream must hold complete frames. Raises `CorruptionError` on an open frame, truncation, partial checksum, or empty input. |
 | decoder `end_input` / `close` | Lenient: accepts an open frame that ends exactly at a block boundary, reporting `Status::OpenEnded`. Still rejects empty streams and truncated headers/blocks/checksums, including partially delivered bytes left by `abandon`. |
+
+Once a capped `finish` has emitted the final block but not yet drained
+its output (it returned `NeedMoreOutput`), finalization is latched until
+`reset`: `feed`, `flush`, and `compress_to_io` raise `Error` without
+consuming input or writing output, `close` drains the pending finish and
+returns `FrameComplete` rather than sealing an already-finalized frame
+open, and `abandon` still cancels as described above. This prevents any
+additional block from being emitted after the final block and preserves
+the decoder's content/checksum accounting.
 
 After a successful `finish`/`end_input`, call `reset` before reusing
 a decoder. One-shot `Zstd.decompress` only accepts complete frames —
