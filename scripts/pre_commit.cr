@@ -5,6 +5,7 @@
 # warnings, so both run. Commits that touch no Crystal or shard files skip the
 # Crystal gate. Enabled by `git config core.hooksPath .githooks`.
 require "process"
+require "file_utils"
 
 SECRET_PATTERNS = /glpat-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----/
 
@@ -20,6 +21,77 @@ end
 def log_tail(text : String, count : Int32 = 40) : String
   lines = text.lines
   (lines.size > count ? lines[(lines.size - count)..] : lines).join("\n")
+end
+
+def parse_diff_path(line : String) : String
+  raw = line[4..]? || return ""
+  if raw.size >= 2 && raw.starts_with?('"') && raw.ends_with?('"')
+    raw = raw[1...-1]
+  end
+  raw.lchop("b/")
+end
+
+def snapshot_glob(snapshot : String, pattern : String) : Array(String)
+  prefix = snapshot.ends_with?('/') ? snapshot : "#{snapshot}/"
+  paths = Dir.glob(File.join(snapshot, pattern))
+    .select(&.starts_with?(prefix))
+    .map(&.lchop(prefix))
+  paths.sort!
+end
+
+# The cross-library benchmark harnesses under benchmarks/ optionally require a
+# git-ignored vendor checkout. Skip only those whose vendored require is absent.
+def optional_vendor_missing?(path : String) : Bool
+  File.read(path).each_line do |line|
+    match = line.match(/^\s*require\s+"(\.\/vendor\/[^"]+)"/)
+    next unless match
+    target = File.expand_path(match[1], File.dirname(path))
+    target += ".cr" unless target.ends_with?(".cr")
+    return true unless File.exists?(target)
+  end
+  false
+end
+
+def remove_snapshot(dir : String) : Nil
+  ["lib", File.join("benchmarks", "vendor")].each do |relative|
+    link = File.join(dir, relative)
+    File.delete(link) if File.symlink?(link)
+  end
+  FileUtils.rm_rf(dir)
+end
+
+def create_snapshot : String
+  dir = File.join(Dir.tempdir, "zstd-pre-commit-#{Process.pid}-#{Random.rand(1_000_000_000)}")
+  Dir.mkdir_p(dir)
+  prefix = dir.ends_with?('/') ? dir : "#{dir}/"
+  output, status = capture("git", ["checkout-index", "--all", "--force", "--prefix=#{prefix}"])
+  unless status.success?
+    remove_snapshot(dir)
+    STDERR.puts "pre-commit: could not materialize the staged snapshot"
+    STDERR.puts log_tail(output) unless output.empty?
+    exit 1
+  end
+  root = Dir.current
+  lib_dir = File.join(root, "lib")
+  File.symlink(lib_dir, File.join(dir, "lib")) if File.directory?(lib_dir)
+  vendor = File.join(root, "benchmarks", "vendor")
+  if File.directory?(vendor) && File.directory?(File.join(dir, "benchmarks"))
+    File.symlink(vendor, File.join(dir, "benchmarks", "vendor"))
+  end
+  dir
+end
+
+def typecheck(snapshot : String, label : String, inputs : Array(String)) : Bool
+  build_out = IO::Memory.new
+  build_err = IO::Memory.new
+  build_status = Process.run("crystal", [
+    "build", "--no-codegen", "--warnings", "all", "--exclude-warnings", "lib",
+    "--error-on-warnings",
+  ] + inputs + ["-o", File::NULL], output: build_out, error: build_err, chdir: snapshot)
+  return true if build_status.success?
+  puts log_tail(build_out.to_s + build_err.to_s)
+  STDERR.puts "pre-commit: the compiler reported warnings or errors for #{label}"
+  false
 end
 
 root, root_status = capture("git", ["rev-parse", "--show-toplevel"])
@@ -39,11 +111,13 @@ hits = [] of String
 file = ""
 diff.each_line do |line|
   if line.starts_with?("+++ ")
-    file = line[7..]? || line
-    file = file.lchop("b/")
-  elsif line.starts_with?("+") && !line.starts_with?("+++")
-    snippet = line.size > 1 ? line[1, Math.min(line.size - 1, 120)] : ""
-    hits << "#{file}: #{snippet}" if snippet.matches?(SECRET_PATTERNS)
+    file = parse_diff_path(line)
+  elsif line.starts_with?("+")
+    content = line[1..]? || ""
+    if content.matches?(SECRET_PATTERNS)
+      snippet = content.size > 120 ? content[0, 120] : content
+      hits << "#{file}: #{snippet}"
+    end
   end
 end
 unless hits.empty?
@@ -54,7 +128,11 @@ unless hits.empty?
 end
 
 names, names_status = capture("git", ["diff", "--cached", "--name-only", "--diff-filter=ACMR"])
-exit 0 unless names_status.success?
+unless names_status.success?
+  STDERR.puts "pre-commit: could not list staged files"
+  STDERR.puts log_tail(names) unless names.empty?
+  exit 1
+end
 touches_crystal = names.lines.any? do |name|
   name.ends_with?(".cr") || name == "shard.yml" || name == "shard.lock" || name == ".ameba.yml" ||
     name.ends_with?("/shard.yml") || name.ends_with?("/shard.lock")
@@ -78,25 +156,29 @@ unless status.success?
   fail = true
 end
 
-entries = ["src/zstd.cr", "spec/spec_helper.cr"]
-entries.concat(Dir.glob("spec/*_spec.cr").sort)
-entries << "bench/bench.cr" if File.exists?("bench/bench.cr")
-entries << "bench/compare.cr" if File.exists?("bench/compare.cr")
-entries << "scripts/interop.cr" if File.exists?("scripts/interop.cr")
-entries << "scripts/pre_commit.cr" if File.exists?("scripts/pre_commit.cr")
+snapshot = create_snapshot
+begin
+  entries = ["src/zstd.cr", "spec/spec_helper.cr"]
+  entries.concat(snapshot_glob(snapshot, "spec/*_spec.cr"))
+  entries.concat(snapshot_glob(snapshot, "bench/*.cr"))
+  entries.concat(snapshot_glob(snapshot, "benchmarks/*.cr"))
+  entries.concat(snapshot_glob(snapshot, "scripts/*.cr"))
+  entries.uniq!
 
-entries.each do |entry|
-  next unless File.exists?(entry)
-  build_out = IO::Memory.new
-  build_err = IO::Memory.new
-  build_status = Process.run("crystal", [
-    "build", "--no-codegen", "--warnings", "all", "--exclude-warnings", "lib",
-    "--error-on-warnings", entry, "-o", File::NULL,
-  ], output: build_out, error: build_err)
-  next if build_status.success?
-  puts log_tail(build_out.to_s + build_err.to_s)
-  STDERR.puts "pre-commit: the compiler reported warnings or errors for #{entry}"
-  fail = true
+  entries.each do |entry|
+    path = File.join(snapshot, entry)
+    next unless File.exists?(path)
+    next if entry.starts_with?("benchmarks/") && optional_vendor_missing?(path)
+    fail = true unless typecheck(snapshot, entry, [entry])
+  end
+
+  combined_specs = ["spec/spec_helper.cr"]
+  combined_specs.concat(snapshot_glob(snapshot, "spec/*_spec.cr"))
+  if combined_specs.any? { |entry| File.exists?(File.join(snapshot, entry)) }
+    fail = true unless typecheck(snapshot, "the combined spec suite", combined_specs)
+  end
+ensure
+  remove_snapshot(snapshot)
 end
 
 if fail
