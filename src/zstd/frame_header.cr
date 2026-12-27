@@ -24,7 +24,9 @@ module Zstd
     end
 
     def self.parse(data : Bytes, offset : Int32 = 0) : FrameHeader
-      if offset < 0 || offset + 4 > data.size
+      data_size = data.size.to_i64
+      start = offset.to_i64
+      if start < 0 || start + 4 > data_size
         raise CorruptionError.new("truncated zstd frame magic")
       end
       magic = Zstd.read_u32_le(data, offset)
@@ -32,9 +34,9 @@ module Zstd
         raise CorruptionError.new("invalid zstd frame magic 0x#{magic.to_s(16)}")
       end
 
-      pos = offset + 4
-      raise CorruptionError.new("truncated zstd frame header descriptor") if pos >= data.size
-      descriptor = data[pos]
+      pos = start + 4
+      raise CorruptionError.new("truncated zstd frame header descriptor") if pos >= data_size
+      descriptor = data[pos.to_i32]
       pos += 1
 
       fcs_flag = (descriptor >> 6) & 0x03_u8
@@ -47,19 +49,19 @@ module Zstd
 
       window_size = 0_u64
       unless single_segment
-        raise CorruptionError.new("truncated zstd window descriptor") if pos >= data.size
-        window_size = parse_window_descriptor(data[pos])
+        raise CorruptionError.new("truncated zstd window descriptor") if pos >= data_size
+        window_size = parse_window_descriptor(data[pos.to_i32])
         pos += 1
       end
 
-      did_size = dictionary_id_field_size(did_flag)
-      raise CorruptionError.new("truncated zstd dictionary id") if pos + did_size > data.size
-      dictionary_id = read_dictionary_id(data, pos, did_size)
+      did_size = dictionary_id_field_size(did_flag).to_i64
+      raise CorruptionError.new("truncated zstd dictionary id") if pos + did_size > data_size
+      dictionary_id = read_dictionary_id(data, pos.to_i32, did_size.to_i32)
       pos += did_size
 
-      fcs_size = content_size_field_size(fcs_flag, single_segment)
-      raise CorruptionError.new("truncated zstd frame content size") if pos + fcs_size > data.size
-      frame_content_size = read_content_size(data, pos, fcs_size)
+      fcs_size = content_size_field_size(fcs_flag, single_segment).to_i64
+      raise CorruptionError.new("truncated zstd frame content size") if pos + fcs_size > data_size
+      frame_content_size = read_content_size(data, pos.to_i32, fcs_size.to_i32)
       pos += fcs_size
 
       if single_segment
@@ -69,7 +71,7 @@ module Zstd
       end
 
       FrameHeader.new(window_size, dictionary_id, frame_content_size,
-        single_segment, content_checksum, descriptor, pos - offset,
+        single_segment, content_checksum, descriptor, (pos - start).to_i32,
         fcs_flag, did_flag)
     end
 
