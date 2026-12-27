@@ -84,16 +84,14 @@ module ZstdEncoderSpecHelpers
     results
   end
 
-  # Reads one sequences-section table mode from *payload*; returns
-  # {table, bytes_consumed}. Modes: 0 predefined, 1 RLE, 2 FSE
-  # description, 3 repeat of the previous block's table.
-
-  # Collects the {ll_mode, of_mode, ml_mode} triples of every
-  # compressed block in *frame* (for mode-coverage assertions).
-  def zstd_sequence_modes(frame : Bytes) : Array(UInt8)
+  # Collects the named {ll, of, ml} mode triples of every compressed
+  # block in *frame* (for mode-coverage assertions). Each field is the
+  # raw 2-bit sequences-section mode for that table type: 0 predefined,
+  # 1 RLE, 2 FSE description, 3 repeat of the previous block's table.
+  def zstd_sequence_modes(frame : Bytes) : Array(NamedTuple(ll: UInt8, of: UInt8, ml: UInt8))
     info = Zstd.frame_info(frame)
     pos = info.header_size
-    modes = [] of UInt8
+    modes = [] of NamedTuple(ll: UInt8, of: UInt8, ml: UInt8)
     loop do
       header = Zstd.read_u24_le(frame, pos)
       pos += 3
@@ -105,7 +103,10 @@ module ZstdEncoderSpecHelpers
         seq_start = zstd_literals_section_size(payload)
         _n, seq_hdr = zstd_sequence_count(payload, seq_start)
         flags = payload[seq_start + seq_hdr]
-        modes << ((flags >> 6) & 3_u8) << ((flags >> 4) & 3_u8) << ((flags >> 2) & 3_u8)
+        ll_mode = (flags >> 6) & 3_u8
+        of_mode = (flags >> 4) & 3_u8
+        ml_mode = (flags >> 2) & 3_u8
+        modes << {ll: ll_mode, of: of_mode, ml: ml_mode}
       end
       pos += btype == Zstd::BlockType::RLE ? 1 : size
       break if last
@@ -722,7 +723,16 @@ describe "Zstd::Encoder custom FSE sequence tables" do
     compressed = Zstd::Encoder.new(3, true).compress(data)
     assert_equal data, Zstd.decompress(compressed), "repeat-table roundtrip"
     modes = zstd_sequence_modes(compressed)
-    assert modes.any? { |mode| mode == 3_u8 }, "repeat mode emitted: #{modes.inspect}"
+    refute modes.empty?, "modes present: #{modes.inspect}"
+    first = modes.first
+    assert(first[:ll] != 3_u8 && first[:of] != 3_u8 && first[:ml] != 3_u8,
+      "first block cannot repeat a previous table: #{first.inspect}")
+    assert modes.skip(1).any? { |mode| mode[:ll] == 3_u8 },
+      "LL repeat mode emitted in a later block: #{modes.inspect}"
+    assert modes.skip(1).any? { |mode| mode[:of] == 3_u8 },
+      "OF repeat mode emitted in a later block: #{modes.inspect}"
+    assert modes.skip(1).any? { |mode| mode[:ml] == 3_u8 },
+      "ML repeat mode emitted in a later block: #{modes.inspect}"
     assert_equal data, zstd_cli_decompress(compressed), "repeat-table CLI" if zstd_cli
   end
 

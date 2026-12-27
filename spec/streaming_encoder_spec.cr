@@ -18,6 +18,17 @@ module StreamingEncoderSpecHelpers
               else
                 Zstd::StreamingEncoder.new(level: level, checksum: checksum)
               end
+    stream_frame(encoder, data, input_chunk, output_size, flush_at)
+  end
+
+  # Streams `data` through the given encoder in `input_chunk` pieces
+  # into `output_size` buffers, optionally flushing at the given
+  # offsets, and finishes the frame. Leaves the encoder finished; the
+  # caller owns any `reset` needed before reuse.
+  def stream_frame(encoder : Zstd::StreamingEncoder, data : Bytes,
+                   input_chunk : Int32 = 4096,
+                   output_size : Int32 = 4096,
+                   flush_at : Array(Int32) = [] of Int32) : Bytes
     collected = IO::Memory.new
     flush_index = 0
     offset = 0
@@ -287,12 +298,14 @@ class Minitest::Spec
   # {table, bytes_consumed}. Modes: 0 predefined, 1 RLE, 2 FSE
   # description, 3 repeat of the previous block's table.
 
-  # Collects sequence mode bytes (ll/of/ml triples flattened) of
-  # every compressed block in *frame*.
-  def zstd_streaming_sequence_modes(frame : Bytes) : Array(UInt8)
+  # Collects the named {ll, of, ml} mode triples of every compressed
+  # block in *frame*. Each field is the raw 2-bit sequences-section
+  # mode for that table type: 0 predefined, 1 RLE, 2 FSE description,
+  # 3 repeat of the previous block's table.
+  def zstd_streaming_sequence_modes(frame : Bytes) : Array(NamedTuple(ll: UInt8, of: UInt8, ml: UInt8))
     info = Zstd.frame_info(frame)
     pos = info.header_size
-    modes = [] of UInt8
+    modes = [] of NamedTuple(ll: UInt8, of: UInt8, ml: UInt8)
     loop do
       header = Zstd.read_u24_le(frame, pos)
       pos += 3
@@ -304,7 +317,10 @@ class Minitest::Spec
         seq_start = zstd_literals_section_size(payload)
         _n, seq_hdr = zstd_sequence_count(payload, seq_start)
         flags = payload[seq_start + seq_hdr]
-        modes << ((flags >> 6) & 3_u8) << ((flags >> 4) & 3_u8) << ((flags >> 2) & 3_u8)
+        ll_mode = (flags >> 6) & 3_u8
+        of_mode = (flags >> 4) & 3_u8
+        ml_mode = (flags >> 2) & 3_u8
+        modes << {ll: ll_mode, of: of_mode, ml: ml_mode}
       end
       pos += btype == Zstd::BlockType::RLE ? 1 : size
       break if last
@@ -1885,18 +1901,48 @@ describe "zstd streaming encoder custom FSE sequence tables" do
     frame_bytes = streaming_compress(data, input_chunk: 16384)
     assert_equal data, Zstd.decompress(frame_bytes), "streaming repeat-table roundtrip"
     modes = zstd_streaming_sequence_modes(frame_bytes)
-    assert modes.any? { |mode| mode == 3_u8 }, "repeat mode emitted: #{modes.inspect}"
+    refute modes.empty?, "modes present: #{modes.inspect}"
+    first = modes.first
+    assert(first[:ll] != 3_u8 && first[:of] != 3_u8 && first[:ml] != 3_u8,
+      "first block cannot repeat a previous table: #{first.inspect}")
+    assert modes.skip(1).any? { |mode| mode[:ll] == 3_u8 },
+      "LL repeat mode emitted in a later block: #{modes.inspect}"
+    assert modes.skip(1).any? { |mode| mode[:of] == 3_u8 },
+      "OF repeat mode emitted in a later block: #{modes.inspect}"
+    assert modes.skip(1).any? { |mode| mode[:ml] == 3_u8 },
+      "ML repeat mode emitted in a later block: #{modes.inspect}"
     assert_equal data, zstd_cli_decompress(frame_bytes), "CLI repeat-table" if zstd_cli
   end
 
   it "resets sequence table repeat state between frames on reuse" do
     data = Bytes.new(150_000) { |i| (97 + (i % 8)).to_u8 }
-    first = streaming_compress(data)
-    second = streaming_compress(data)
-    assert_equal first, second, "reused encoder reproduces first frame bytes"
+    fresh = streaming_compress(data)
+    encoder = Zstd::StreamingEncoder.new
+    first = stream_frame(encoder, data)
+    assert_equal fresh, first, "first frame matches a fresh encoder"
+    assert encoder.finished?, "first frame finished"
+    first_modes = zstd_streaming_sequence_modes(first)
+    refute first_modes.empty?, "modes present: #{first_modes.inspect}"
+    assert first_modes.skip(1).any? { |mode| mode[:ll] == 3_u8 } &&
+           first_modes.skip(1).any? { |mode| mode[:of] == 3_u8 } &&
+           first_modes.skip(1).any? { |mode| mode[:ml] == 3_u8 },
+      "first frame leaves repeat tables active for its later blocks: #{first_modes.inspect}"
+
+    # Reuse the same encoder for a second frame. If reset leaked the
+    # previous frame's sequence tables, the second frame's first block
+    # could select repeat mode (illegal with no previous table in the
+    # frame) and its bytes would differ from a fresh encoder's.
+    encoder.reset
+    assert_equal 0_u64, encoder.total_input_size, "reset clears totals"
+    refute encoder.finished?, "reset clears finished"
+    second = stream_frame(encoder, data)
+    assert_equal fresh, second, "post-reset frame matches a fresh encoder"
     assert_equal data, Zstd.decompress(second), "second frame roundtrip"
-    modes = zstd_streaming_sequence_modes(first)
-    refute modes.empty?, "modes present: #{modes.inspect}"
+    second_modes = zstd_streaming_sequence_modes(second)
+    assert_equal first_modes, second_modes, "post-reset mode triples match fresh frame"
+    second_first = second_modes.first
+    assert(second_first[:ll] != 3_u8 && second_first[:of] != 3_u8 && second_first[:ml] != 3_u8,
+      "post-reset first block must not repeat a previous frame's table: #{second_first.inspect}")
   end
 
   it "produces CLI decodable frames with custom tables at small caps" do
