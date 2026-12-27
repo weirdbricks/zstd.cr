@@ -145,6 +145,7 @@ module Zstd
 
   class BitWriter
     @finished : Bytes?
+    @finished_via_slice : Bool
 
     def initialize
       @buffer = Bytes.new(256)
@@ -152,15 +153,18 @@ module Zstd
       @bit_buf = 0_u64
       @bit_count = 0
       @finished = nil
+      @finished_via_slice = false
     end
 
     # Rewinds the writer for reuse, keeping the allocated buffer.
-    # Any `Bytes` previously returned by `finish` is invalid afterwards.
+    # Any `Bytes` previously returned by `finish` or `finish_slice` is
+    # invalid afterwards.
     def reset : Nil
       @length = 0
       @bit_buf = 0_u64
       @bit_count = 0
       @finished = nil
+      @finished_via_slice = false
     end
 
     # Grows the internal buffer up front so per-flush capacity checks
@@ -318,23 +322,35 @@ module Zstd
 
     def finish : Bytes
       if finished = @finished
+        raise Error.new("bit writer already finalized by finish_slice") if @finished_via_slice
         return finished
       end
-      write_bits(1_u64, 1)
-      flush_full_bytes
-      extra = @bit_count > 0 ? 1 : 0
-      ensure_capacity(extra) if extra > 0
-      @buffer[@length] = (@bit_buf & 0xFF_u64).to_u8 if extra > 0
-      final_size = @length + extra
-      result = Bytes.new(final_size)
-      @buffer[0, final_size].copy_to(result)
+      finalized = finalize_bits
+      result = Bytes.new(finalized.size)
+      finalized.copy_to(result)
       @finished = result
       result
     end
 
     # Like `finish` but returns a view of the internal buffer with no
-    # copy; valid only until the next `reset`, `finish`, or write.
+    # copy; valid only until the next `reset`. Idempotent: repeated calls
+    # return the same finalized slice. After this call, writes and
+    # `finish` are rejected.
     def finish_slice : Bytes
+      if finished = @finished
+        raise Error.new("bit writer already finished") unless @finished_via_slice
+        return finished
+      end
+      finalized = finalize_bits
+      @finished = finalized
+      @finished_via_slice = true
+      finalized
+    end
+
+    # Appends the end marker and flushes the remaining bits, returning a
+    # view of the finalized bytes in the internal buffer. The caller is
+    # responsible for caching the finalized state.
+    private def finalize_bits : Bytes
       write_bits(1_u64, 1)
       flush_full_bytes
       extra = @bit_count > 0 ? 1 : 0
