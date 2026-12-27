@@ -41,6 +41,16 @@ Hard constraints:
   repeat offsets, checksum and limit enforcement, `decompress_to_io`.
 - `src/zstd/encoder.cr` frame/block encoding, LZ77 match finder,
   sequence emission, raw/RLE/compressed block selection.
+- `src/zstd/streaming_encoder.cr` bounded-output streaming encoder
+  (`StreamingEncoder` feed/flush/finish/close/abandon-result state machine): pending
+  input/output buffers, LZ77 history window and repeat offsets across
+  blocks, incremental xxHash64 checksum, unknown-content-size frame
+  header, IO overloads and `compress_to_io`. `flush` and `close` write
+  non-final blocks only (`Last_Block = 0`); `close` drains pending flushed
+  output before sealing with `Status::Closed` (no final block/checksum),
+  `abandon` discards buffered input/pending output immediately, and
+  `finish` alone writes the final block + checksum. Self-contained block/FSE/
+  Huffman emission duplicated from `encoder.cr`.
 - `spec/spec_helper.cr` minitest setup and helpers (`bytes_of`,
   `random_bytes`, `zstd_cli`, `zstd_cli_compress`, `zstd_cli_decompress`).
 - `spec/interop_spec.cr`, `spec/roundtrip_spec.cr`, `spec/error_spec.cr`

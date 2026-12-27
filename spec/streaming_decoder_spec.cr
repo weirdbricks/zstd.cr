@@ -1,0 +1,1458 @@
+require "./spec_helper"
+require "../src/zstd/streaming_decoder"
+
+module StreamingDecoderSpecHelpers
+  # Feeds `compressed` through a fresh StreamingDecoder in fixed-size
+  # input chunks, draining into fixed-size output buffers, and returns
+  # the full decoded output. Terminates via `finish` at a frame boundary.
+  def streaming_decode(compressed : Bytes, input_chunk : Int32 = 4096,
+                       output_size : Int32 = 4096,
+                       max_size : Int32? = nil,
+                       max_window_size : UInt64 = Zstd::DEFAULT_MAX_WINDOW_SIZE,
+                       verify_checksum : Bool = true) : Bytes
+    decoder = Zstd::StreamingDecoder.new(max_size: max_size,
+      max_window_size: max_window_size, verify_checksum: verify_checksum)
+    collected = IO::Memory.new
+    offset = 0
+    # Feed every chunk (presented anew until fully consumed).
+    while offset < compressed.size
+      end_pos = Math.min(offset + input_chunk, compressed.size)
+      chunk = compressed[offset, end_pos - offset]
+      offset_in_chunk = 0
+      while offset_in_chunk < chunk.size
+        buffer = Bytes.new(output_size)
+        result = decoder.feed(chunk[offset_in_chunk,
+          chunk.size - offset_in_chunk], buffer)
+        if result.output_produced > 0
+          collected.write(buffer[0, result.output_produced])
+        end
+        offset_in_chunk += result.input_consumed
+        if result.input_consumed == 0 && result.output_produced == 0
+          flunk "streaming decoder made no progress on input chunk"
+        end
+      end
+      offset = end_pos
+    end
+    # Drain any pending output, then finish.
+    loop do
+      buffer = Bytes.new(output_size)
+      result = decoder.finished? ? decoder.finish(buffer) : drain_or_finish(decoder, buffer)
+      if result.output_produced > 0
+        collected.write(buffer[0, result.output_produced])
+      end
+      break if decoder.finished?
+      if result.needs_input? && result.output_produced == 0 &&
+         decoder.pending_output_size == 0
+        flunk "streaming decoder did not finish"
+      end
+    end
+    collected.to_slice.dup
+  end
+
+  def drain_or_finish(decoder : Zstd::StreamingDecoder, buffer : Bytes) \
+     : Zstd::StreamingDecoder::Result
+      if decoder.pending_output_size > 0
+        decoder.next_output(buffer)
+      else
+        decoder.finish(buffer)
+      end
+    end
+
+  # Decodes with the decoder under test after a frame completes; used to
+  # assert trailing garbage is rejected.
+  def streaming_finish(decoder : Zstd::StreamingDecoder) : Bytes
+    collected = IO::Memory.new
+    loop do
+      buffer = Bytes.new(64)
+      result = decoder.finished? ? decoder.finish(buffer) : drain_or_finish(decoder, buffer)
+      if result.output_produced > 0
+        collected.write(buffer[0, result.output_produced])
+      end
+      break if decoder.finished?
+      flunk "no progress while finishing" if result.needs_input? &&
+                                             result.output_produced == 0 &&
+                                             decoder.pending_output_size == 0
+    end
+    collected.to_slice.dup
+  end
+
+  def skippable_frame(payload : Bytes, variant : UInt8 = 0_u8) : Bytes
+    io = IO::Memory.new
+    magic = 0x184D2A50_u32 | variant.to_u32
+    io.write_bytes(magic, IO::ByteFormat::LittleEndian)
+    io.write_bytes(payload.size.to_u32, IO::ByteFormat::LittleEndian)
+    io.write(payload)
+    io.to_slice.dup
+  end
+
+  def join_frames(parts : Array(Bytes)) : Bytes
+    io = IO::Memory.new
+    parts.each { |part| io.write(part) }
+    io.to_slice.dup
+  end
+
+  def dictionary_frame(data : Bytes) : Bytes
+    # Hand-built standard frame: descriptor with a one-byte nonzero
+    # dictionary id, a window descriptor, then one raw last block.
+    io = IO::Memory.new
+    io.write_bytes(Zstd::MAGIC, IO::ByteFormat::LittleEndian)
+    io.write_byte(0x01_u8)                         # dictionary-id flag 1, no FCS, not single segment
+    io.write_byte(0x00_u8)                         # window descriptor (1 KiB window)
+    io.write_byte(0xAB_u8)                         # nonzero dictionary id
+    block_header = 1_u32 | (data.size.to_u32 << 3) # last, raw type 0
+    io.write_byte((block_header & 0xFF).to_u8)
+    io.write_byte(((block_header >> 8) & 0xFF).to_u8)
+    io.write_byte(((block_header >> 16) & 0xFF).to_u8)
+    io.write(data)
+    io.to_slice.dup
+  end
+
+  def streaming_via(decoder : Zstd::StreamingDecoder,
+                    compressed : Bytes) : Bytes
+    collected = IO::Memory.new
+    buffer = Bytes.new(128)
+    result = decoder.feed(compressed, buffer)
+    collected.write(buffer[0, result.output_produced]) \
+      if result.output_produced > 0
+    collected.write(streaming_finish(decoder))
+    collected.to_slice.dup
+  end
+
+  # Little-endian encoding of `value` in `size` bytes, for hand-built
+  # headers in the resumable-header specs.
+  def sd_le_bytes(value : UInt32, size : Int32) : Bytes
+    Bytes.new(size) { |i| ((value >> (8 * i)) & 0xFF_u32).to_u8 }
+  end
+
+  def sd_le64(value : UInt64) : Bytes
+    Bytes.new(8) { |i| ((value >> (8 * i)) & 0xFF_u64).to_u8 }
+  end
+
+  # Window descriptor byte encoding `window` (must be exactly
+  # representable: 1024 * 2^n plus a multiple of base/8).
+  def sd_window_descriptor(window : UInt64) : UInt8
+    (0..31).each do |exp|
+      base = 1_u64 << (10 + exp)
+      next if window < base
+      step = base >> 3
+      next if window >= base + (step << 3)
+      rest = window - base
+      next if (rest % step) != 0
+      return ((exp << 3) | (rest / step).to_i).to_u8
+    end
+    raise "window size #{window} is not representable"
+  end
+
+  def sd_did_field_size(flag : UInt8) : Int32
+    case flag
+    when 0_u8 then 0
+    when 1_u8 then 1
+    when 2_u8 then 2
+    else           4
+    end
+  end
+
+  def sd_fcs_field_size(flag : UInt8, single_segment : Bool) : Int32
+    return single_segment ? 1 : 0 if flag == 0_u8
+    case flag
+    when 1_u8 then 2
+    when 2_u8 then 4
+    else           8
+    end
+  end
+
+  def sd_write_content_size(io : IO::Memory, fcs_size : Int32,
+                            content_size : UInt64?) : Nil
+    return if fcs_size == 0
+    fcs = content_size || raise "content_size required for this descriptor"
+    case fcs_size
+    when 1 then io.write_byte(fcs.to_u8)
+    when 2
+      raise "2-byte content size needs a value >= 256" if fcs < 256_u64
+      io.write(sd_le_bytes((fcs - 256_u64).to_u32, 2))
+    when 4 then io.write(sd_le_bytes(fcs.to_u32, 4))
+    else        io.write(sd_le64(fcs))
+    end
+    nil
+  end
+
+  # Hand-built standard frame with a single last block whose header
+  # fields are selected by `descriptor`: window (from `window_size`,
+  # unless single-segment), dictionary id field (`dictionary_id`
+  # truncated to the flag's field size), and frame content size
+  # field (`content_size`, required when the flag selects a field;
+  # written as value-256 for the 2-byte field). With `rle`, the block
+  # is an RLE block repeating payload's first byte `payload.size`
+  # times. When the descriptor's checksum bit is set, the correct
+  # content checksum of `payload` is appended.
+  def sd_hand_frame(payload : Bytes, descriptor : UInt8,
+                    window_size : UInt64 = 1024_u64,
+                    dictionary_id : UInt32 = 0_u32,
+                    content_size : UInt64? = nil,
+                    rle : Bool = false) : Bytes
+    io = IO::Memory.new
+    io.write(sd_le_bytes(Zstd::MAGIC, 4))
+    io.write_byte(descriptor)
+    single_segment = (descriptor & 0x20_u8) != 0
+    unless single_segment
+      io.write_byte(sd_window_descriptor(window_size))
+    end
+    did_size = sd_did_field_size(descriptor & 0x03_u8)
+    io.write(sd_le_bytes(dictionary_id, did_size)) if did_size > 0
+    fcs_size = sd_fcs_field_size((descriptor >> 6) & 0x03_u8, single_segment)
+    sd_write_content_size(io, fcs_size, content_size)
+    block_type = rle ? 1_u32 : 0_u32
+    block_header = 1_u32 | (block_type << 1) | (payload.size.to_u32 << 3)
+    io.write(sd_le_bytes(block_header, 3))
+    if rle
+      io.write_byte(payload.empty? ? 0_u8 : payload[0])
+    else
+      io.write(payload)
+    end
+    if (descriptor & 0x04_u8) != 0
+      digest = (Zstd::XXH64.digest(payload) & 0xFFFFFFFF_u64).to_u32
+      io.write(sd_le_bytes(digest, 4))
+    end
+    io.to_slice.dup
+  end
+
+  # Offsets of every block header in a single standard frame.
+  def sd_block_header_offsets(frame : Bytes) : Array(Int32)
+    offsets = [] of Int32
+    pos = Zstd.frame_info(frame).header_size
+    loop do
+      offsets << pos
+      value = Zstd.read_u24_le(frame, pos)
+      pos += 3
+      last = (value & 1_u32) != 0
+      block_type = ((value >> 1) & 3_u32).to_u8
+      size = (value >> 3).to_i32
+      pos += block_type == 1_u8 ? 1 : size
+      break if last
+    end
+    offsets
+  end
+
+  # Feeds all of `input` to `decoder` (re-presenting any unconsumed
+  # tail), collects the output produced, and drains pending output.
+  def sd_collect(decoder : Zstd::StreamingDecoder, input : Bytes,
+                 output_size : Int32 = 64) : Bytes
+    collected = IO::Memory.new
+    offset = 0
+    while offset < input.size
+      buffer = Bytes.new(output_size)
+      result = decoder.feed(input[offset, input.size - offset], buffer)
+      collected.write(buffer[0, result.output_produced]) \
+        if result.output_produced > 0
+      offset += result.input_consumed
+      if result.input_consumed == 0 && result.output_produced == 0
+        flunk "streaming decoder made no progress in sd_collect"
+      end
+    end
+    while decoder.pending_output_size > 0
+      buffer = Bytes.new(output_size)
+      result = decoder.next_output(buffer)
+      collected.write(buffer[0, result.output_produced]) \
+        if result.output_produced > 0
+      flunk "streaming decoder made no progress draining" \
+             if result.output_produced == 0
+    end
+    collected.to_slice.dup
+  end
+
+  # Feeds `frame` one byte at a time, asserting the complete-frame
+  # `frame_info` fields become visible exactly when the header's last
+  # byte arrives, then returns the decoder positioned after the
+  # header (any output already produced is discarded by the caller
+  # via `sd_collect` on the remainder).
+  def sd_feed_header_bytewise(decoder : Zstd::StreamingDecoder,
+                              frame : Bytes) : Nil
+    info = Zstd.frame_info(frame)
+    header_size = info.header_size
+    (0...header_size).each do |i|
+      buffer = Bytes.new(16)
+      decoder.feed(frame[i, 1], buffer)
+      if i + 1 < header_size
+        assert_nil decoder.frame_header,
+          "header visible early after #{i + 1} bytes"
+        assert_nil decoder.frame_info,
+          "frame_info visible early after #{i + 1} bytes"
+        refute decoder.current_frame?,
+          "current_frame? early after #{i + 1} bytes"
+      else
+        header = decoder.frame_header ||
+                 raise "frame_header missing after complete header"
+        assert decoder.current_frame?, "current_frame? after header"
+        snapshot = decoder.frame_info ||
+                   raise "frame_info missing after complete header"
+        assert_equal info.window_size, snapshot.window_size, "window size"
+        assert_equal info.frame_content_size, snapshot.content_size,
+          "content size"
+        assert_equal info.dictionary_id, snapshot.dictionary_id,
+          "dictionary id"
+        assert_equal info.content_checksum?, snapshot.checksum?,
+          "checksum flag"
+        assert_equal info.single_segment?, snapshot.single_segment?,
+          "single-segment flag"
+        assert_equal info.descriptor, snapshot.descriptor, "descriptor"
+        assert_equal info.header_size, snapshot.header_size, "header size"
+        assert_equal info.frame_content_size_flag,
+          snapshot.content_size_flag, "content-size flag"
+        assert_equal info.dictionary_id_flag, snapshot.dictionary_id_flag,
+          "dictionary-id flag"
+        assert_equal info.window_size, header.window_size,
+          "frame_header window size"
+        assert_equal info.frame_content_size,
+          header.frame_content_size, "frame_header content size"
+      end
+    end
+    nil
+  end
+end
+
+class Minitest::Spec
+  include StreamingDecoderSpecHelpers
+end
+
+describe "zstd streaming decoder chunk boundaries" do
+  it "decodes one byte at a time identically to Decoder" do
+    payloads = [
+      bytes_of(""),
+      bytes_of("hello streaming world"),
+      ("abc123" * 300).to_slice.dup,
+      Bytes.new(256, &.to_u8),
+      random_bytes(4096, 7001_u64),
+    ]
+    payloads.each do |data|
+      compressed = Zstd.compress(data)
+      expected = Zstd.decompress(compressed)
+      actual = streaming_decode(compressed, input_chunk: 1, output_size: 13)
+      assert_equal expected, actual, "byte-at-a-time mismatch size=#{data.size}"
+      assert_equal data, actual, "roundtrip mismatch size=#{data.size}"
+    end
+  end
+
+  it "decodes identical output for every input split offset" do
+    data = join_frames([("pattern-0123456789-" * 40).to_slice.dup,
+                        random_bytes(257, 7002_u64)])
+    compressed = Zstd.compress(data)
+    expected = Zstd.decompress(compressed)
+    (0..compressed.size).each do |split|
+      decoder = Zstd::StreamingDecoder.new
+      collected = IO::Memory.new
+      # Phase 1: bytes before the split, drained with a tiny buffer.
+      first = compressed[0, split]
+      offset = 0
+      while offset < first.size
+        chunk = first[offset, first.size - offset]
+        buffer = Bytes.new(7)
+        result = decoder.feed(chunk, buffer)
+        collected.write(buffer[0, result.output_produced]) \
+          if result.output_produced > 0
+        offset += result.input_consumed
+        flunk "no progress at split #{split}" \
+          if result.input_consumed == 0 && result.output_produced == 0
+      end
+      # Phase 2: the remainder, one byte at a time.
+      pos = split
+      while pos < compressed.size
+        buffer = Bytes.new(5)
+        result = decoder.feed(compressed[pos, 1], buffer)
+        collected.write(buffer[0, result.output_produced]) \
+          if result.output_produced > 0
+        pos += result.input_consumed
+        if result.input_consumed == 0 && result.output_produced == 0
+          flunk "no progress in phase 2 at split #{split}"
+        end
+      end
+      collected.write(streaming_finish(decoder))
+      assert_equal expected, collected.to_slice,
+        "mismatch for split=#{split}"
+    end
+  end
+
+  it "handles splits inside magic, header, block, literals, and checksum" do
+    data = ("literals and sequences split everywhere " * 30).to_slice.dup
+    compressed = Zstd.compress(data, level: 9)
+    # Split at every single offset with a single-byte second chunk.
+    (0...compressed.size).each do |split|
+      decoder = Zstd::StreamingDecoder.new
+      collected = IO::Memory.new
+      buffer = Bytes.new(4096)
+      result = decoder.feed(compressed[0, split], buffer)
+      collected.write(buffer[0, result.output_produced]) \
+        if result.output_produced > 0
+      rest = compressed[split, compressed.size - split]
+      offset = 0
+      while offset < rest.size
+        chunk = rest[offset, Math.min(3, rest.size - offset)]
+        buffer = Bytes.new(11)
+        result = decoder.feed(chunk, buffer)
+        collected.write(buffer[0, result.output_produced]) \
+          if result.output_produced > 0
+        offset += result.input_consumed
+      end
+      collected.write(streaming_finish(decoder))
+      assert_equal data, collected.to_slice, "mismatch at split=#{split}"
+    end
+  end
+end
+
+describe "zstd streaming decoder bounded output" do
+  it "drains with tiny output buffers of 1, 7, and 64 bytes" do
+    data = ("tiny buffer draining works " * 120).to_slice.dup
+    compressed = Zstd.compress(data)
+    [1, 7, 64].each do |size|
+      actual = streaming_decode(compressed, input_chunk: 4096,
+        output_size: size)
+      assert_equal data, actual, "output buffer size #{size}"
+    end
+  end
+
+  it "reports output full then needs input as it makes progress" do
+    data = "status reporting payload " * 40
+    compressed = Zstd.compress(data.to_slice)
+    decoder = Zstd::StreamingDecoder.new
+    buffer = Bytes.new(1)
+    saw_full = false
+    saw_needs = false
+    saw_frame_complete = false
+    result = decoder.feed(compressed, buffer)
+    saw_full ||= result.output_full?
+    saw_needs ||= result.needs_input?
+    saw_frame_complete ||= result.frame_complete?
+    while !decoder.finished?
+      result = if decoder.pending_output_size > 0
+                 decoder.next_output(buffer)
+               else
+                 decoder.finish(buffer)
+               end
+      saw_full ||= result.output_full?
+      saw_needs ||= result.needs_input?
+      saw_frame_complete ||= result.frame_complete?
+      break if decoder.finished?
+    end
+    unless decoder.finished?
+      result = decoder.finish(buffer)
+      saw_frame_complete ||= result.frame_complete?
+    end
+    assert saw_full || saw_frame_complete,
+      "expected progress through a full output buffer"
+    assert saw_frame_complete, "expected a FrameComplete status"
+    assert decoder.finished?, "decoder should be finished"
+    assert decoder.frames_completed >= 1, "expected completed frame count"
+  end
+
+  it "accepts an empty output buffer without losing output" do
+    data = bytes_of("empty output buffer payload")
+    compressed = Zstd.compress(data)
+    decoder = Zstd::StreamingDecoder.new
+    result = decoder.feed(compressed, Bytes.empty)
+    # No output could be written; decoding must be resumable by draining.
+    assert_equal 0, result.output_produced
+    collected = IO::Memory.new
+    loop do
+      buffer = Bytes.new(4)
+      step = decoder.pending_output_size > 0 ? decoder.next_output(buffer) : decoder.finish(buffer)
+      collected.write(buffer[0, step.output_produced]) \
+        if step.output_produced > 0
+      break if decoder.finished?
+    end
+    assert_equal data, collected.to_slice
+  end
+
+  it "decompress_chunk returns bounded chunks that reassemble" do
+    data = ("chunked convenience api " * 200).to_slice.dup
+    compressed = Zstd.compress(data)
+    decoder = Zstd::StreamingDecoder.new
+    collected = IO::Memory.new
+    # Feed in 32-byte pieces; each call returns what it can produce.
+    offset = 0
+    while offset < compressed.size
+      piece = compressed[offset, Math.min(32, compressed.size - offset)]
+      chunk = decoder.decompress_chunk(piece, max_output: 17)
+      collected.write(chunk)
+      offset += piece.size
+    end
+    collected.write(streaming_finish(decoder))
+    assert_equal data, collected.to_slice
+  end
+end
+
+describe "zstd streaming decoder multi-block and multi-frame" do
+  it "decodes multi-block frames larger than 128 KiB incrementally" do
+    pattern = "0123456789abcdef" * 8
+    data = (pattern * 2400).to_slice.dup # ~300 KiB, several blocks
+    compressed = Zstd.compress(data)
+    assert compressed.size < data.size, "expected compressible frame"
+    assert_equal data, streaming_decode(compressed, input_chunk: 1024,
+      output_size: 512)
+    assert_equal data, streaming_decode(compressed, input_chunk: 65536,
+      output_size: 1)
+  end
+
+  it "decodes concatenated frames in order" do
+    parts = [bytes_of("first frame payload "), bytes_of(""),
+             ("second" * 500).to_slice.dup, random_bytes(2048, 7003_u64)]
+    stream = join_frames(parts.map { |part| Zstd.compress(part) })
+    expected = Zstd.decompress(stream)
+    actual = streaming_decode(stream, input_chunk: 13, output_size: 29)
+    assert_equal expected, actual
+    expected_concat = IO::Memory.new
+    parts.each { |part| expected_concat.write(part) }
+    assert_equal expected_concat.to_slice, actual
+  end
+
+  it "skips skippable frames between standard frames" do
+    first = Zstd.compress(bytes_of("before skippable"))
+    skipped = skippable_frame(bytes_of("skip me please"), 0x0F_u8)
+    empty_skip = skippable_frame(Bytes.empty)
+    last = Zstd.compress(bytes_of(" after skippable"))
+    stream = join_frames([skipped, first, empty_skip, last, skipped])
+    expected = bytes_of("before skippable after skippable")
+    assert_equal expected, Zstd.decompress(stream)
+    assert_equal expected, streaming_decode(stream, input_chunk: 3,
+      output_size: 7)
+  end
+
+  it "decodes an empty frame and finishes cleanly" do
+    compressed = Zstd.compress(Bytes.empty)
+    decoder = Zstd::StreamingDecoder.new
+    buffer = Bytes.new(16)
+    result = decoder.feed(compressed, buffer)
+    assert_equal 0, result.output_produced
+    assert_equal compressed.size, result.input_consumed
+    assert result.frame_complete?, "expected FrameComplete for empty frame"
+    assert_equal 0, streaming_finish(decoder).size
+    assert decoder.finished?
+  end
+
+  it "finishes when only a skippable frame was fed" do
+    stream = skippable_frame(bytes_of("only skippable"))
+    assert_equal Bytes.empty, streaming_decode(stream, input_chunk: 2,
+      output_size: 4)
+  end
+end
+
+describe "zstd streaming decoder truncation and completion" do
+  it "waits for more input on truncated data then completes" do
+    data = ("truncated then completed " * 60).to_slice.dup
+    compressed = Zstd.compress(data)
+    decoder = Zstd::StreamingDecoder.new
+    buffer = Bytes.new(128)
+    result = decoder.feed(compressed[0, compressed.size - 5], buffer)
+    assert result.needs_input? || result.output_full?,
+      "expected need-more-input state, got #{result.status}"
+    # Supplying the tail completes the frame.
+    collected = IO::Memory.new
+    collected.write(buffer[0, result.output_produced]) \
+      if result.output_produced > 0
+    tail = compressed[compressed.size - 5, 5]
+    offset = 0
+    while offset < tail.size
+      chunk = tail[offset, tail.size - offset]
+      buffer = Bytes.new(33)
+      step = decoder.feed(chunk, buffer)
+      collected.write(buffer[0, step.output_produced]) \
+        if step.output_produced > 0
+      offset += step.input_consumed
+    end
+    collected.write(streaming_finish(decoder))
+    assert_equal data, collected.to_slice
+  end
+
+  it "raises when finished mid-frame" do
+    compressed = Zstd.compress(bytes_of("mid frame finish payload"))
+    decoder = Zstd::StreamingDecoder.new
+    buffer = Bytes.new(64)
+    decoder.feed(compressed[0, compressed.size - 2], buffer)
+    assert_raises(Zstd::CorruptionError) { decoder.finish(Bytes.new(64)) }
+  end
+
+  it "raises when finished with no input at all" do
+    decoder = Zstd::StreamingDecoder.new
+    assert_raises(Zstd::CorruptionError) { decoder.finish(Bytes.new(8)) }
+  end
+
+  it "raises on truncated magic at finish" do
+    decoder = Zstd::StreamingDecoder.new
+    decoder.feed(Bytes.new(2) { |i| [0x28_u8, 0xB5_u8][i] }, Bytes.new(8))
+    assert_raises(Zstd::CorruptionError) { decoder.finish(Bytes.new(8)) }
+  end
+end
+
+describe "zstd streaming decoder malformed input" do
+  it "raises CorruptionError on invalid magic" do
+    decoder = Zstd::StreamingDecoder.new
+    garbage = bytes_of("this is not a zstd frame at all.....")
+    assert_raises(Zstd::CorruptionError) do
+      decoder.feed(garbage, Bytes.new(64))
+    end
+  end
+
+  it "raises CorruptionError on trailing garbage after a frame" do
+    compressed = Zstd.compress(bytes_of("clean frame payload"))
+    decoder = Zstd::StreamingDecoder.new
+    buffer = Bytes.new(64)
+    decoder.feed(compressed, buffer)
+    garbage = bytes_of("trailing garbage bytes!")
+    assert_raises(Zstd::CorruptionError) do
+      decoder.feed(garbage, Bytes.new(64))
+    end
+  end
+
+  it "raises CorruptionError on a corrupted compressed block" do
+    data = ("corruption target payload " * 80).to_slice.dup
+    compressed = Zstd.compress(data, level: 9).dup
+    # Turn the first block into the reserved block type (bits 2..1 = 3).
+    offset = Zstd.frame_info(compressed).header_size
+    compressed[offset] = (compressed[offset] | 0x06_u8)
+    assert_raises(Zstd::CorruptionError) do
+      streaming_decode(compressed, input_chunk: 4096, output_size: 4096)
+    end
+  end
+
+  it "raises CorruptionError on a flipped compressed payload byte" do
+    data = ("corruption target payload " * 80).to_slice.dup
+    compressed = Zstd.compress(data, level: 9).dup
+    flip_at = Math.min(compressed.size - 2, 40)
+    compressed[flip_at] = (compressed[flip_at] ^ 0xFF_u8)
+    assert_raises(Zstd::CorruptionError) do
+      streaming_decode(compressed, input_chunk: 4096, output_size: 4096)
+    end
+  end
+
+  it "raises UnsupportedError on a nonzero dictionary id" do
+    frame = dictionary_frame(bytes_of("dictionary payload"))
+    decoder = Zstd::StreamingDecoder.new
+    assert_raises(Zstd::UnsupportedError) do
+      decoder.feed(frame, Bytes.new(64))
+    end
+  end
+
+  it "raises after finish until reset" do
+    compressed = Zstd.compress(bytes_of("reuse after finish"))
+    decoder = Zstd::StreamingDecoder.new
+    decoder.feed(compressed, Bytes.new(64))
+    streaming_finish(decoder)
+    assert decoder.finished?
+    assert_raises(Zstd::Error) do
+      decoder.feed(compressed, Bytes.new(64))
+    end
+  end
+end
+
+describe "zstd streaming decoder limits and checksum" do
+  it "enforces max_size across the whole stream" do
+    data = ("limit enforcement payload " * 100).to_slice.dup
+    compressed = Zstd.compress(data)
+    assert_raises(Zstd::LimitError) do
+      streaming_decode(compressed, max_size: 128)
+    end
+    # Exactly at the limit succeeds.
+    assert_equal data, streaming_decode(compressed, max_size: data.size)
+  end
+
+  it "enforces max_size cumulatively over concatenated frames" do
+    first = Zstd.compress(bytes_of("a" * 100))
+    second = Zstd.compress(bytes_of("b" * 100))
+    stream = join_frames([first, second])
+    assert_raises(Zstd::LimitError) do
+      streaming_decode(stream, max_size: 150)
+    end
+  end
+
+  it "enforces max_window_size" do
+    data = ("window limit payload " * 500).to_slice.dup
+    compressed = Zstd.compress(data, level: 19)
+    info = Zstd.frame_info(compressed)
+    assert info.window_size > 1024_u64, "test needs a larger window fixture"
+    assert_raises(Zstd::LimitError) do
+      streaming_decode(compressed, max_window_size: 1024_u64)
+    end
+  end
+
+  it "verifies the content checksum" do
+    data = ("checksum payload " * 100).to_slice.dup
+    compressed = Zstd.compress(data).dup
+    # Corrupt the final checksum byte.
+    last = compressed.size - 1
+    compressed[last] = (compressed[last] ^ 0xFF_u8)
+    assert_raises(Zstd::CorruptionError) do
+      streaming_decode(compressed)
+    end
+    # With verificationdisabled the same frame decodes.
+    assert_equal data, streaming_decode(compressed, verify_checksum: false)
+  end
+
+  it "decodes frames without a checksum flag" do
+    data = ("no checksum payload " * 100).to_slice.dup
+    compressed = Zstd.compress(data, checksum: false)
+    assert_equal data, streaming_decode(compressed, input_chunk: 7,
+      output_size: 9)
+  end
+end
+
+describe "zstd streaming decoder reuse" do
+  it "supports repeated sessions after reset" do
+    decoder = Zstd::StreamingDecoder.new
+    payloads = [bytes_of("session one"), ("session two " * 200).to_slice.dup,
+                Bytes.empty, random_bytes(3000, 7004_u64)]
+    payloads.each do |data|
+      compressed = Zstd.compress(data)
+      collected = IO::Memory.new
+      offset = 0
+      while offset < compressed.size
+        chunk = compressed[offset, Math.min(64, compressed.size - offset)]
+        buffer = Bytes.new(31)
+        result = decoder.feed(chunk, buffer)
+        collected.write(buffer[0, result.output_produced]) \
+          if result.output_produced > 0
+        offset += result.input_consumed
+      end
+      collected.write(streaming_finish(decoder))
+      assert_equal data, collected.to_slice
+      decoder.reset
+      refute decoder.finished?, "reset must clear finished state"
+    end
+  end
+
+  it "can be reused for a second stream without reset after finishing" do
+    # Finishing one stream and starting another requires reset; verify
+    # counters restart.
+    decoder = Zstd::StreamingDecoder.new
+    first = Zstd.compress(bytes_of("first stream"))
+    output = streaming_via(decoder, first)
+    assert_equal bytes_of("first stream"), output
+    assert_equal 1, decoder.frames_completed
+    decoder.reset
+    assert_equal 0_i32, decoder.frames_completed
+    assert_equal 0_u64, decoder.total_produced
+    second = Zstd.compress(bytes_of("second stream payload"))
+    assert_equal bytes_of("second stream payload"),
+      streaming_via(decoder, second)
+  end
+end
+
+describe "zstd streaming decoder CLI interop" do
+  it "decodes CLI frames byte at a time" do
+    skip "zstd CLI not installed" unless zstd_cli
+    data = ("cli generated streaming payload " * 300).to_slice.dup
+    ["-1", "-3", "-9", "-19"].each do |level|
+      frame = zstd_cli_compress(data, [level])
+      expected = Zstd.decompress(frame)
+      actual = streaming_decode(frame, input_chunk: 1, output_size: 17)
+      assert_equal expected, actual, "level #{level}"
+      assert_equal data, actual, "level #{level}"
+    end
+  end
+
+  it "decodes CLI frames with custom tables and RLE or raw blocks" do
+    skip "zstd CLI not installed" unless zstd_cli
+    cases = [] of NamedTuple(name: String, data: Bytes, args: Array(String))
+    cases << {name: "rle", data: Bytes.new(50_000) { 0x61_u8 },
+              args: ["-3"]}
+    cases << {name: "random", data: random_bytes(70_000, 7005_u64),
+              args: ["-3"]}
+    cases << {name: "text19", data: ("entropy rich text! " * 4000).to_slice.dup,
+              args: ["-19"]}
+    cases << {name: "nocheck", data: bytes_of("no checksum from cli"),
+              args: ["--no-check"]}
+    cases.each do |test_case|
+      frame = zstd_cli_compress(test_case[:data], test_case[:args])
+      assert_equal test_case[:data],
+        streaming_decode(frame, input_chunk: 333, output_size: 129),
+        "case #{test_case[:name]}"
+    end
+  end
+
+  it "decodes a CLI multi-block frame incrementally" do
+    skip "zstd CLI not installed" unless zstd_cli
+    data = (("0123456789abcdef" * 8) * 3000).to_slice.dup
+    frame = zstd_cli_compress(data, ["-3"])
+    decoder = Zstd::StreamingDecoder.new
+    collected = IO::Memory.new
+    offset = 0
+    while offset < frame.size
+      chunk = frame[offset, Math.min(8192, frame.size - offset)]
+      buffer = Bytes.new(1024)
+      result = decoder.feed(chunk, buffer)
+      collected.write(buffer[0, result.output_produced]) \
+        if result.output_produced > 0
+      offset += result.input_consumed
+    end
+    collected.write(streaming_finish(decoder))
+    assert_equal data, collected.to_slice
+    assert decoder.frames_completed >= 1
+  end
+end
+
+describe "zstd streaming decoder resumable frame headers" do
+  it "parses every header byte prefix one byte at a time for all field sizes" do
+    payloads = {
+      "none"   => bytes_of("header fields none"),
+      "window" => ("window descriptor payload " * 20).to_slice.dup,
+      "did0"   => bytes_of("zero dictionary id payload"),
+      "check"  => bytes_of("checksum flagged payload"),
+      "single" => bytes_of("single segment payload"),
+    }
+    cases = [] of NamedTuple(name: String, frame: Bytes, payload: Bytes)
+    cases << {name: "no optional fields", payload: payloads["none"],
+              frame: sd_hand_frame(payloads["none"], 0x00_u8,
+                window_size: 4096_u64)}
+    # Window descriptor, dictionary-id flag 1 (zero id), checksum on.
+    cases << {name: "window did1 zero checksum", payload: payloads["window"],
+              frame: sd_hand_frame(payloads["window"], 0x05_u8,
+                window_size: 8192_u64, dictionary_id: 0_u32)}
+    # Dictionary-id flag 2 (zero id), no content size.
+    cases << {name: "window did2 zero", payload: payloads["did0"],
+              frame: sd_hand_frame(payloads["did0"], 0x02_u8,
+                window_size: 2048_u64, dictionary_id: 0_u32)}
+    # Dictionary-id flag 3 (zero id), checksum on.
+    cases << {name:    "window did3 zero checksum",
+              payload: payloads["check"],
+              frame:   sd_hand_frame(payloads["check"], 0x07_u8,
+                window_size: 1024_u64, dictionary_id: 0_u32)}
+    # Single-segment with implicit 1-byte content size.
+    cases << {name: "single segment fcs1", payload: payloads["single"],
+              frame: sd_hand_frame(payloads["single"], 0x20_u8,
+                content_size: payloads["single"].size.to_u64)}
+    # Single-segment with 2-byte content size (value stored minus 256).
+    single2 = ("single segment two byte " * 20).to_slice.dup
+    cases << {name: "single segment fcs2", payload: single2,
+              frame: sd_hand_frame(single2, 0x60_u8,
+                content_size: single2.size.to_u64)}
+    # Non-single-segment content sizes of every field size.
+    fcs2 = ("content size two bytes " * 30).to_slice.dup
+    cases << {name: "fcs2 did0", payload: fcs2,
+              frame: sd_hand_frame(fcs2, 0x40_u8, window_size: 4096_u64,
+                content_size: fcs2.size.to_u64)}
+    fcs4 = ("content size four bytes payload " * 10).to_slice.dup
+    cases << {name: "fcs4 did1 zero checksum", payload: fcs4,
+              frame: sd_hand_frame(fcs4, 0x85_u8, window_size: 4096_u64,
+                dictionary_id: 0_u32, content_size: fcs4.size.to_u64)}
+    fcs8 = bytes_of("content size eight bytes")
+    cases << {name: "fcs8 did2 zero", payload: fcs8,
+              frame: sd_hand_frame(fcs8, 0xC2_u8, window_size: 1024_u64,
+                dictionary_id: 0_u32, content_size: fcs8.size.to_u64)}
+    cases << {name: "fcs8 did3 zero checksum", payload: fcs8,
+              frame: sd_hand_frame(fcs8, 0xC7_u8, window_size: 2048_u64,
+                dictionary_id: 0_u32, content_size: fcs8.size.to_u64)}
+    cases.each do |test_case|
+      frame = test_case[:frame]
+      payload = test_case[:payload]
+      assert_equal payload, Zstd.decompress(frame),
+        "hand-built frame must decode in Decoder: #{test_case[:name]}"
+      # Every two-chunk split of the header, then byte-at-a-time.
+      header_size = Zstd.frame_info(frame).header_size
+      (0..header_size).each do |split|
+        decoder = Zstd::StreamingDecoder.new
+        collected = IO::Memory.new
+        collected.write(sd_collect(decoder, frame[0, split]))
+        assert (decoder.frame_header.nil? || split == header_size),
+          "header completed early at split #{split}: #{test_case[:name]}"
+        rest_offset = split
+        while rest_offset < frame.size
+          buffer = Bytes.new(32)
+          result = decoder.feed(frame[rest_offset, 1], buffer)
+          collected.write(buffer[0, result.output_produced]) \
+            if result.output_produced > 0
+          rest_offset += result.input_consumed
+          flunk "no progress at #{test_case[:name]} split #{split}" \
+            if result.input_consumed == 0 && result.output_produced == 0
+          if split < header_size && rest_offset == header_size
+            assert decoder.frame_header,
+              "header missing after completion: #{test_case[:name]}"
+          end
+        end
+        collected.write(streaming_finish(decoder))
+        assert_equal payload, collected.to_slice,
+          "split #{split}: #{test_case[:name]}"
+      end
+      # Byte-at-a-time with full field visibility assertions.
+      decoder = Zstd::StreamingDecoder.new
+      sd_feed_header_bytewise(decoder, frame)
+      collected = IO::Memory.new
+      collected.write(sd_collect(decoder,
+        frame[Zstd.frame_info(frame).header_size,
+          frame.size - Zstd.frame_info(frame).header_size]))
+      collected.write(streaming_finish(decoder))
+      assert_equal payload, collected.to_slice,
+        "bytewise fields: #{test_case[:name]}"
+    end
+  end
+
+  it "exposes encoder frame fields bytewise and per flag combination" do
+    combos = [] of NamedTuple(name: String, data: Bytes,
+      checksum: Bool, level: Int32)
+    combos << {name: "empty checksum", data: Bytes.empty,
+               checksum: true, level: 3}
+    combos << {name: "empty no checksum", data: Bytes.empty,
+               checksum: false, level: 3}
+    combos << {name: "small checksum", data: bytes_of("small"),
+               checksum: true, level: 3}
+    combos << {name: "small no checksum", data: bytes_of("small"),
+               checksum: false, level: 1}
+    combos << {name: "larger level 19", data: ("level nineteen " * 200).to_slice.dup,
+               checksum: true, level: 19}
+    combos << {name: "larger no checksum", data: random_bytes(5000, 8001_u64),
+               checksum: false, level: 3}
+    combos.each do |combo|
+      frame = Zstd.compress(combo[:data], level: combo[:level],
+        checksum: combo[:checksum])
+      decoder = Zstd::StreamingDecoder.new
+      sd_feed_header_bytewise(decoder, frame)
+      rest = frame[Zstd.frame_info(frame).header_size,
+        frame.size - Zstd.frame_info(frame).header_size]
+      collected = IO::Memory.new
+      collected.write(sd_collect(decoder, rest))
+      collected.write(streaming_finish(decoder))
+      assert_equal combo[:data], collected.to_slice, combo[:name]
+      assert_nil decoder.frame_header,
+        "header cleared after frame: #{combo[:name]}"
+      assert_nil decoder.frame_info,
+        "frame_info cleared after frame: #{combo[:name]}"
+      refute decoder.current_frame?,
+        "current_frame? cleared after frame: #{combo[:name]}"
+    end
+  end
+
+  it "splits the magic and descriptor at every offset" do
+    frame = Zstd.compress(bytes_of("magic and descriptor splits"))
+    header_size = Zstd.frame_info(frame).header_size
+    (0..header_size).each do |split|
+      decoder = Zstd::StreamingDecoder.new
+      collected = IO::Memory.new
+      collected.write(sd_collect(decoder, frame[0, split]))
+      if split < 4
+        assert_equal Zstd::StreamingDecoder::ParserState::FrameMagic,
+          decoder.parser_state, "state inside magic split #{split}"
+      elsif split < header_size
+        assert_equal Zstd::StreamingDecoder::ParserState::FrameHeader,
+          decoder.parser_state, "state inside header split #{split}"
+      end
+      collected.write(sd_collect(decoder,
+        frame[split, frame.size - split]))
+      collected.write(streaming_finish(decoder))
+      assert_equal bytes_of("magic and descriptor splits"),
+        collected.to_slice, "split #{split}"
+    end
+  end
+
+  it "reports parser states across block header payload and checksum" do
+    payload = bytes_of("parser state transitions payload")
+    frame = sd_hand_frame(payload, 0x04_u8, window_size: 4096_u64)
+    info = Zstd.frame_info(frame)
+    header_size = info.header_size
+    checksum_at = frame.size - 4
+    decoder = Zstd::StreamingDecoder.new
+    assert_equal Zstd::StreamingDecoder::ParserState::FrameMagic,
+      decoder.parser_state, "initial state"
+    assert_nil decoder.frame_header, "no header initially"
+    assert_nil decoder.frame_info, "no frame_info initially"
+    assert_nil decoder.current_block_last?, "no block initially"
+    (0...header_size).each do |i|
+      decoder.feed(frame[i, 1], Bytes.new(16))
+    end
+    assert decoder.current_frame?, "frame in progress after header"
+    assert_equal Zstd::StreamingDecoder::ParserState::BlockHeader,
+      decoder.parser_state, "awaiting block header"
+    assert_nil decoder.current_block_type, "block header not parsed yet"
+    (header_size...(header_size + 2)).each do |i|
+      decoder.feed(frame[i, 1], Bytes.new(16))
+      assert_equal Zstd::StreamingDecoder::ParserState::BlockHeader,
+        decoder.parser_state, "state inside block header at #{i}"
+      assert_nil decoder.current_block_size,
+        "block visible before its header completes at #{i}"
+    end
+    decoder.feed(frame[header_size + 2, 1], Bytes.new(16))
+    assert_equal Zstd::StreamingDecoder::ParserState::BlockPayload,
+      decoder.parser_state, "awaiting block payload"
+    assert_equal true, decoder.current_block_last?, "last block"
+    assert_equal Zstd::BlockType::RAW, decoder.current_block_type,
+      "raw block type"
+    assert_equal payload.size.to_u64, decoder.current_block_size,
+      "block size"
+    collected = IO::Memory.new
+    collected.write(sd_collect(decoder,
+      frame[header_size + 3, payload.size]))
+    assert_equal Zstd::StreamingDecoder::ParserState::Checksum,
+      decoder.parser_state, "awaiting checksum"
+    assert_nil decoder.current_block_type, "block cleared after payload"
+    (checksum_at...(checksum_at + 3)).each do |i|
+      decoder.feed(frame[i, 1], Bytes.new(16))
+      assert_equal Zstd::StreamingDecoder::ParserState::Checksum,
+        decoder.parser_state, "state inside checksum at #{i}"
+    end
+    collected.write(sd_collect(decoder, frame[checksum_at + 3, 1]))
+    assert_equal Zstd::StreamingDecoder::ParserState::FrameMagic,
+      decoder.parser_state, "back at frame boundary"
+    assert_nil decoder.frame_header, "header cleared at frame end"
+    collected.write(streaming_finish(decoder))
+    assert_equal payload, collected.to_slice
+  end
+
+  it "exposes multi-block headers and resets info at concatenated boundaries" do
+    first_data = ("0123456789abcdef" * 8 * 1200).to_slice.dup
+    first = Zstd.compress(first_data)
+    block_offsets = sd_block_header_offsets(first)
+    assert block_offsets.size >= 2, "fixture needs multiple blocks"
+    decoder = Zstd::StreamingDecoder.new
+    collected = IO::Memory.new
+    first_info = Zstd.frame_info(first)
+    # Feed to just after the first block header.
+    first_start = block_offsets[0]
+    collected.write(sd_collect(decoder, first[0, first_start + 3]))
+    assert_equal first_info.window_size, decoder.frame_info.try(&.window_size)
+    expected = Zstd.read_u24_le(first, first_start)
+    assert_equal ((expected >> 1) & 3_u32).to_u8,
+      decoder.current_block_type, "first block type"
+    assert_equal (expected >> 3).to_u64, decoder.current_block_size,
+      "first block size"
+    assert_equal false, decoder.current_block_last?, "first block not last"
+    # Feed the rest byte-at-a-time; each later block header updates
+    # the exposed fields and clears again once its payload is consumed
+    # when output drains are interleaved generously.
+    offset = first_start + 3
+    seen_blocks = 1
+    while offset < first.size
+      buffer = Bytes.new(8192)
+      result = decoder.feed(first[offset, 1], buffer)
+      collected.write(buffer[0, result.output_produced]) \
+        if result.output_produced > 0
+      offset += result.input_consumed
+      if seen_blocks < block_offsets.size &&
+         offset == block_offsets[seen_blocks] + 3
+        value = Zstd.read_u24_le(first, block_offsets[seen_blocks])
+        assert_equal ((value >> 1) & 3_u32).to_u8,
+          decoder.current_block_type, "block #{seen_blocks} type"
+        assert_equal (value >> 3).to_u64, decoder.current_block_size,
+          "block #{seen_blocks} size"
+        assert_equal ((value & 1_u32) != 0), decoder.current_block_last?,
+          "block #{seen_blocks} last flag"
+        seen_blocks += 1
+      end
+    end
+    collected.write(sd_collect(decoder, Bytes.empty))
+    assert_equal first_data, collected.to_slice, "multi-block payload"
+    assert_nil decoder.frame_header, "header cleared between frames"
+    assert_nil decoder.frame_info, "frame_info cleared between frames"
+    refute decoder.current_frame?, "no current frame between frames"
+    refute decoder.finished?, "concatenated stream still open"
+    # A second, differently-flagged frame installs its own header.
+    second_data = bytes_of("second frame with different flags")
+    second = Zstd.compress(second_data, checksum: false)
+    second_info = Zstd.frame_info(second)
+    refute_equal first_info.content_checksum?, second_info.content_checksum?,
+      "fixture flags must differ"
+    sd_feed_header_bytewise(decoder, second)
+    assert_equal second_info.window_size,
+      decoder.frame_info.try(&.window_size), "second frame window"
+    assert_equal second_info.content_checksum?,
+      decoder.frame_info.try(&.checksum?), "second frame checksum flag"
+    rest = second[second_info.header_size,
+      second.size - second_info.header_size]
+    assert_equal second_data, sd_collect(decoder, rest)
+    collected2 = IO::Memory.new
+    collected2.write(streaming_finish(decoder))
+    assert_equal Bytes.empty, collected2.to_slice
+    assert decoder.finished?
+  end
+end
+
+describe "zstd streaming decoder resumable skippable frames" do
+  it "splits skippable size and payload at every offset" do
+    payload = bytes_of("skippable payload split at every offset")
+    skipped = skippable_frame(payload, 0x05_u8)
+    standard = Zstd.compress(bytes_of("standard after skippable"))
+    stream = join_frames([skipped, standard, skipped])
+    assert_equal bytes_of("standard after skippable"),
+      Zstd.decompress(stream)
+    (0..stream.size).each do |split|
+      decoder = Zstd::StreamingDecoder.new
+      collected = IO::Memory.new
+      collected.write(sd_collect(decoder, stream[0, split]))
+      if split > 0 && split < 4
+        assert_equal Zstd::StreamingDecoder::ParserState::FrameMagic,
+          decoder.parser_state, "inside skippable magic split #{split}"
+      elsif split >= 4 && split < skipped.size
+        expected_state = split < 8 ? Zstd::StreamingDecoder::ParserState::SkippableSize : Zstd::StreamingDecoder::ParserState::SkippablePayload
+        assert_equal expected_state, decoder.parser_state,
+          "inside skippable frame split #{split}"
+      end
+      rest_offset = split
+      while rest_offset < stream.size
+        buffer = Bytes.new(48)
+        result = decoder.feed(stream[rest_offset, 1], buffer)
+        collected.write(buffer[0, result.output_produced]) \
+          if result.output_produced > 0
+        rest_offset += result.input_consumed
+        flunk "no progress in remainder at split #{split}" \
+          if result.input_consumed == 0 && result.output_produced == 0
+      end
+      collected.write(streaming_finish(decoder))
+      assert_equal bytes_of("standard after skippable"),
+        collected.to_slice, "split #{split}"
+    end
+  end
+
+  it "splits an empty skippable frame at every offset within concatenated frames" do
+    empty_skip = skippable_frame(Bytes.empty, 0x0F_u8)
+    first = Zstd.compress(bytes_of("before empty skip"))
+    last = Zstd.compress(bytes_of("after empty skip"))
+    stream = join_frames([first, empty_skip, last])
+    start = first.size
+    (start..(start + empty_skip.size)).each do |split|
+      decoder = Zstd::StreamingDecoder.new
+      collected = IO::Memory.new
+      collected.write(sd_collect(decoder, stream[0, split]))
+      collected.write(sd_collect(decoder, stream[split, stream.size - split]))
+      collected.write(streaming_finish(decoder))
+      assert_equal bytes_of("before empty skipafter empty skip"),
+        collected.to_slice, "split #{split}"
+    end
+  end
+end
+
+describe "zstd streaming decoder header error parity" do
+  it "raises CorruptionError on reserved descriptor bit at every header split" do
+    payload = bytes_of("reserved bit payload")
+    frame = sd_hand_frame(payload, 0x28_u8, window_size: 1024_u64,
+      content_size: payload.size.to_u64).dup
+    assert_raises(Zstd::CorruptionError) { Zstd.decompress(frame) }
+    (0..8).each do |split|
+      decoder = Zstd::StreamingDecoder.new
+      error = assert_raises(Zstd::CorruptionError) do
+        collected = IO::Memory.new
+        collected.write(sd_collect(decoder, frame[0, split]))
+        rest_offset = split
+        while rest_offset < frame.size
+          buffer = Bytes.new(16)
+          result = decoder.feed(frame[rest_offset, 1], buffer)
+          collected.write(buffer[0, result.output_produced]) \
+            if result.output_produced > 0
+          rest_offset += result.input_consumed
+          flunk "no progress at split #{split}" \
+            if result.input_consumed == 0 && result.output_produced == 0
+        end
+      end
+      assert error.message.to_s.includes?("reserved"),
+        "reserved-bit message at split #{split}: #{error.message}"
+    end
+  end
+
+  it "raises CorruptionError on invalid magic at split offsets" do
+    (0..3).each do |split|
+      decoder = Zstd::StreamingDecoder.new
+      garbage = Bytes.new(8) do |i|
+        i < 4 ? [0xDE_u8, 0xAD_u8, 0xBE_u8, 0xEF_u8][i] : i.to_u8
+      end
+      assert_raises(Zstd::CorruptionError) { Zstd.decompress(garbage) }
+      collected = IO::Memory.new
+      error = assert_raises(Zstd::CorruptionError) do
+        collected.write(sd_collect(decoder, garbage[0, split]))
+        collected.write(sd_collect(decoder, garbage[split, garbage.size - split]))
+      end
+      assert error.message.to_s.includes?("invalid zstd frame magic"),
+        "magic message at split #{split}: #{error.message}"
+    end
+  end
+
+  it "raises UnsupportedError on nonzero dictionary ids at header splits" do
+    payloads = [bytes_of("did one payload"), bytes_of("did two payload"),
+                bytes_of("did three payload"), bytes_of("did four payload")]
+    descriptors = [0x01_u8, 0x02_u8, 0x03_u8, 0x03_u8]
+    ids = [0xABu32, 0xBEEFu32, 0xDEADBEEFu32, 1_u32]
+    descriptors.each_with_index do |descriptor, index|
+      payload = payloads[index]
+      frame = sd_hand_frame(payload, descriptor, window_size: 1024_u64,
+        dictionary_id: ids[index])
+      assert_raises(Zstd::UnsupportedError) { Zstd.decompress(frame) }
+      header_size = Zstd.frame_info(frame).header_size
+      (0..header_size).each do |split|
+        decoder = Zstd::StreamingDecoder.new
+        assert_raises(Zstd::UnsupportedError) do
+          collected = IO::Memory.new
+          collected.write(sd_collect(decoder, frame[0, split]))
+          rest_offset = split
+          while rest_offset < frame.size
+            buffer = Bytes.new(16)
+            decoder.feed(frame[rest_offset, 1], buffer)
+            rest_offset += 1
+          end
+        end
+      end
+      # Byte-at-a-time: raises exactly when the header completes.
+      decoder = Zstd::StreamingDecoder.new
+      (0...(header_size - 1)).each do |i|
+        decoder.feed(frame[i, 1], Bytes.new(16))
+        assert_nil decoder.frame_header,
+          "header visible before error case #{index}"
+      end
+      assert_raises(Zstd::UnsupportedError) do
+        decoder.feed(frame[header_size - 1, 1], Bytes.new(16))
+      end
+    end
+  end
+
+  it "raises LimitError on oversized window at header splits" do
+    payload = bytes_of("oversized window payload")
+    frame = sd_hand_frame(payload, 0x00_u8, window_size: 1_u64 << 24)
+    assert_raises(Zstd::LimitError) { Zstd.decompress(frame, max_window_size: 1024_u64) }
+    header_size = Zstd.frame_info(frame).header_size
+    (0..header_size).each do |split|
+      decoder = Zstd::StreamingDecoder.new(max_window_size: 1024_u64)
+      assert_raises(Zstd::LimitError) do
+        collected = IO::Memory.new
+        collected.write(sd_collect(decoder, frame[0, split]))
+        rest_offset = split
+        while rest_offset < frame.size
+          decoder.feed(frame[rest_offset, 1], Bytes.new(16))
+          rest_offset += 1
+        end
+      end
+    end
+    # Byte-at-a-time: raises exactly when the header completes.
+    decoder = Zstd::StreamingDecoder.new(max_window_size: 1024_u64)
+    (0...(header_size - 1)).each do |i|
+      decoder.feed(frame[i, 1], Bytes.new(16))
+      assert_nil decoder.frame_header, "header visible before window error"
+    end
+    assert_raises(Zstd::LimitError) do
+      decoder.feed(frame[header_size - 1, 1], Bytes.new(16))
+    end
+  end
+
+  it "raises LimitError on oversized content size at header splits" do
+    payload = bytes_of("oversized content size")
+    # Frame content size 2^40 via the 8-byte field, no max_size budget
+    # issue other than the explicit cap below.
+    frame = sd_hand_frame(payload, 0xC0_u8, window_size: 1024_u64,
+      content_size: 1_u64 << 40)
+    # Complete-frame decoder rejects it as exceeding Int32 range.
+    assert_raises(Zstd::LimitError) { Zstd.decompress(frame) }
+    # With a small max_size the streaming decoder raises LimitError
+    # as soon as the header completes, at any split.
+    header_size = Zstd.frame_info(frame).header_size
+    (0..header_size).each do |split|
+      decoder = Zstd::StreamingDecoder.new(max_size: 1024)
+      assert_raises(Zstd::LimitError) do
+        collected = IO::Memory.new
+        collected.write(sd_collect(decoder, frame[0, split]))
+        rest_offset = split
+        while rest_offset < frame.size
+          decoder.feed(frame[rest_offset, 1], Bytes.new(16))
+          rest_offset += 1
+        end
+      end
+    end
+  end
+
+  it "raises CorruptionError on reserved block type at block header splits" do
+    payload = bytes_of("reserved block type payload")
+    # Hand-built last block with reserved type 3.
+    io = IO::Memory.new
+    io.write(sd_le_bytes(Zstd::MAGIC, 4))
+    io.write_byte(0x00_u8)
+    io.write_byte(0x00_u8)
+    bad_header = 1_u32 | (3_u32 << 1) | (payload.size.to_u32 << 3)
+    io.write(sd_le_bytes(bad_header, 3))
+    io.write(payload)
+    frame = io.to_slice.dup
+    assert_raises(Zstd::CorruptionError) { Zstd.decompress(frame) }
+    header_size = Zstd.frame_info(frame).header_size
+    (header_size..(header_size + 3)).each do |split|
+      decoder = Zstd::StreamingDecoder.new
+      error = assert_raises(Zstd::CorruptionError) do
+        collected = IO::Memory.new
+        collected.write(sd_collect(decoder, frame[0, split]))
+        collected.write(sd_collect(decoder,
+          frame[split, frame.size - split]))
+      end
+      assert error.message.to_s.includes?("reserved"),
+        "block type message at split #{split}: #{error.message}"
+    end
+    # Byte-at-a-time: raises exactly when the third header byte lands.
+    decoder = Zstd::StreamingDecoder.new
+    (0...(header_size + 2)).each do |i|
+      decoder.feed(frame[i, 1], Bytes.new(16))
+    end
+    assert_raises(Zstd::CorruptionError) do
+      decoder.feed(frame[header_size + 2, 1], Bytes.new(16))
+    end
+  end
+
+  it "raises CorruptionError on oversized block size at block header completion" do
+    payload = Bytes.new(64) { 0x61_u8 }
+    # Window-size 1 KiB => block_max 1024; declare a 2048-byte raw block.
+    io = IO::Memory.new
+    io.write(sd_le_bytes(Zstd::MAGIC, 4))
+    io.write_byte(0x00_u8)
+    io.write_byte(0x00_u8)
+    block_header = 1_u32 | (2048_u32 << 3)
+    io.write(sd_le_bytes(block_header, 3))
+    io.write(payload)
+    frame = io.to_slice.dup
+    assert_raises(Zstd::CorruptionError) { Zstd.decompress(frame) }
+    header_size = Zstd.frame_info(frame).header_size
+    decoder = Zstd::StreamingDecoder.new
+    sd_collect(decoder, frame[0, header_size + 2])
+    error = assert_raises(Zstd::CorruptionError) do
+      decoder.feed(frame[header_size + 2, 1], Bytes.new(16))
+    end
+    assert error.message.to_s.includes?("block size exceeds"),
+      "oversized block message: #{error.message}"
+  end
+
+  it "raises same errors for truncated and oversized values at finish" do
+    payload = bytes_of("truncation parity payload")
+    frame = sd_hand_frame(payload, 0xC7_u8, window_size: 2048_u64,
+      dictionary_id: 0_u32, content_size: payload.size.to_u64)
+    info = Zstd.frame_info(frame)
+    assert info.content_checksum?, "fixture needs checksum"
+    [0, 1, 2, 3, 4, 5, 9, info.header_size, frame.size - 4,
+     frame.size - 1].uniq.each do |cut|
+      assert_raises(Zstd::CorruptionError) { Zstd.decompress(frame[0, cut]) }
+      decoder = Zstd::StreamingDecoder.new
+      # Feed every available byte, then finish must raise corruption.
+      collected = IO::Memory.new
+      collected.write(sd_collect(decoder, frame[0, cut]))
+      assert_raises(Zstd::CorruptionError) do
+        decoder.finish(Bytes.new(64))
+      end
+    end
+    # Oversized values: same error classes as Decoder.
+    oversized_window = sd_hand_frame(payload, 0x00_u8,
+      window_size: 1_u64 << 24)
+    assert_raises(Zstd::LimitError) do
+      Zstd.decompress(oversized_window, max_window_size: 1024_u64)
+    end
+    decoder = Zstd::StreamingDecoder.new(max_window_size: 1024_u64)
+    assert_raises(Zstd::LimitError) do
+      sd_collect(decoder, oversized_window)
+    end
+  end
+end
+
+describe "zstd streaming decoder resumable block payloads" do
+  it "splits raw RLE and compressed block headers and payloads" do
+    raw_payload = random_bytes(300, 8002_u64)
+    raw_frame = sd_hand_frame(raw_payload, 0x00_u8, window_size: 4096_u64)
+    assert_equal raw_payload, Zstd.decompress(raw_frame)
+    assert_equal raw_payload, streaming_decode(raw_frame, input_chunk: 1,
+      output_size: 7)
+    # Split inside the raw block header and payload at every offset.
+    header_size = Zstd.frame_info(raw_frame).header_size
+    (header_size..raw_frame.size).each do |split|
+      decoder = Zstd::StreamingDecoder.new
+      collected = IO::Memory.new
+      collected.write(sd_collect(decoder, raw_frame[0, split]))
+      collected.write(sd_collect(decoder,
+        raw_frame[split, raw_frame.size - split]))
+      collected.write(streaming_finish(decoder))
+      assert_equal raw_payload, collected.to_slice, "raw split #{split}"
+    end
+    # RLE block: header declares the repeated length; one payload byte.
+    rle_payload = Bytes.new(500) { 0x7A_u8 }
+    rle_frame = sd_hand_frame(rle_payload, 0x04_u8, window_size: 4096_u64,
+      rle: true)
+    assert_equal rle_payload, Zstd.decompress(rle_frame)
+    assert_equal rle_payload, streaming_decode(rle_frame, input_chunk: 1,
+      output_size: 11)
+    rle_offsets = sd_block_header_offsets(rle_frame)
+    (rle_offsets[0]..rle_frame.size).each do |split|
+      decoder = Zstd::StreamingDecoder.new
+      collected = IO::Memory.new
+      collected.write(sd_collect(decoder, rle_frame[0, split]))
+      collected.write(sd_collect(decoder,
+        rle_frame[split, rle_frame.size - split]))
+      collected.write(streaming_finish(decoder))
+      assert_equal rle_payload, collected.to_slice, "rle split #{split}"
+    end
+    # Compressed blocks (encoder output) split at every offset in the
+    # first block header region and byte-at-a-time overall.
+    compressed_data = ("compressed block payload " * 300).to_slice.dup
+    compressed = Zstd.compress(compressed_data, level: 9)
+    cinfo = Zstd.frame_info(compressed)
+    (cinfo.header_size..(cinfo.header_size + 3)).each do |split|
+      decoder = Zstd::StreamingDecoder.new
+      collected = IO::Memory.new
+      collected.write(sd_collect(decoder, compressed[0, split], 128))
+      collected.write(sd_collect(decoder,
+        compressed[split, compressed.size - split], 128))
+      collected.write(streaming_finish(decoder))
+      assert_equal compressed_data, collected.to_slice,
+        "compressed split #{split}"
+    end
+    assert_equal compressed_data,
+      streaming_decode(compressed, input_chunk: 1, output_size: 3)
+  end
+
+  it "splits checksum bytes at every offset and verifies bytewise" do
+    data = ("checksum resume payload " * 40).to_slice.dup
+    frame = Zstd.compress(data)
+    assert Zstd.frame_info(frame).content_checksum?, "fixture has checksum"
+    checksum_at = frame.size - 4
+    (checksum_at..frame.size).each do |split|
+      decoder = Zstd::StreamingDecoder.new
+      collected = IO::Memory.new
+      collected.write(sd_collect(decoder, frame[0, split], 128))
+      if split < frame.size
+        assert decoder.frame_header, "frame still open at split #{split}"
+      end
+      collected.write(sd_collect(decoder,
+        frame[split, frame.size - split], 128))
+      assert_nil decoder.frame_header, "frame closed at split #{split}"
+      collected.write(streaming_finish(decoder))
+      assert_equal data, collected.to_slice, "checksum split #{split}"
+    end
+    # Corrupted checksum fed byte-at-a-time raises only when the
+    # final checksum byte arrives.
+    corrupted = frame.dup
+    corrupted[frame.size - 1] = (corrupted[frame.size - 1] ^ 0xFF_u8)
+    decoder = Zstd::StreamingDecoder.new
+    collected = IO::Memory.new
+    collected.write(sd_collect(decoder, corrupted[0, checksum_at], 128))
+    (checksum_at...(frame.size - 1)).each do |i|
+      decoder.feed(corrupted[i, 1], Bytes.new(16))
+      assert decoder.frame_header, "frame open during checksum at #{i}"
+    end
+    assert_raises(Zstd::CorruptionError) do
+      decoder.feed(corrupted[frame.size - 1, 1], Bytes.new(16))
+    end
+  end
+
+  it "keeps header fields stable while feeding payload one byte at a time" do
+    payload = ("stable header fields " * 60).to_slice.dup
+    frame = sd_hand_frame(payload, 0x85_u8, window_size: 4096_u64,
+      dictionary_id: 0_u32, content_size: payload.size.to_u64)
+    expected = Zstd.frame_info(frame)
+    decoder = Zstd::StreamingDecoder.new
+    sd_feed_header_bytewise(decoder, frame)
+    offset = expected.header_size
+    while offset < frame.size
+      buffer = Bytes.new(9)
+      result = decoder.feed(frame[offset, 1], buffer)
+      offset += result.input_consumed
+      flunk "no progress at #{offset}" \
+        if result.input_consumed == 0 && result.output_produced == 0
+      info = decoder.frame_info
+      next unless info
+      assert_equal expected.window_size, info.window_size,
+        "window stable at #{offset}"
+      assert_equal expected.frame_content_size, info.content_size,
+        "content size stable at #{offset}"
+      assert_equal expected.content_checksum?, info.checksum?,
+        "checksum flag stable at #{offset}"
+    end
+    while decoder.pending_output_size > 0
+      buffer = Bytes.new(64)
+      result = decoder.next_output(buffer)
+      flunk "no progress draining stable-fields output" \
+             if result.output_produced == 0
+    end
+    collected = IO::Memory.new
+    collected.write(streaming_finish(decoder))
+    assert_nil decoder.frame_header, "header cleared after finish"
+  end
+end

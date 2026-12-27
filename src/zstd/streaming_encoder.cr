@@ -1,0 +1,1057 @@
+require "./errors"
+require "./constants"
+require "./binary"
+require "./xxhash64"
+require "./bitstream"
+require "./fse"
+require "./huffman"
+
+module Zstd
+  # Bounded-output streaming compressor for a single zstd frame at a time.
+  #
+  # A `StreamingEncoder` keeps long-lived state across calls: the LZ77
+  # match history (a sliding window spanning block boundaries), repeat
+  # offset history, the incremental xxHash64 checksum state, and the frame
+  # header state. Input can be fed in arbitrary-sized chunks and output is
+  # written into caller-provided buffers (or an `IO`) under a bounded cap:
+  # a call never produces more output than the supplied buffer holds, and
+  # it reports how much input it consumed and output it produced.
+  #
+  # The three operations mirror the usual streaming state machine:
+  #
+  # * `feed` ("continue") absorbs input, encoding a block whenever a full
+  #   128 KiB block has accumulated. Input that does not fit (because the
+  #   output buffer filled) is not consumed; the caller re-offers the
+  #   unconsumed remainder (`input.size - result.input_consumed`).
+  # * `flush` ends the current block at a partial boundary
+  #   (`Last_Block = 0`) so a streaming decoder can emit the data so far,
+  #   without ending the frame. Flushing with no pending input is a no-op.
+  # * `close` ends the session *without* a final block: it flushes any
+  #   buffered input as a non-final block (so the emitted bytes are a
+  #   decodable open-frame prefix for `StreamingDecoder`), drains any
+  #   pending output into the caller's buffer, and then seals the encoder.
+  #   No `Last_Block = 1` block and no content checksum are ever written
+  #   by `close`; input still buffered at seal time is discarded. Use
+  #   `abandon` instead to seal immediately, discarding buffered input
+  #   and any undrained pending output without emitting anything further.
+  # * `finish` ends the frame with a final block (`Last_Block = 1`) plus
+  #   the optional content checksum. After `finish` completes, call
+  #   `reset` to reuse the encoder for another frame. `close`/`abandon`
+  #   also require a `reset` before reuse.
+  #
+  # Frame headers are emitted lazily with an unknown content size
+  # (single-segment flag off, window descriptor present), because the total
+  # size is not known up front in streaming mode. The window descriptor byte 0x68 advertises an 8 MiB window,
+  # matching the maximum match offset emitted by this encoder.
+  #
+  # Example (buffer to buffer, with backpressure):
+  #
+  # ```
+  # encoder = Zstd::StreamingEncoder.new
+  # out = Bytes.new(16 * 1024)
+  # result = encoder.feed(input, out)
+  # result.status            # => Zstd::StreamingEncoder::Status
+  # result.input_consumed    # => bytes taken from `input`
+  # result.output_written    # => bytes written into `out`
+  # result.needs_more_output? # => true if `out` filled with output pending
+  # ```
+  #
+  # Example (IO to IO):
+  #
+  # ```
+  # encoder = Zstd::StreamingEncoder.new
+  # encoder.compress_to_io(File.open("in.bin"), File.open("out.zst", "w"))
+  # ```
+  class StreamingEncoder
+    # Outcome of a single `feed` / `flush` / `finish` call.
+    enum Status
+      # All offered input was consumed and no output is pending; more
+      # input may follow. For `flush` this also means the flush is
+      # complete: the partial block has been fully written out.
+      NeedMoreInput
+      # The output buffer filled while encoded output is still pending.
+      # Call the same operation again (with empty input for `feed`) to
+      # drain the pending output; no input is lost or re-consumed.
+      NeedMoreOutput
+      # `finish` has written the final block and any frame tail; the
+      # frame is complete and the encoder can be `reset` for reuse.
+      FrameComplete
+      # `close` has drained the flushed (non-final) output and sealed the
+      # encoder without a final block or checksum; the frame is an open
+      # prefix that a streaming decoder can still consume incrementally.
+      # Call `reset` before reusing the encoder.
+      Closed
+    end
+
+    # Result of one streaming call.
+    struct Result
+      # How the call ended; see `Status`.
+      getter status : Status
+      # Bytes consumed from the input slice offered to this call.
+      getter input_consumed : Int32
+      # Bytes written into the output buffer supplied to this call.
+      getter output_written : Int32
+
+      def initialize(@status : Status, @input_consumed : Int32,
+                     @output_written : Int32)
+      end
+
+      # True when encoded output remains buffered internally and the
+      # caller should call again with a fresh output buffer (and empty
+      # input for `feed`) before offering more input.
+      def needs_more_output? : Bool
+        @status == Status::NeedMoreOutput
+      end
+
+      # True when the call consumed all offered input, wrote out
+      # everything it generated, and is ready for more input.
+      def needs_more_input? : Bool
+        @status == Status::NeedMoreInput
+      end
+
+      # True when a `finish` call has completed the frame.
+      def frame_complete? : Bool
+        @status == Status::FrameComplete
+      end
+
+      # True when a `close` call has sealed the encoder with an open
+      # (unfinalized) frame: no final block and no checksum were written.
+      def closed? : Bool
+        @status == Status::Closed
+      end
+
+      # True when the requested operation (`feed` / `flush` / `finish`)
+      # has been fully carried out by this call: all offered input was
+      # consumed and no generated output is pending. Equivalent to
+      # `!needs_more_output?`.
+      def operation_complete? : Bool
+        @status != Status::NeedMoreOutput
+      end
+    end
+
+    getter level : Int32
+    getter? checksum : Bool
+
+    HASH_LOG          = 16
+    HASH_SIZE         = 1 << HASH_LOG
+    WINDOW_SIZE       = 8 * 1024 * 1024
+    MAX_OFFSET        = WINDOW_SIZE
+    MAX_MATCH_LENGTH  = 131_074
+    WINDOW_DESCRIPTOR = 0x68_u8
+    IO_CHUNK_SIZE     =    8192
+    DEFAULT_IO_CHUNK  =   16384
+
+    LL_BASE = [
+      0, 1, 2, 3, 4, 5, 6, 7,
+      8, 9, 10, 11, 12, 13, 14, 15,
+      16, 18, 20, 22, 24, 28, 32, 40,
+      48, 64, 128, 256, 512, 1024, 2048, 4096,
+      8192, 16384, 32768, 65536,
+    ] of Int32
+
+    LL_BITS = [
+      0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0,
+      1, 1, 1, 1, 2, 2, 3, 3,
+      4, 6, 7, 8, 9, 10, 11, 12,
+      13, 14, 15, 16,
+    ] of Int32
+
+    ML_BASE = [
+      3, 4, 5, 6, 7, 8, 9, 10,
+      11, 12, 13, 14, 15, 16, 17, 18,
+      19, 20, 21, 22, 23, 24, 25, 26,
+      27, 28, 29, 30, 31, 32, 33, 34,
+      35, 37, 39, 41, 43, 47, 51, 59,
+      67, 83, 99, 131, 259, 515, 1027, 2051,
+      4099, 8195, 16387, 32771, 65539,
+    ] of Int32
+
+    ML_BITS = [
+      0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0,
+      1, 1, 1, 1, 2, 2, 3, 3,
+      4, 4, 5, 7, 8, 9, 10, 11,
+      12, 13, 14, 15, 16,
+    ] of Int32
+
+    private struct Sequence
+      getter literals_length : Int32
+      getter offset : Int32
+      getter match_length : Int32
+
+      def initialize(@literals_length : Int32, @offset : Int32, @match_length : Int32)
+      end
+    end
+
+    private class FSECodec
+      getter accuracy_log : Int32
+
+      def initialize(@table : FSE::DecodeTable)
+        @accuracy_log = @table.accuracy_log
+        max_symbol = 0
+        @table.entries.each do |entry|
+          max_symbol = entry.symbol if entry.symbol > max_symbol
+        end
+        @states_by_symbol = Array(Array(Int32)).new(max_symbol + 1) { |_| [] of Int32 }
+        @table.entries.each_with_index do |entry, index|
+          @states_by_symbol[entry.symbol] << index
+        end
+      end
+
+      def encode(codes : Array(Int32)) : {Int32, Array({Int32, Int32})}
+        n = codes.size
+        raise Error.new("cannot encode empty symbol stream") if n == 0
+        states = states_for(codes[n - 1])
+        s_next = states[0]
+        updates = Array({Int32, Int32}).new(n - 1, {0, 0})
+        i = n - 2
+        while i >= 0
+          candidate_states = states_for(codes[i])
+          found_state = -1
+          found_value = 0
+          found_bits = 0
+          candidate_states.each do |state|
+            entry = @table[state]
+            bits = entry.nb_bits
+            baseline = entry.baseline
+            if s_next >= baseline && s_next < baseline + (1 << bits)
+              found_state = state
+              found_value = s_next - baseline
+              found_bits = bits
+              break
+            end
+          end
+          if found_state < 0
+            raise Error.new("failed to find FSE predecessor state")
+          end
+          updates[i] = {found_value, found_bits}
+          s_next = found_state
+          i -= 1
+        end
+        {s_next, updates}
+      end
+
+      private def states_for(symbol : Int32) : Array(Int32)
+        if symbol < 0 || symbol >= @states_by_symbol.size
+          raise Error.new("symbol #{symbol} outside FSE table")
+        end
+        states = @states_by_symbol[symbol]
+        if states.empty?
+          raise Error.new("symbol #{symbol} absent from FSE table")
+        end
+        states
+      end
+    end
+
+    # Creates an encoder for a new frame.
+    #
+    # *level* selects match-search effort (same range as `Encoder`:
+    # `-131072..22`, default `3`). *checksum* controls whether the frame
+    # carries the low 32 bits of the incremental xxHash64 digest of the
+    # content (default `true`, consistent with `Encoder`).
+    def initialize(@level : Int32 = DEFAULT_LEVEL, @checksum : Bool = true)
+      if @level < MIN_LEVEL || @level > MAX_LEVEL
+        raise ArgumentError.new("invalid zstd compression level #{@level}")
+      end
+      @pending_input = IO::Memory.new
+      @pending_output = IO::Memory.new
+      @pending_output_pos = 0
+      @history = Bytes.empty
+      @repeat_offsets = {1, 4, 8}
+      @header_emitted = false
+      @frame_tail_emitted = false
+      @finished = false
+      @closed = false
+      @total_input_size = 0_u64
+      @total_output_size = 0_u64
+      @xxh = XXH64::State.new
+    end
+
+    # True once `finish` has completed the current frame (all output
+    # drained) or `close`/`abandon` has sealed an unfinalized frame.
+    # Call `reset` before reusing the encoder.
+    getter? finished : Bool
+
+    # True once `close` or `abandon` has sealed the current frame
+    # without writing a final block/checksum. The encoder rejects
+    # further `feed`/`flush`/`finish` calls until `reset`. Distinct
+    # from `finished?` after `finish`: a closed frame is an open
+    # prefix, not a complete standard frame.
+    getter? closed : Bool
+
+    # Bytes of input accepted in the current frame so far.
+    getter total_input_size : UInt64
+
+    # Bytes of output delivered to callers in the current frame so far.
+    getter total_output_size : UInt64
+
+    # Bytes of input buffered but not yet encoded into a block.
+    def pending_input_size : Int32
+      @pending_input.size
+    end
+
+    # Bytes of encoded output buffered but not yet delivered.
+    def pending_output_size : Int32
+      @pending_output.size - @pending_output_pos
+    end
+
+    # Repeat-offset history (three slots) maintained across blocks of
+    # the current frame, following the decoder's update rules. This
+    # encoder emits explicit offsets rather than repeat-offset codes,
+    # so the history is tracked for state completeness/inspection.
+    def repeat_offsets : {Int32, Int32, Int32}
+      @repeat_offsets
+    end
+
+    # Abandon any in-progress frame and start a fresh one with the same
+    # level/checksum options. Use after `finish` to reuse the encoder
+    # for multiple files/sessions; safe to call at any time.
+    def reset : Nil
+      @pending_input = IO::Memory.new
+      @pending_output = IO::Memory.new
+      @pending_output_pos = 0
+      @history = Bytes.empty
+      @repeat_offsets = {1, 4, 8}
+      @header_emitted = false
+      @frame_tail_emitted = false
+      @finished = false
+      @closed = false
+      @total_input_size = 0_u64
+      @total_output_size = 0_u64
+      @xxh = XXH64::State.new
+      nil
+    end
+
+    # "Continue" operation: absorb as much of *input* as fits into the
+    # current block, encoding (and writing out) each full 128 KiB block.
+    #
+    # Returns a `Result` reporting `input_consumed` and
+    # `output_written`. When `needs_more_output?` is true the output
+    # buffer filled with the input already consumed; call `feed` again
+    # with empty input (or re-offer only the unconsumed suffix of the
+    # original slice) to drain the pending output.
+    def feed(input : Bytes, output : Bytes) : Result
+      raise Error.new("streaming encoder is closed; call reset") if @closed
+      raise Error.new("streaming encoder is finished; call reset") if @finished
+
+      written = 0
+      unless pending_output_size == 0
+        written = drain_into(output, written)
+        return result(Status::NeedMoreOutput, 0, written) if pending_output_size > 0
+      end
+
+      consumed = 0
+      while consumed < input.size
+        space = MAX_BLOCK_SIZE - @pending_input.size
+        take = Math.min(space, input.size - consumed)
+        chunk = input[consumed, take]
+        absorb(chunk)
+        consumed += take
+        break if @pending_input.size < MAX_BLOCK_SIZE
+
+        encode_pending_block(last: false)
+        written = drain_into(output, written)
+        break if pending_output_size > 0
+      end
+
+      if pending_output_size > 0
+        result(Status::NeedMoreOutput, consumed, written)
+      else
+        result(Status::NeedMoreInput, consumed, written)
+      end
+    end
+
+    # `String` convenience overload of `feed`.
+    def feed(input : String, output : Bytes) : Result
+      feed(input.to_slice, output)
+    end
+
+    # IO overload of `feed`: writes produced output to *output* using a
+    # bounded internal scratch buffer, draining all encoded blocks.
+    def feed(input : Bytes, output : IO) : Result
+      raise Error.new("streaming encoder is closed; call reset") if @closed
+      raise Error.new("streaming encoder is finished; call reset") if @finished
+
+      scratch = Bytes.new(IO_CHUNK_SIZE)
+      total_consumed = 0
+      total_written = 0
+      loop do
+        remaining = input.size - total_consumed
+        slice = remaining > 0 ? input[total_consumed, remaining] : Bytes.empty
+        step = feed(slice, scratch)
+        if step.output_written > 0
+          output.write(scratch[0, step.output_written])
+          total_written += step.output_written
+        end
+        total_consumed += step.input_consumed
+        break if total_consumed >= input.size && !step.needs_more_output?
+        if step.input_consumed == 0 && step.output_written == 0
+          break
+        end
+      end
+      result(Status::NeedMoreInput, total_consumed, total_written)
+    end
+
+    # `String` convenience overload of the IO `feed`.
+    def feed(input : String, output : IO) : Result
+      feed(input.to_slice, output)
+    end
+
+    # Flush operation: encode any buffered input as a partial block with
+    # `Last_Block = 0` and write it out, so a streaming decoder can
+    # consume it immediately, without ending the frame. Flushing with no
+    # pending input is a no-op that reports `NeedMoreInput` (operation
+    # complete) and writes nothing.
+    #
+    # When `needs_more_output?` is true, call `flush` again with a fresh
+    # output buffer to drain the rest of the flushed block; the partial
+    # block is emitted exactly once.
+    def flush(output : Bytes) : Result
+      raise Error.new("streaming encoder is closed; call reset") if @closed
+      raise Error.new("streaming encoder is finished; call reset") if @finished
+
+      written = drain_into(output, 0)
+      return result(Status::NeedMoreOutput, 0, written) if pending_output_size > 0
+
+      if @pending_input.size > 0
+        encode_pending_block(last: false)
+        written = drain_into(output, written)
+      end
+
+      if pending_output_size > 0
+        result(Status::NeedMoreOutput, 0, written)
+      else
+        result(Status::NeedMoreInput, 0, written)
+      end
+    end
+
+    # IO overload of `flush`.
+    def flush(output : IO) : Result
+      raise Error.new("streaming encoder is closed; call reset") if @closed
+      raise Error.new("streaming encoder is finished; call reset") if @finished
+
+      scratch = Bytes.new(IO_CHUNK_SIZE)
+      total_written = 0
+      loop do
+        step = flush(scratch)
+        if step.output_written > 0
+          output.write(scratch[0, step.output_written])
+          total_written += step.output_written
+        end
+        break if !step.needs_more_output? || step.output_written == 0
+      end
+      result(Status::NeedMoreInput, 0, total_written)
+    end
+
+    # Finish operation: encode any buffered input as the final block
+    # (`Last_Block = 1`), append the checksum when enabled, and write
+    # the frame tail out. When the returned `Result` is
+    # `frame_complete?`, the frame is done; call `reset` to encode
+    # another frame. Calling `finish` again after completion returns
+    # `FrameComplete` with zero counts.
+    def finish(output : Bytes) : Result
+      raise Error.new("streaming encoder is closed; call reset") if @closed
+      return result(Status::FrameComplete, 0, 0) if @finished
+
+      written = drain_into(output, 0)
+      return result(Status::NeedMoreOutput, 0, written) if pending_output_size > 0
+
+      unless @frame_tail_emitted
+        encode_pending_block(last: true)
+        @frame_tail_emitted = true
+      end
+      written = drain_into(output, written)
+
+      if pending_output_size > 0
+        result(Status::NeedMoreOutput, 0, written)
+      else
+        @finished = true
+        result(Status::FrameComplete, 0, written)
+      end
+    end
+
+    # IO overload of `finish`.
+    def finish(output : IO) : Result
+      raise Error.new("streaming encoder is closed; call reset") if @closed
+      return result(Status::FrameComplete, 0, 0) if @finished
+
+      scratch = Bytes.new(IO_CHUNK_SIZE)
+      total_written = 0
+      loop do
+        step = finish(scratch)
+        if step.output_written > 0
+          output.write(scratch[0, step.output_written])
+          total_written += step.output_written
+        end
+        break if !step.needs_more_output? || step.output_written == 0
+      end
+      result(Status::FrameComplete, 0, total_written)
+    end
+
+    # Close operation: end the session *open* — flush any buffered
+    # input as a non-final block (`Last_Block = 0`), drain pending
+    # output into *output*, and seal the encoder. No final
+    # (`Last_Block = 1`) block and no content checksum are written, so
+    # the bytes emitted so far are an unfinalized frame prefix that a
+    # `StreamingDecoder` can decode incrementally (its `finish` will
+    # still report truncation, as expected for an open frame).
+    #
+    # When `needs_more_output?` is true, call `close` again with a
+    # fresh output buffer to drain the rest of the flushed block;
+    # repeat until `closed?`. Input buffered but not yet flushed is
+    # flushed by the first `close` call — it is never encoded as a
+    # final block. Once sealed, `feed`/`flush`/`finish` raise
+    # `Error`; call `reset` to encode another frame. Closing a frame
+    # that was already `finish`ed is a no-op returning `FrameComplete`.
+    def close(output : Bytes) : Result
+      return result(Status::Closed, 0, 0) if @closed
+      return result(Status::FrameComplete, 0, 0) if @finished
+
+      written = drain_into(output, 0)
+      if pending_output_size == 0 && @pending_input.size > 0
+        encode_pending_block(last: false)
+        written = drain_into(output, written)
+      end
+
+      if pending_output_size > 0
+        result(Status::NeedMoreOutput, 0, written)
+      else
+        seal_closed
+        result(Status::Closed, 0, written)
+      end
+    end
+
+    # IO overload of `close`: flushes (non-final) and drains all pending
+    # output to *output* using a bounded internal scratch buffer, then
+    # seals the encoder. Returns a `Closed` result on success (or
+    # `FrameComplete` when the frame was already finished).
+    def close(output : IO) : Result
+      return result(Status::Closed, 0, 0) if @closed
+      return result(Status::FrameComplete, 0, 0) if @finished
+
+      scratch = Bytes.new(IO_CHUNK_SIZE)
+      total_written = 0
+      loop do
+        step = close(scratch)
+        if step.output_written > 0
+          output.write(scratch[0, step.output_written])
+          total_written += step.output_written
+        end
+        break if !step.needs_more_output? || step.output_written == 0
+      end
+      result(Status::Closed, 0, total_written)
+    end
+
+    # Abandon operation: seal the encoder immediately *without*
+    # emitting anything further. Buffered (unflushed) input and any
+    # undrained pending output are discarded, no final block and no
+    # checksum are written. Unlike `close`, `abandon` does not flush,
+    # so the bytes emitted so far form a frame prefix ending at the
+    # last completed block boundary. After `abandon`, `closed?` and
+    # `finished?` are true and `reset` is required before reuse.
+    # Abandoning an already finished or closed encoder is a no-op.
+    def abandon : Result
+      if @finished && !@closed
+        result(Status::FrameComplete, 0, 0)
+      else
+        @pending_input = IO::Memory.new
+        @pending_output = IO::Memory.new
+        @pending_output_pos = 0
+        seal_closed
+        result(Status::Closed, 0, 0)
+      end
+    end
+
+    # Stream a complete frame from *input* to *output* without holding
+    # either side in memory: reads chunks of *chunk_size* bytes, feeds
+    # them through this encoder, and finishes the frame at EOF. The
+    # encoder must not be mid-frame with unflushed state the caller
+    # still needs; any buffered input is included before the final
+    # block. Returns the number of input bytes consumed.
+    def compress_to_io(input : IO, output : IO, chunk_size : Int32 = DEFAULT_IO_CHUNK) : UInt64
+      raise ArgumentError.new("chunk_size must be positive") if chunk_size <= 0
+      raise Error.new("streaming encoder is closed; call reset") if @closed
+      raise Error.new("streaming encoder is finished; call reset") if @finished
+
+      buffer = Bytes.new(chunk_size)
+      total = 0_u64
+      loop do
+        read = input.read(buffer)
+        break if read == 0
+        feed(buffer[0, read], output)
+        total += read.to_u64
+      end
+      finish(output)
+      total
+    end
+
+    private def seal_closed : Nil
+      @pending_input = IO::Memory.new
+      @closed = true
+      @finished = true
+      nil
+    end
+
+    private def result(status : Status, consumed : Int32, written : Int32) : Result
+      Result.new(status, consumed, written)
+    end
+
+    private def absorb(chunk : Bytes) : Nil
+      return if chunk.empty?
+      @pending_input.write(chunk)
+      @xxh.update(chunk) if @checksum
+      @total_input_size += chunk.size.to_u64
+      nil
+    end
+
+    # Copies pending output into `output` starting at `offset`; returns
+    # the new offset (bytes written so far in this call).
+    private def drain_into(output : Bytes, offset : Int32) : Int32
+      return offset if output.empty? || pending_output_size == 0
+
+      available = pending_output_size
+      space = output.size - offset
+      take = Math.min(available, space)
+      return offset if take <= 0
+
+      slice = @pending_output.to_slice
+      output[offset, take].copy_from(slice[@pending_output_pos, take])
+      @pending_output_pos += take
+      @total_output_size += take.to_u64
+      if @pending_output_pos >= @pending_output.size
+        @pending_output = IO::Memory.new
+        @pending_output_pos = 0
+      end
+      offset + take
+    end
+
+    private def emit_frame_header : Nil
+      return if @header_emitted
+
+      Zstd.write_u32_le(@pending_output, MAGIC)
+      descriptor = @checksum ? 0x04_u8 : 0x00_u8
+      @pending_output.write_byte(descriptor)
+      @pending_output.write_byte(0x68_u8)
+      @header_emitted = true
+      nil
+    end
+
+    private def encode_pending_block(last : Bool) : Nil
+      chunk = @pending_input.size > 0 ? @pending_input.to_slice.dup : Bytes.empty
+      @pending_input = IO::Memory.new
+      emit_frame_header
+      write_block(chunk, last)
+      if last && @checksum
+        Zstd.write_u32_le(@pending_output, (@xxh.digest & 0xFFFF_FFFF_u64).to_u32)
+      end
+      nil
+    end
+
+    private def write_block(chunk : Bytes, last : Bool) : Nil
+      if chunk.empty?
+        write_block_header(@pending_output, last, BlockType::RAW, 0)
+        update_history(chunk)
+        return
+      end
+      if all_same_byte?(chunk)
+        write_block_header(@pending_output, last, BlockType::RLE, chunk.size)
+        @pending_output.write_byte(chunk[0])
+        update_history(chunk)
+        return
+      end
+      compressed = encode_compressed_block(chunk)
+      if compressed && compressed.size < chunk.size
+        write_block_header(@pending_output, last, BlockType::COMPRESSED, compressed.size)
+        @pending_output.write(compressed)
+      else
+        write_block_header(@pending_output, last, BlockType::RAW, chunk.size)
+        @pending_output.write(chunk)
+      end
+      update_history(chunk)
+    end
+
+    private def update_history(chunk : Bytes) : Nil
+      return if chunk.empty?
+
+      combined = join_bytes(@history, chunk)
+      @history = if combined.size <= MAX_OFFSET
+                   combined
+                 else
+                   combined[combined.size - MAX_OFFSET, MAX_OFFSET].dup
+                 end
+      nil
+    end
+
+    private def write_block_header(io : IO, last : Bool, block_type : UInt8, size : Int32) : Nil
+      value = (last ? 1_u32 : 0_u32) |
+              (block_type.to_u32 << 1) |
+              (size.to_u32 << 3)
+      Zstd.write_u24_le(io, value)
+    end
+
+    private def all_same_byte?(chunk : Bytes) : Bool
+      first = chunk[0]
+      i = 1
+      while i < chunk.size
+        return false if chunk[i] != first
+        i += 1
+      end
+      true
+    end
+
+    private def chain_depth : Int32
+      if @level <= 1
+        4
+      elsif @level <= 3
+        16
+      elsif @level <= 8
+        32
+      else
+        64
+      end
+    end
+
+    # Encodes *chunk* as a compressed block payload, allowing matches
+    # into `@history` (the sliding window from previous blocks).
+    private def encode_compressed_block(chunk : Bytes) : Bytes?
+      history_size = @history.size
+      combined = join_bytes(@history, chunk)
+      len = combined.size
+      literals = IO::Memory.new
+      sequences = [] of Sequence
+      head = Array(Int32).new(HASH_SIZE, -1)
+      prev = Array(Int32).new(len, -1)
+      depth = chain_depth
+
+      i = 0
+      while i < history_size
+        insert_position(combined, i, head, prev)
+        i += 1
+      end
+
+      anchor = history_size
+      pos = history_size
+      while pos + 2 < len
+        candidate, match_len = find_match(combined, pos, head, prev, depth)
+        if candidate >= 0 && match_len >= 3
+          lit_len = pos - anchor
+          literals.write(combined[anchor, lit_len]) if lit_len > 0
+          sequences << Sequence.new(lit_len, pos - candidate, match_len)
+          remember_offset(pos - candidate, lit_len)
+          insert_end = pos + match_len
+          j = pos
+          while j < insert_end
+            insert_position(combined, j, head, prev)
+            j += 1
+          end
+          pos = insert_end
+          anchor = pos
+        else
+          insert_position(combined, pos, head, prev)
+          pos += 1
+        end
+      end
+      return if sequences.empty?
+
+      literals.write(combined[anchor, len - anchor]) if anchor < len
+      build_compressed_block(literals.to_slice, sequences)
+    end
+
+    private def join_bytes(left : Bytes, right : Bytes) : Bytes
+      return right.dup if left.empty?
+      return left.dup if right.empty?
+
+      joined = Bytes.new(left.size + right.size)
+      joined[0, left.size].copy_from(left)
+      joined[left.size, right.size].copy_from(right)
+      joined
+    end
+
+    private def remember_offset(offset : Int32, literals_length : Int32) : Nil
+      r1, r2, r3 = @repeat_offsets
+      if literals_length == 0
+        case offset
+        when 1 then @repeat_offsets = {r2, r3, r1}
+        when 2 then @repeat_offsets = {r3, r1, r2}
+        else        @repeat_offsets = {offset, r1, r2}
+        end
+      else
+        @repeat_offsets = {offset, r1, r2}
+      end
+      nil
+    end
+
+    private def insert_position(data : Bytes, pos : Int32,
+                                head : Array(Int32), prev : Array(Int32)) : Nil
+      return if pos + 2 >= data.size
+
+      h = hash3(data, pos)
+      prev[pos] = head[h]
+      head[h] = pos
+    end
+
+    private def find_match(data : Bytes, pos : Int32, head : Array(Int32),
+                           prev : Array(Int32), depth : Int32) : {Int32, Int32}
+      h = hash3(data, pos)
+      candidate = head[h]
+      best_pos = -1
+      best_len = 2
+      max_len = Math.min(data.size - pos, MAX_MATCH_LENGTH)
+      steps = 0
+      while candidate >= 0 && steps < depth
+        offset = pos - candidate
+        if offset > 0 && offset <= MAX_OFFSET
+          if data[candidate] == data[pos] &&
+             data[candidate + 1] == data[pos + 1] &&
+             data[candidate + 2] == data[pos + 2]
+            len = 3
+            while len < max_len && data[candidate + len] == data[pos + len]
+              len += 1
+            end
+            if len > best_len
+              best_len = len
+              best_pos = candidate
+              break if best_len >= max_len
+            end
+          end
+        end
+        candidate = prev[candidate]
+        steps += 1
+      end
+      {best_pos, best_len}
+    end
+
+    private def hash3(data : Bytes, pos : Int32) : Int32
+      key = data[pos].to_u32 | (data[pos + 1].to_u32 << 8) | (data[pos + 2].to_u32 << 16)
+      ((key &* 0x9E3779B1_u32) >> (32 - HASH_LOG)).to_i32
+    end
+
+    private def ll_code_for(length : Int32) : {Int32, Int32, Int32}
+      code = LL_BASE.size - 1
+      while code > 0 && length < LL_BASE[code]
+        code -= 1
+      end
+      bits = LL_BITS[code]
+      {code, bits, length - LL_BASE[code]}
+    end
+
+    private def ml_code_for(length : Int32) : {Int32, Int32, Int32}
+      code = ML_BASE.size - 1
+      while code > 0 && length < ML_BASE[code]
+        code -= 1
+      end
+      bits = ML_BITS[code]
+      {code, bits, length - ML_BASE[code]}
+    end
+
+    private def of_code_for(offset : Int32) : {Int32, Int32, Int32}
+      offset_value = offset + 3
+      code = offset_value.bit_length - 1
+      {code, code, offset_value - (1 << code)}
+    end
+
+    private def build_compressed_block(literals : Bytes, sequences : Array(Sequence)) : Bytes?
+      n = sequences.size
+      return if n == 0
+
+      ll_codes = Array(Int32).new(n)
+      of_codes = Array(Int32).new(n)
+      ml_codes = Array(Int32).new(n)
+      ll_extras = Array({Int32, Int32}).new(n)
+      of_extras = Array({Int32, Int32}).new(n)
+      ml_extras = Array({Int32, Int32}).new(n)
+      sequences.each do |seq|
+        ll_code, ll_bits, ll_extra = ll_code_for(seq.literals_length)
+        ml_code, ml_bits, ml_extra = ml_code_for(seq.match_length)
+        of_code, of_bits, of_extra = of_code_for(seq.offset)
+        ll_codes << ll_code
+        ll_extras << {ll_extra, ll_bits}
+        ml_codes << ml_code
+        ml_extras << {ml_extra, ml_bits}
+        of_codes << of_code
+        of_extras << {of_extra, of_bits}
+      end
+      ll_codec = FSECodec.new(FSE::DecodeTable.predefined_literals_length)
+      ml_codec = FSECodec.new(FSE::DecodeTable.predefined_match_length)
+      of_codec = FSECodec.new(FSE::DecodeTable.predefined_offset)
+      ll_state, ll_updates = ll_codec.encode(ll_codes)
+      ml_state, ml_updates = ml_codec.encode(ml_codes)
+      of_state, of_updates = of_codec.encode(of_codes)
+      ops = [] of {UInt64, Int32}
+      ops << {ll_state.to_u64, ll_codec.accuracy_log}
+      ops << {of_state.to_u64, of_codec.accuracy_log}
+      ops << {ml_state.to_u64, ml_codec.accuracy_log}
+      i = 0
+      while i < n
+        ll_extra, ll_bits = ll_extras[i]
+        ml_extra, ml_bits = ml_extras[i]
+        of_extra, of_bits = of_extras[i]
+        ops << {of_extra.to_u64, of_bits} if of_bits > 0
+        ops << {ml_extra.to_u64, ml_bits} if ml_bits > 0
+        ops << {ll_extra.to_u64, ll_bits} if ll_bits > 0
+        if i < n - 1
+          ll_value, ll_update_bits = ll_updates[i]
+          ml_value, ml_update_bits = ml_updates[i]
+          of_value, of_update_bits = of_updates[i]
+          ops << {ll_value.to_u64, ll_update_bits} if ll_update_bits > 0
+          ops << {ml_value.to_u64, ml_update_bits} if ml_update_bits > 0
+          ops << {of_value.to_u64, of_update_bits} if of_update_bits > 0
+        end
+        i += 1
+      end
+      writer = BitWriter.new
+      j = ops.size - 1
+      while j >= 0
+        value, bits = ops[j]
+        writer.write_bits(value, bits) if bits > 0
+        j -= 1
+      end
+      bitstream = writer.finish
+      io = IO::Memory.new
+      write_best_literals_section(io, literals)
+      write_sequences_header(io, n)
+      io.write_byte(0_u8)
+      io.write(bitstream)
+      io.to_slice.dup
+    end
+
+    private def write_best_literals_section(io : IO, literals : Bytes) : Nil
+      best = raw_literals_section(literals)
+      if rle = rle_literals_section(literals)
+        best = rle if rle.size < best.size
+      end
+      if huffman = huffman_literals_section(literals)
+        best = huffman if huffman.size < best.size
+      end
+      io.write(best)
+    end
+
+    private def raw_literals_section(literals : Bytes) : Bytes
+      io = IO::Memory.new
+      write_raw_rle_literals_header(io, 0_u8, literals.size)
+      io.write(literals) unless literals.empty?
+      io.to_slice.dup
+    end
+
+    private def rle_literals_section(literals : Bytes) : Bytes?
+      return if literals.empty?
+
+      first = literals[0]
+      i = 1
+      while i < literals.size
+        return if literals[i] != first
+        i += 1
+      end
+      io = IO::Memory.new
+      write_raw_rle_literals_header(io, 1_u8, literals.size)
+      io.write_byte(first)
+      io.to_slice.dup
+    end
+
+    private def write_raw_rle_literals_header(io : IO, block_type : UInt8,
+                                              regen : Int32) : Nil
+      if regen <= 31
+        io.write_byte(((regen << 3).to_u8) | block_type)
+      elsif regen <= 4095
+        b0 = block_type | (1_u8 << 2) | (((regen & 0x0F) << 4).to_u8)
+        b1 = ((regen >> 4) & 0xFF).to_u8
+        io.write_byte(b0)
+        io.write_byte(b1)
+      else
+        b0 = block_type | (3_u8 << 2) | (((regen & 0x0F) << 4).to_u8)
+        b1 = ((regen >> 4) & 0xFF).to_u8
+        b2 = ((regen >> 12) & 0xFF).to_u8
+        io.write_byte(b0)
+        io.write_byte(b1)
+        io.write_byte(b2)
+      end
+    end
+
+    private def huffman_literals_section(literals : Bytes) : Bytes?
+      table = Huffman::EncodeTable.build(literals)
+      return unless table
+
+      tree = table.tree_description
+      regen = literals.size
+      if regen <= 1023
+        stream = table.encode_stream(literals)
+        comp = tree.size + stream.size
+        return if comp > 1023
+
+        value = 2_u32 | (regen.to_u32 << 4) | (comp.to_u32 << 14)
+        io = IO::Memory.new
+        write_u24_le_value(io, value)
+        io.write(tree)
+        io.write(stream)
+        io.to_slice.dup
+      else
+        segment = (regen + 3) // 4
+        last_segment = regen - 3 * segment
+        streams = [
+          table.encode_stream(literals[0, segment]),
+          table.encode_stream(literals[segment, segment]),
+          table.encode_stream(literals[2 * segment, segment]),
+          table.encode_stream(literals[3 * segment, last_segment]),
+        ]
+        return if streams.any? { |stream| stream.size > 0xFFFF }
+
+        comp = tree.size + 6 + streams.sum(&.size)
+        if regen <= 16383 && comp <= 16383
+          value = 2_u32 | (2_u32 << 2) | (regen.to_u32 << 4) | (comp.to_u32 << 18)
+          io = IO::Memory.new
+          write_u32_le_value(io, value)
+          write_four_stream_literals(io, tree, streams)
+        elsif regen <= 262143 && comp <= 262143
+          value = 2_u64 | (3_u64 << 2) | (regen.to_u64 << 4) | (comp.to_u64 << 22)
+          io = IO::Memory.new
+          write_u32_le_value(io, (value & 0xFFFF_FFFF_u64).to_u32)
+          io.write_byte(((value >> 32) & 0xFF_u64).to_u8)
+          write_four_stream_literals(io, tree, streams)
+        end
+      end
+    end
+
+    private def write_u16_le_value(io : IO, value : UInt16) : Nil
+      io.write_byte((value & 0xFF_u16).to_u8)
+      io.write_byte(((value >> 8) & 0xFF_u16).to_u8)
+    end
+
+    private def write_u24_le_value(io : IO, value : UInt32) : Nil
+      io.write_byte((value & 0xFF_u32).to_u8)
+      io.write_byte(((value >> 8) & 0xFF_u32).to_u8)
+      io.write_byte(((value >> 16) & 0xFF_u32).to_u8)
+    end
+
+    private def write_u32_le_value(io : IO, value : UInt32) : Nil
+      io.write_byte((value & 0xFF_u32).to_u8)
+      io.write_byte(((value >> 8) & 0xFF_u32).to_u8)
+      io.write_byte(((value >> 16) & 0xFF_u32).to_u8)
+      io.write_byte(((value >> 24) & 0xFF_u32).to_u8)
+    end
+
+    private def write_four_stream_literals(io : IO, tree : Bytes,
+                                           streams : Array(Bytes)) : Bytes
+      io.write(tree)
+      3.times { |i| write_u16_le_value(io, streams[i].size.to_u16) }
+      streams.each { |stream| io.write(stream) }
+      io.to_slice.dup
+    end
+
+    private def write_sequences_header(io : IO, count : Int32) : Nil
+      if count < 128
+        io.write_byte(count.to_u8)
+      elsif count < 0x7F00
+        io.write_byte((128 + (count >> 8)).to_u8)
+        io.write_byte((count & 0xFF).to_u8)
+      else
+        remaining = count - 0x7F00
+        io.write_byte(0xFF_u8)
+        io.write_byte((remaining & 0xFF).to_u8)
+        io.write_byte(((remaining >> 8) & 0xFF).to_u8)
+      end
+    end
+  end
+end

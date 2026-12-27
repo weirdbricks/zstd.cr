@@ -100,6 +100,59 @@ io = IO::Memory.new
 decoder.decompress_to_io(compressed, io)
 ```
 
+Streaming compression with bounded output buffers (arbitrary input
+chunking, flush boundaries, backpressure):
+
+```crystal
+encoder = Zstd::StreamingEncoder.new(level: 3, checksum: true)
+out = Bytes.new(16 * 1024)
+
+# "continue": absorbs input, encoding each full 128 KiB block.
+# When `result.needs_more_output?`, call again with empty input
+# (or only the unconsumed suffix) to drain pending output.
+result = encoder.feed(chunk, out)
+result.input_consumed   # => bytes taken from `chunk`
+result.output_written   # => bytes written into `out`
+result.status           # => Zstd::StreamingEncoder::Status
+
+# "flush": ends the current block (`Last_Block = 0`) so a streaming
+# decoder can emit the data so far, without ending the frame.
+# Flushing with no pending input is a no-op reporting complete.
+encoder.flush(out)
+
+# "finish": writes the final block (`Last_Block = 1`), the optional
+# checksum, and completes the frame. Call `reset` to reuse the encoder
+# for another frame.
+encoder.finish(out)
+encoder.reset
+```
+
+End a session *without* finalizing the frame — no `Last_Block = 1`
+block and no checksum are written — with `close`/`abandon`:
+
+```crystal
+# "close": flushes any buffered input as a non-final block, drains
+# pending output into `out` (repeat while `needs_more_output?`), then
+# seals the encoder. The emitted bytes are an open frame prefix that
+# a `Zstd::StreamingDecoder` can decode incrementally via `feed`;
+# framing stays unterminated, so a decoder `finish` still reports
+# truncation. After sealing, `feed`/`flush`/`finish` raise; `reset`
+# to reuse.
+encoder.close(out) # => Closed once drained (see `result.closed?`)
+
+# "abandon": seals immediately, discarding buffered input and any
+# undrained pending output, emitting nothing further.
+encoder.abandon
+```
+
+The encoder keeps LZ77 history (a window spanning blocks), repeat-offset,
+checksum, and frame-header state across calls, so feeding one byte at a
+time produces byte-identical output to feeding large chunks. Frame
+headers use an unknown content size (non-single-segment with a window
+descriptor). IO overloads (`feed(input, io)`, `flush(io)`,
+`finish(io)`, `close(io)`) and `compress_to_io(input, output, chunk_size:)` stream
+without holding either side in memory.
+
 Errors derive from `Zstd::Error`:
 
 - `CorruptionError` for malformed, truncated, or checksum-mismatched input,
@@ -134,7 +187,8 @@ end
 | Frame content size field | Parsed and checked | Emitted |
 | xxHash64 content checksum | Verified when enabled | Optional (`checksum: true` by default) |
 | Dictionaries / trained dictionaries | No | No |
-| Streaming input / streaming encoder | No | No |
+| Streaming input (compress) | n/a | Yes (`StreamingEncoder`) |
+| Streaming output (decompress) | Yes | n/a |
 | `decompress_to_io` output streaming | Yes | n/a |
 
 Notes and limitations:
@@ -153,8 +207,8 @@ Notes and limitations:
   when constructing an encoder.
 - `max_size` defaults to `nil` (no output size limit) and `max_window_size`
   defaults to 128 MiB. Pass explicit limits when decoding untrusted input.
-- The API operates on in-memory `Bytes`; only output can be streamed via
-  `decompress_to_io`.
+- The one-shot API operates on in-memory `Bytes`; `Zstd::StreamingEncoder`
+  additionally streams compression with bounded output buffers.
 
 ## CLI interoperability
 

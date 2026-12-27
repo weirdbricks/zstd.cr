@@ -1,0 +1,870 @@
+require "./spec_helper"
+require "../src/zstd/streaming_encoder"
+require "../src/zstd/streaming_decoder"
+
+module StreamingEncoderSpecHelpers
+  # Streams `data` through a fresh encoder in `input_chunk` pieces into
+  # `output_size` buffers, optionally flushing at the given offsets.
+  def streaming_compress(data : Bytes, input_chunk : Int32 = 4096,
+                         output_size : Int32 = 4096,
+                         flush_at : Array(Int32) = [] of Int32,
+                         checksum : Bool = true,
+                         level : Int32 = 3) : Bytes
+    encoder = Zstd::StreamingEncoder.new(level: level, checksum: checksum)
+    collected = IO::Memory.new
+    flush_index = 0
+    offset = 0
+    while offset < data.size
+      end_pos = Math.min(offset + input_chunk, data.size)
+      chunk = data[offset, end_pos - offset]
+      while chunk.size > 0
+        buffer = Bytes.new(output_size)
+        result = encoder.feed(chunk, buffer)
+        collected.write(buffer[0, result.output_written]) if result.output_written > 0
+        chunk = chunk[result.input_consumed, chunk.size - result.input_consumed] if result.input_consumed > 0
+        flunk "encoder made no progress" if result.input_consumed == 0 && result.output_written == 0
+      end
+      offset = end_pos
+      while flush_index < flush_at.size && flush_at[flush_index] <= offset
+        do_flush(encoder, collected, output_size)
+        flush_index += 1
+      end
+    end
+    while flush_index < flush_at.size
+      do_flush(encoder, collected, output_size)
+      flush_index += 1
+    end
+    do_finish(encoder, collected, output_size)
+    collected.to_slice.dup
+  end
+
+  def do_flush(encoder : Zstd::StreamingEncoder, collected : IO::Memory, output_size : Int32) : Nil
+    loop do
+      buffer = Bytes.new(output_size)
+      result = encoder.flush(buffer)
+      collected.write(buffer[0, result.output_written]) if result.output_written > 0
+      break unless result.needs_more_output?
+      flunk "flush made no progress" if result.output_written == 0
+    end
+  end
+
+  def do_finish(encoder : Zstd::StreamingEncoder, collected : IO::Memory, output_size : Int32) : Nil
+    loop do
+      buffer = Bytes.new(output_size)
+      result = encoder.finish(buffer)
+      collected.write(buffer[0, result.output_written]) if result.output_written > 0
+      break if result.frame_complete?
+      flunk "finish made no progress" if result.output_written == 0
+    end
+  end
+
+  def drain_close(encoder : Zstd::StreamingEncoder, collected : IO::Memory, output_size : Int32) : Zstd::StreamingEncoder::Result
+    loop do
+      buffer = Bytes.new(output_size)
+      result = encoder.close(buffer)
+      collected.write(buffer[0, result.output_written]) if result.output_written > 0
+      return result if result.closed? || result.frame_complete?
+      flunk "close made no progress" if result.output_written == 0
+    end
+  end
+
+  # Decodes an open (unfinalized) frame prefix incrementally with
+  # `StreamingDecoder.feed`, never calling `finish` (which rightly
+  # reports truncation for an open frame).
+  def decode_open_prefix(prefix : Bytes, chunk_input : Int32 = 1024,
+                         output_size : Int32 = 1024) : Bytes
+    decoder = Zstd::StreamingDecoder.new
+    collected = IO::Memory.new
+    offset = 0
+    loop do
+      buffer = Bytes.new(output_size)
+      chunk = if offset < prefix.size
+                prefix[offset, Math.min(chunk_input, prefix.size - offset)]
+              else
+                Bytes.empty
+              end
+      result = decoder.feed(chunk, buffer)
+      collected.write(buffer[0, result.output_produced]) if result.output_produced > 0
+      offset += result.input_consumed
+      break if offset >= prefix.size && result.needs_input?
+      if result.input_consumed == 0 && result.output_produced == 0
+        flunk "streaming decoder stalled on open frame"
+      end
+    end
+    collected.to_slice.dup
+  end
+
+  # Asserts a streaming decoder decodes an open prefix incrementally
+  # but rejects `finish` on it (truncated/open frame).
+  def assert_open_frame_incomplete(prefix : Bytes, plaintext : Bytes) : Nil
+    decoder = Zstd::StreamingDecoder.new
+    assert_equal plaintext, decode_open_prefix(prefix), "open prefix decodes incrementally"
+    buffer = Bytes.new(64)
+    decoder.feed(prefix, buffer)
+    loop do
+      result = decoder.next_output(buffer)
+      break unless result.output_full?
+    end
+    assert_raises(Zstd::CorruptionError) { decoder.finish(buffer) }
+    nil
+  end
+
+  # Verifies a flushed (non-final) prefix: appends an empty final raw
+  # block plus, when the frame carries a checksum, the xxHash64 of the
+  # expected plaintext, then decodes with the one-shot Decoder. This
+  # proves the prefix is a valid sequence of complete blocks whose
+  # decompression is exactly `plaintext` and that no block in it was
+  # marked last (an appended final block would otherwise be trailing
+  # garbage / a second frame's magic would mismatch).
+  def decode_flushed_prefix(prefix : Bytes, plaintext : Bytes, checksum : Bool) : Bytes
+    frame = IO::Memory.new
+    frame.write(prefix)
+    last_empty = 1_u32
+    frame.write_byte((last_empty & 0xFF).to_u32.to_u8)
+    frame.write_byte(((last_empty >> 8) & 0xFF).to_u32.to_u8)
+    frame.write_byte(((last_empty >> 16) & 0xFF).to_u32.to_u8)
+    if checksum
+      digest = (Zstd::XXH64.digest(plaintext) & 0xFFFF_FFFF_u64).to_u32
+      frame.write_byte((digest & 0xFF).to_u8)
+      frame.write_byte(((digest >> 8) & 0xFF).to_u8)
+      frame.write_byte(((digest >> 16) & 0xFF).to_u8)
+      frame.write_byte(((digest >> 24) & 0xFF).to_u8)
+    end
+    Zstd.decompress(frame.to_slice.dup)
+  end
+
+  # Parses block headers of a (possibly non-final) frame prefix.
+  def prefix_block_headers(prefix : Bytes) : Array({Bool, UInt8, Int32})
+    headers = [] of {Bool, UInt8, Int32}
+    header = Zstd.frame_info(prefix)
+    pos = header.header_size
+    while pos + 3 <= prefix.size
+      value = Zstd.read_u24_le(prefix, pos)
+      pos += 3
+      last = (value & 1_u32) != 0
+      btype = ((value >> 1) & 3_u32).to_u8
+      size = (value >> 3).to_i32
+      headers << {last, btype, size}
+      pos += btype == 1_u8 ? 1 : size
+      break if last || pos > prefix.size
+    end
+    headers
+  end
+
+  def block_headers(data : Bytes) : Array({Bool, UInt8, Int32})
+    headers = [] of {Bool, UInt8, Int32}
+    header = Zstd.frame_info(data)
+    pos = header.header_size
+    loop do
+      value = Zstd.read_u24_le(data, pos)
+      pos += 3
+      last = (value & 1_u32) != 0
+      btype = ((value >> 1) & 3_u32).to_u8
+      size = (value >> 3).to_i32
+      headers << {last, btype, size}
+      pos += btype == 1_u8 ? 1 : size
+      break if last
+    end
+    headers
+  end
+
+  def compressible_pattern(size : Int32) : Bytes
+    io = IO::Memory.new
+    while io.size < size
+      io.write("the quick brown fox jumps over the lazy dog 012345679 ".to_slice)
+    end
+    io.to_slice[0, size].dup
+  end
+end
+
+class Minitest::Spec
+  include StreamingEncoderSpecHelpers
+end
+
+describe "zstd streaming encoder basic" do
+  it "compresses empty input with and without checksum" do
+    [true, false].each do |checksum|
+      data = Bytes.empty
+      frame_bytes = streaming_compress(data, checksum: checksum)
+      assert_equal data, Zstd.decompress(frame_bytes), "empty roundtrip checksum=#{checksum}"
+      info = Zstd.frame_info(frame_bytes)
+      assert_equal checksum, info.content_checksum?, "checksum flag"
+      refute info.single_segment?, "streaming header is not single segment"
+      assert_equal nil, info.frame_content_size, "unknown content size"
+      headers = block_headers(frame_bytes)
+      assert_equal 1, headers.size, "one final block"
+      assert headers[0][0], "final block flagged last"
+    end
+  end
+
+  it "compresses one byte input" do
+    data = "x".to_slice.dup
+    frame_bytes = streaming_compress(data)
+    assert_equal data, Zstd.decompress(frame_bytes), "one byte roundtrip"
+  end
+
+  it "compresses multi-chunk input smaller than a block" do
+    data = compressible_pattern(5000)
+    frame_bytes = streaming_compress(data, input_chunk: 777)
+    assert_equal data, Zstd.decompress(frame_bytes), "chunked roundtrip"
+  end
+
+  it "compresses random incompressible data" do
+    data = random_bytes(50_000, 1234_u64)
+    frame_bytes = streaming_compress(data, input_chunk: 8192)
+    assert_equal data, Zstd.decompress(frame_bytes), "random roundtrip"
+  end
+
+  it "reports input consumed output written and totals" do
+    encoder = Zstd::StreamingEncoder.new
+    buffer = Bytes.new(64)
+    result = encoder.feed("hello".to_slice, buffer)
+    assert_equal 5, result.input_consumed, "consumed"
+    assert_equal 0, result.output_written, "no block yet"
+    assert result.needs_more_input?, "needs more input"
+    assert result.operation_complete?, "complete"
+    refute result.frame_complete?, "not complete frame"
+    assert_equal 5_u64, encoder.total_input_size, "total input"
+    assert_equal 5, encoder.pending_input_size, "pending input"
+
+    fin = encoder.finish(buffer)
+    assert fin.frame_complete?, "finish complete"
+    assert_equal 5_u64, encoder.total_input_size, "total after finish"
+    assert_equal fin.output_written.to_u64, encoder.total_output_size, "total output tracked"
+    assert encoder.finished?, "finished flag"
+  end
+
+  it "raises after finish until reset" do
+    encoder = Zstd::StreamingEncoder.new
+    buffer = Bytes.new(64)
+    encoder.finish(buffer)
+    assert_raises(Zstd::Error) { encoder.feed("x".to_slice, buffer) }
+    assert_raises(Zstd::Error) { encoder.flush(buffer) }
+    # finish again is idempotent
+    again = encoder.finish(buffer)
+    assert again.frame_complete?, "second finish complete"
+    assert_equal 0, again.output_written, "no extra output"
+  end
+
+  it "rejects invalid level" do
+    assert_raises(ArgumentError) { Zstd::StreamingEncoder.new(level: 23) }
+    assert_raises(ArgumentError) { Zstd::StreamingEncoder.new(level: -131_073) }
+  end
+
+  it "works at several levels" do
+    data = compressible_pattern(20_000)
+    [-5, 0, 1, 3, 9, 19].each do |level|
+      frame_bytes = streaming_compress(data, level: level)
+      assert_equal data, Zstd.decompress(frame_bytes), "level #{level} roundtrip"
+    end
+  end
+end
+
+describe "zstd streaming encoder equivalence" do
+  it "byte at a time equals bulk byte for byte" do
+    data = compressible_pattern(70_000)
+    bulk = streaming_compress(data, input_chunk: 70_000, output_size: 1 << 20)
+    bytewise = streaming_compress(data, input_chunk: 1, output_size: 4096)
+    assert_equal bulk, bytewise, "byte-at-a-time identical to bulk"
+    assert_equal data, Zstd.decompress(bytewise), "bytewise decodes"
+  end
+
+  it "different chunkings give identical bytes across blocks" do
+    data = compressible_pattern(200_000)
+    bulk = streaming_compress(data, input_chunk: 200_000)
+    chunked = streaming_compress(data, input_chunk: 13_337)
+    assert_equal bulk, chunked, "chunking invariant over multiple blocks"
+    assert_equal data, Zstd.decompress(chunked), "multi-block roundtrip"
+  end
+
+  it "matches matches spanning block boundaries via history" do
+    # Second block repeats the first block's pattern; with history the
+    # second block should compress (or at least decode correctly).
+    pattern = compressible_pattern(140_000)
+    joined = IO::Memory.new
+    joined.write(pattern)
+    joined.write(pattern)
+    slice = joined.to_slice.dup
+    frame_bytes = streaming_compress(slice, input_chunk: 4096)
+    assert_equal slice, Zstd.decompress(frame_bytes), "history spanning roundtrip"
+    headers = block_headers(frame_bytes)
+    assert headers.size >= 2, "multiple blocks"
+  end
+end
+
+describe "zstd streaming encoder backpressure" do
+  it "pauses and resumes with tiny output buffers without losing bytes" do
+    data = compressible_pattern(40_000)
+    expected = streaming_compress(data, output_size: 1 << 20)
+    [1, 3, 7, 64].each do |size|
+      frame_bytes = streaming_compress(data, input_chunk: 8192, output_size: size)
+      assert_equal expected, frame_bytes, "output size #{size} identical bytes"
+      assert_equal data, Zstd.decompress(frame_bytes), "output size #{size} decodes"
+    end
+  end
+
+  it "does not consume input while output is pending" do
+    encoder = Zstd::StreamingEncoder.new
+    data = compressible_pattern(200_000)
+    buffer = Bytes.new(8)
+    first = encoder.feed(data, buffer)
+    assert first.input_consumed > 0, "some consumed"
+    assert first.needs_more_output?, "backpressured"
+    collected = IO::Memory.new
+    collected.write(buffer[0, first.output_written]) if first.output_written > 0
+    # Offering more input while pending must not consume it.
+    second = encoder.feed(data[first.input_consumed, 100], buffer)
+    assert_equal 0, second.input_consumed, "no consumption while pending"
+    assert(second.needs_more_output? || second.output_written > 0, "draining")
+    collected.write(buffer[0, second.output_written]) if second.output_written > 0
+    consumed = first.input_consumed
+    loop do
+      b = Bytes.new(8)
+      r = consumed < data.size ? encoder.feed(data[consumed, data.size - consumed], b) : encoder.feed(Bytes.empty, b)
+      collected.write(b[0, r.output_written]) if r.output_written > 0
+      consumed += r.input_consumed
+      break if consumed >= data.size && !r.needs_more_output?
+      flunk "no progress draining" if r.input_consumed == 0 && r.output_written == 0
+    end
+    until encoder.finished?
+      b = Bytes.new(8)
+      r = encoder.finish(b)
+      collected.write(b[0, r.output_written]) if r.output_written > 0
+      flunk "finish no progress" if r.output_written == 0 && !r.frame_complete?
+    end
+    assert_equal data, Zstd.decompress(collected.to_slice.dup), "backpressure roundtrip"
+  end
+
+  it "handles zero-sized output buffer" do
+    encoder = Zstd::StreamingEncoder.new
+    data = "hello hello hello".to_slice
+    empty = Bytes.empty
+    result = encoder.feed(data, empty)
+    assert_equal data.size, result.input_consumed, "consumed into pending input"
+    assert_equal 0, result.output_written, "nowhere to write"
+    fin = encoder.finish(empty)
+    assert_equal 0, fin.output_written, "still nowhere"
+    assert fin.needs_more_output?, "pending output"
+    assert encoder.pending_output_size > 0, "output buffered"
+    buffer = Bytes.new(4096)
+    done = encoder.finish(buffer)
+    assert done.frame_complete?, "drained on retry"
+    assert_equal data, Zstd.decompress(buffer[0, done.output_written].dup), "zero-buffer roundtrip"
+  end
+end
+
+describe "zstd streaming encoder flush" do
+  it "emits a partial non-final block at flush" do
+    encoder = Zstd::StreamingEncoder.new
+    data = compressible_pattern(10_000)
+    buffer = Bytes.new(1 << 20)
+    encoder.feed(data, buffer)
+    flushed = encoder.flush(buffer)
+    assert flushed.operation_complete?, "flush complete"
+    prefix = buffer[0, flushed.output_written].dup
+    decoded = decode_flushed_prefix(prefix, data, checksum: true)
+    assert_equal data, decoded, "flushed prefix decodes to fed input"
+    prefix_headers = prefix_block_headers(prefix)
+    assert_equal 1, prefix_headers.size, "one flushed block"
+    refute prefix_headers[0][0], "flushed block is not last"
+    # CLI also accepts the completed prefix.
+    if zstd_cli
+      completed = IO::Memory.new
+      completed.write(prefix)
+      completed.write("\x01\x00\x00".to_slice)
+      digest = (Zstd::XXH64.digest(data) & 0xFFFF_FFFF_u64).to_u32
+      completed.write_bytes(digest, IO::ByteFormat::LittleEndian)
+      assert_equal data, zstd_cli_decompress(completed.to_slice.dup), "CLI decodes flushed prefix"
+    end
+    encoder.feed("tail".to_slice, buffer)
+    fin = encoder.finish(buffer)
+    total = IO::Memory.new
+    total.write(prefix)
+    total.write(buffer[0, fin.output_written])
+    assert_equal data + "tail".to_slice, Zstd.decompress(total.to_slice.dup), "flush then finish decodes"
+    hs = block_headers(total.to_slice.dup)
+    refute hs[0][0], "first (flushed) block not last"
+    assert hs[-1][0], "final block last"
+  end
+
+  it "flush with no pending input is a no-op" do
+    encoder = Zstd::StreamingEncoder.new
+    buffer = Bytes.new(64)
+    result = encoder.flush(buffer)
+    assert result.operation_complete?, "no-op complete"
+    assert_equal 0, result.output_written, "nothing written"
+    assert_equal 0, result.input_consumed, "nothing consumed"
+    # Also after a completed flush.
+    encoder.feed("abc".to_slice, buffer)
+    encoder.flush(buffer)
+    again = encoder.flush(buffer)
+    assert_equal 0, again.output_written, "second flush no-op"
+    fin = encoder.finish(buffer)
+    assert fin.frame_complete?, "finishes"
+  end
+
+  it "supports multiple flushes in one frame" do
+    parts = ["one-".to_slice, "two-two-".to_slice, "three-three-three".to_slice]
+    encoder = Zstd::StreamingEncoder.new
+    collected = IO::Memory.new
+    buffer = Bytes.new(4096)
+    parts.each do |part|
+      r = encoder.feed(part, buffer)
+      collected.write(buffer[0, r.output_written]) if r.output_written > 0
+      loop do
+        f = encoder.flush(buffer)
+        collected.write(buffer[0, f.output_written]) if f.output_written > 0
+        break unless f.needs_more_output?
+      end
+    end
+    loop do
+      f = encoder.finish(buffer)
+      collected.write(buffer[0, f.output_written]) if f.output_written > 0
+      break if f.frame_complete?
+    end
+    expected = parts.map { |part| String.new(part) }.join.to_slice
+    assert_equal expected, Zstd.decompress(collected.to_slice.dup), "multi-flush roundtrip"
+    hs = block_headers(collected.to_slice.dup)
+    assert hs.size >= 3, "at least one block per flush"
+    refute hs[0][0], "flush block 0 not last"
+    refute hs[1][0], "flush block 1 not last"
+  end
+
+  it "flushes when input spans multiple full blocks" do
+    data = compressible_pattern(300_000)
+    frame_bytes = streaming_compress(data, input_chunk: 100_000, output_size: 8192, flush_at: [150_000])
+    assert_equal data, Zstd.decompress(frame_bytes), "flush across blocks roundtrip"
+    hs = block_headers(frame_bytes)
+    assert hs.size >= 3, "full block + flushed partial + final"
+    refute hs[0][0], "full block not last"
+    refute hs[1][0], "flushed block not last"
+    assert hs[-1][0], "final last"
+  end
+
+  it "flushed bytes form a decodable block prefix" do
+    encoder = Zstd::StreamingEncoder.new
+    first = compressible_pattern(5000)
+    second = compressible_pattern(3000)
+    collected = IO::Memory.new
+    buffer = Bytes.new(8192)
+    encoder.feed(first, buffer)
+    f = encoder.flush(buffer)
+    collected.write(buffer[0, f.output_written]) if f.output_written > 0
+    prefix = collected.to_slice.dup
+    assert_equal first, decode_flushed_prefix(prefix, first, checksum: true), "prefix decodes to first part"
+    encoder.feed(second, buffer)
+    loop do
+      fin = encoder.finish(buffer)
+      collected.write(buffer[0, fin.output_written]) if fin.output_written > 0
+      break if fin.frame_complete?
+    end
+    assert_equal first + second, Zstd.decompress(collected.to_slice.dup), "whole frame decodes"
+  end
+
+  it "flush backpressure emits the partial block exactly once" do
+    data = compressible_pattern(60_000)
+    bulk = streaming_compress(data, output_size: 1 << 20, flush_at: [60_000])
+    tiny = streaming_compress(data, output_size: 5, flush_at: [60_000])
+    assert_equal bulk, tiny, "tiny-output flush identical"
+    assert_equal data, Zstd.decompress(tiny), "tiny flush decodes"
+  end
+end
+
+describe "zstd streaming encoder finish and reuse" do
+  it "finish without checksum omits the tail" do
+    data = compressible_pattern(2000)
+    with_sum = streaming_compress(data, checksum: true)
+    without = streaming_compress(data, checksum: false)
+    assert_equal with_sum.size - 4, without.size, "checksum is 4 bytes"
+    refute Zstd.frame_info(without).content_checksum?, "no checksum flag"
+    assert Zstd.frame_info(with_sum).content_checksum?, "checksum flag set"
+    assert_equal data, Zstd.decompress(without), "no-checksum roundtrip"
+    assert_equal data, Zstd.decompress(with_sum), "checksum roundtrip"
+  end
+
+  it "finish on empty frame emits header final empty block and checksum" do
+    encoder = Zstd::StreamingEncoder.new(checksum: true)
+    buffer = Bytes.new(64)
+    result = encoder.finish(buffer)
+    assert result.frame_complete?, "complete"
+    frame_bytes = buffer[0, result.output_written].dup
+    assert_equal 6 + 3 + 4, frame_bytes.size, "header + block header + checksum"
+    assert_equal Bytes.empty, Zstd.decompress(frame_bytes), "decodes empty"
+  end
+
+  it "is reusable for repeated sessions after reset" do
+    encoder = Zstd::StreamingEncoder.new
+    buffer = Bytes.new(8192)
+    collected = IO::Memory.new
+    [("first session data " * 10).to_slice.dup, "second!".to_slice, Bytes.empty].each do |data|
+      encoder.reset unless collected.size == 0 && data.size > 0 && encoder.total_input_size == 0
+      encoder.reset if encoder.finished?
+      offset = 0
+      while offset < data.size
+        r = encoder.feed(data[offset, data.size - offset], buffer)
+        collected.write(buffer[0, r.output_written]) if r.output_written > 0
+        offset += r.input_consumed
+        flunk "no progress" if r.input_consumed == 0 && r.output_written == 0
+      end
+      loop do
+        f = encoder.flush(buffer)
+        collected.write(buffer[0, f.output_written]) if f.output_written > 0
+        break unless f.needs_more_output?
+      end
+      loop do
+        fin = encoder.finish(buffer)
+        collected.write(buffer[0, fin.output_written]) if fin.output_written > 0
+        break if fin.frame_complete?
+      end
+      assert_equal data, Zstd.decompress(collected.to_slice.dup), "session decodes"
+      collected = IO::Memory.new
+      encoder.reset
+      assert_equal 0_u64, encoder.total_input_size, "reset clears totals"
+      refute encoder.finished?, "reset clears finished"
+    end
+  end
+
+  it "compress_to_io streams without buffers" do
+    data = compressible_pattern(250_000)
+    encoder = Zstd::StreamingEncoder.new
+    output = IO::Memory.new
+    consumed = encoder.compress_to_io(IO::Memory.new(data), output, chunk_size: 4096)
+    assert_equal data.size.to_u64, consumed, "io consumed"
+    assert_equal data, Zstd.decompress(output.to_slice.dup), "io roundtrip"
+    assert encoder.finished?, "io finished"
+  end
+
+  it "IO feed flush finish overloads work" do
+    encoder = Zstd::StreamingEncoder.new
+    output = IO::Memory.new
+    encoder.feed(("io overload " * 100).to_slice, output)
+    encoder.flush(output)
+    encoder.feed("more".to_slice, output)
+    encoder.finish(output)
+    assert_equal (("io overload " * 100).to_slice) + "more".to_slice,
+      Zstd.decompress(output.to_slice.dup), "io overloads roundtrip"
+  end
+end
+
+describe "zstd streaming encoder interop" do
+  it "output decodes with the zstd CLI" do
+    skip "zstd CLI not installed" unless zstd_cli
+    data = compressible_pattern(150_000)
+    frame_bytes = streaming_compress(data, input_chunk: 31_337, output_size: 1024, flush_at: [50_000, 100_000])
+    assert_equal data, zstd_cli_decompress(frame_bytes), "CLI decodes streaming output"
+    assert_equal data, Zstd.decompress(frame_bytes), "internal decoder agrees"
+  end
+
+  it "flushed frames decode with the zstd CLI after finish" do
+    skip "zstd CLI not installed" unless zstd_cli
+    data = random_bytes(20_000, 7_u64)
+    frame_bytes = streaming_compress(data, input_chunk: 4096, flush_at: [4096, 8192])
+    assert_equal data, zstd_cli_decompress(frame_bytes), "CLI decodes flushed frame"
+  end
+
+  it "flushed output decodes identically when completed at each flush" do
+    data = compressible_pattern(120_000)
+    encoder = Zstd::StreamingEncoder.new
+    buffer = Bytes.new(4096)
+    collected = IO::Memory.new
+    first_len = 40_000
+    encoder.feed(data[0, first_len], buffer)
+    loop do
+      f = encoder.flush(buffer)
+      collected.write(buffer[0, f.output_written]) if f.output_written > 0
+      break unless f.needs_more_output?
+    end
+    prefix = collected.to_slice.dup
+    assert_equal data[0, first_len], decode_flushed_prefix(prefix, data[0, first_len], checksum: true), "mid-stream flush prefix"
+    rest = data[first_len, data.size - first_len]
+    offset = 0
+    while offset < rest.size
+      r = encoder.feed(rest[offset, rest.size - offset], buffer)
+      collected.write(buffer[0, r.output_written]) if r.output_written > 0
+      offset += r.input_consumed
+      flunk "no progress" if r.input_consumed == 0 && r.output_written == 0
+    end
+    loop do
+      fin = encoder.finish(buffer)
+      collected.write(buffer[0, fin.output_written]) if fin.output_written > 0
+      break if fin.frame_complete?
+    end
+    assert_equal data, Zstd.decompress(collected.to_slice.dup), "flushed-at-40k roundtrip"
+  end
+
+  it "emits unknown content size and non-single-segment header" do
+    frame_bytes = streaming_compress("hello".to_slice)
+    info = Zstd.frame_info(frame_bytes)
+    assert_equal nil, info.frame_content_size, "unknown size"
+    refute info.single_segment?, "not single segment"
+    assert_equal 6, info.header_size, "magic + descriptor + window"
+  end
+end
+
+describe "zstd streaming encoder close open frames" do
+  it "close after flush emits no final block and no checksum" do
+    encoder = Zstd::StreamingEncoder.new(checksum: true)
+    data = compressible_pattern(5000)
+    buffer = Bytes.new(8192)
+    encoder.feed(data, buffer)
+    f = encoder.flush(buffer)
+    collected = IO::Memory.new
+    collected.write(buffer[0, f.output_written]) if f.output_written > 0
+    result = drain_close(encoder, collected, 8192)
+    assert result.closed?, "close sealed"
+    assert encoder.closed?, "closed flag"
+    assert encoder.finished?, "finished after close"
+    prefix = collected.to_slice.dup
+    assert_equal data, decode_open_prefix(prefix), "open prefix decodes"
+    headers = prefix_block_headers(prefix)
+    assert_equal 1, headers.size, "one flushed block"
+    refute headers[0][0], "no last block written"
+    assert_equal 0, encoder.pending_output_size, "no pending output"
+    assert_equal 0, encoder.pending_input_size, "no pending input"
+  end
+
+  it "close without prior flush flushes buffered input non-finally" do
+    encoder = Zstd::StreamingEncoder.new(checksum: false)
+    data = compressible_pattern(3000)
+    buffer = Bytes.new(4096)
+    encoder.feed(data, buffer)
+    collected = IO::Memory.new
+    result = drain_close(encoder, collected, 4096)
+    assert result.closed?, "closed"
+    prefix = collected.to_slice.dup
+    refute prefix.empty?, "close emitted flushed block"
+    assert_equal data, decode_open_prefix(prefix), "close-flushed prefix decodes"
+    headers = prefix_block_headers(prefix)
+    assert headers.none? { |header| header[0] }, "no final block"
+  end
+
+  it "close on a fresh encoder emits nothing and stays open" do
+    encoder = Zstd::StreamingEncoder.new
+    buffer = Bytes.new(64)
+    result = encoder.close(buffer)
+    assert result.closed?, "closed fresh"
+    assert_equal 0, result.output_written, "nothing emitted"
+    assert encoder.closed?, "closed flag"
+    again = encoder.close(buffer)
+    assert again.closed?, "close idempotent"
+    assert_equal 0, again.output_written, "idempotent nothing"
+  end
+
+  it "close drains pending output from a prior flush exactly once" do
+    data = compressible_pattern(60_000)
+    bulk = Zstd::StreamingEncoder.new(checksum: true)
+    collected_bulk = IO::Memory.new
+    bbuffer = Bytes.new(1 << 20)
+    bulk.feed(data, bbuffer)
+    bf = bulk.flush(bbuffer)
+    collected_bulk.write(bbuffer[0, bf.output_written]) if bf.output_written > 0
+    drain_close(bulk, collected_bulk, 1 << 20)
+    expected_bytes = collected_bulk.to_slice.dup
+
+    encoder = Zstd::StreamingEncoder.new(checksum: true)
+    collected = IO::Memory.new
+    tiny = Bytes.new(5)
+    encoder.feed(data, Bytes.new(1 << 20))
+    result = encoder.flush(tiny)
+    assert result.needs_more_output?, "flush backpressured"
+    collected.write(tiny[0, result.output_written]) if result.output_written > 0
+    drain_close(encoder, collected, 7)
+    assert_equal expected_bytes, collected.to_slice.dup, "tiny-drained close identical"
+    assert_equal data, decode_open_prefix(collected.to_slice.dup), "drained open frame decodes"
+  end
+
+  it "close with zero sized buffer leaves flushed output pending" do
+    encoder = Zstd::StreamingEncoder.new
+    data = "hello hello hello".to_slice
+    encoder.feed(data, Bytes.empty)
+    result = encoder.close(Bytes.empty)
+    assert result.needs_more_output?, "pending after zero close"
+    refute encoder.closed?, "not sealed until drained"
+    assert encoder.pending_output_size > 0, "output pending"
+    collected = IO::Memory.new
+    drained = drain_close(encoder, collected, 4096)
+    assert drained.closed?, "sealed after drain"
+    assert_equal data, decode_open_prefix(collected.to_slice.dup), "zero-buffer close decodes"
+  end
+
+  it "finish after flush still writes final block and checksum" do
+    encoder = Zstd::StreamingEncoder.new(checksum: true)
+    data = compressible_pattern(4000)
+    buffer = Bytes.new(8192)
+    encoder.feed(data, buffer)
+    f = encoder.flush(buffer)
+    collected = IO::Memory.new
+    collected.write(buffer[0, f.output_written]) if f.output_written > 0
+    encoder.feed("tail".to_slice, buffer)
+    fin = encoder.finish(buffer)
+    collected.write(buffer[0, fin.output_written]) if fin.output_written > 0
+    frame_bytes = collected.to_slice.dup
+    assert fin.frame_complete?, "finish complete"
+    assert_equal data + "tail".to_slice, Zstd.decompress(frame_bytes), "finish after flush roundtrip"
+    headers = block_headers(frame_bytes)
+    refute headers[0][0], "flush block not last"
+    assert headers[-1][0], "final block last"
+    if zstd_cli
+      assert_equal data + "tail".to_slice, zstd_cli_decompress(frame_bytes), "CLI reads finish-after-flush"
+    end
+  end
+
+  it "finish after close raises and close after finish is frame complete" do
+    encoder = Zstd::StreamingEncoder.new
+    buffer = Bytes.new(64)
+    encoder.feed("abc".to_slice, buffer)
+    encoder.close(buffer)
+    assert_raises(Zstd::Error) { encoder.finish(buffer) }
+    assert_raises(Zstd::Error) { encoder.feed("x".to_slice, buffer) }
+    assert_raises(Zstd::Error) { encoder.flush(buffer) }
+
+    other = Zstd::StreamingEncoder.new
+    other.finish(buffer)
+    closed = other.close(buffer)
+    assert closed.frame_complete?, "close after finish is frame complete"
+    refute closed.closed?, "not reported closed"
+    refute other.closed?, "closed flag unset after finish"
+  end
+
+  it "abandon discards buffered input and pending output" do
+    encoder = Zstd::StreamingEncoder.new
+    data = compressible_pattern(60_000)
+    buffer = Bytes.new(16)
+    encoder.feed(data, Bytes.new(4096))
+    flushed = encoder.flush(Bytes.new(16))
+    assert flushed.needs_more_output?, "flush backpressured"
+    assert encoder.pending_output_size > 0, "pending before abandon"
+    result = encoder.abandon
+    assert result.closed?, "abandon closed"
+    assert_equal 0, result.output_written, "abandon emits nothing"
+    assert_equal 0, encoder.pending_output_size, "pending discarded"
+    assert_equal 0, encoder.pending_input_size, "input discarded"
+    assert_raises(Zstd::Error) { encoder.feed("x".to_slice, buffer) }
+    assert_raises(Zstd::Error) { encoder.finish(buffer) }
+    again = encoder.abandon
+    assert again.closed?, "abandon idempotent"
+  end
+
+  it "abandon after flush keeps only already emitted blocks" do
+    encoder = Zstd::StreamingEncoder.new
+    first = compressible_pattern(2000)
+    buffer = Bytes.new(8192)
+    encoder.feed(first, buffer)
+    f = encoder.flush(buffer)
+    assert f.operation_complete?, "flush drained"
+    prefix = buffer[0, f.output_written].dup
+    encoder.feed(compressible_pattern(2000), buffer)
+    encoder.abandon
+    assert_equal first, decode_open_prefix(prefix), "emitted prefix survives abandon"
+  end
+
+  it "close IO overload drains a non-final block to io" do
+    encoder = Zstd::StreamingEncoder.new(checksum: true)
+    data = compressible_pattern(10_000)
+    output = IO::Memory.new
+    encoder.feed(data, output)
+    result = encoder.close(output)
+    assert result.closed?, "io close sealed"
+    prefix = output.to_slice.dup
+    refute prefix.empty?, "io close emitted"
+    assert_equal data, decode_open_prefix(prefix), "io close prefix decodes"
+    headers = prefix_block_headers(prefix)
+    assert headers.none? { |header| header[0] }, "io close no final block"
+  end
+
+  it "open prefix decodes with streaming decoder but finish rejects it" do
+    encoder = Zstd::StreamingEncoder.new(checksum: true)
+    data = random_bytes(4000, 99_u64)
+    buffer = Bytes.new(16384)
+    encoder.feed(data, buffer)
+    f = encoder.flush(buffer)
+    collected = IO::Memory.new
+    collected.write(buffer[0, f.output_written]) if f.output_written > 0
+    drain_close(encoder, collected, 16384)
+    assert_open_frame_incomplete(collected.to_slice.dup, data)
+  end
+
+  it "open frame from full blocks decodes incrementally with streaming decoder" do
+    data = compressible_pattern(300_000)
+    encoder = Zstd::StreamingEncoder.new
+    collected = IO::Memory.new
+    buffer = Bytes.new(8192)
+    offset = 0
+    while offset < data.size
+      end_pos = Math.min(offset + 8192, data.size)
+      chunk = data[offset, end_pos - offset]
+      while chunk.size > 0
+        r = encoder.feed(chunk, buffer)
+        collected.write(buffer[0, r.output_written]) if r.output_written > 0
+        chunk = chunk[r.input_consumed, chunk.size - r.input_consumed] if r.input_consumed > 0
+        flunk "no progress" if r.input_consumed == 0 && r.output_written == 0
+      end
+      offset = end_pos
+    end
+    drain_close(encoder, collected, 8192)
+    prefix = collected.to_slice.dup
+    assert_equal data, decode_open_prefix(prefix, 777, 333), "open multi-block decodes"
+    headers = prefix_block_headers(prefix)
+    assert headers.size >= 3, "full blocks plus close flush"
+    assert headers.none? { |header| header[0] }, "no final block in open multi-block"
+  end
+
+  it "is reusable after close and after abandon via reset" do
+    encoder = Zstd::StreamingEncoder.new
+    buffer = Bytes.new(4096)
+    encoder.feed("first".to_slice, buffer)
+    encoder.close(buffer)
+    encoder.reset
+    refute encoder.closed?, "reset clears closed"
+    refute encoder.finished?, "reset clears finished"
+    assert_equal 0_u64, encoder.total_input_size, "reset clears totals"
+    collected = IO::Memory.new
+    encoder.feed("second".to_slice, buffer)
+    fin = encoder.finish(buffer)
+    collected.write(buffer[0, fin.output_written]) if fin.output_written > 0
+    assert_equal "second".to_slice, Zstd.decompress(collected.to_slice.dup), "reuse after close roundtrip"
+
+    encoder.reset
+    encoder.feed("third".to_slice, buffer)
+    encoder.abandon
+    encoder.reset
+    collected = IO::Memory.new
+    encoder.feed("fourth".to_slice, buffer)
+    fin2 = encoder.finish(buffer)
+    collected.write(buffer[0, fin2.output_written]) if fin2.output_written > 0
+    assert_equal "fourth".to_slice, Zstd.decompress(collected.to_slice.dup), "reuse after abandon roundtrip"
+  end
+
+  it "open frame has no checksum tail when checksum enabled" do
+    encoder = Zstd::StreamingEncoder.new(checksum: true)
+    data = compressible_pattern(1000)
+    buffer = Bytes.new(4096)
+    encoder.feed(data, buffer)
+    collected = IO::Memory.new
+    drain_close(encoder, collected, 4096)
+    prefix = collected.to_slice.dup
+    # No bytes past the last block payload: appending nothing, the
+    # streaming decoder is still waiting for a final block, proving
+    # no checksum was written.
+    decoder = Zstd::StreamingDecoder.new
+    out_buf = Bytes.new(4096)
+    result = decoder.feed(prefix, out_buf)
+    assert result.needs_input?, "decoder waits for more (no checksum/final)"
+    assert_equal data.size, result.output_produced + decoder.pending_output_size + 0, "produced accounted"
+  end
+
+  it "finish still produces a complete frame readable by the zstd CLI" do
+    skip "zstd CLI not installed" unless zstd_cli
+    encoder = Zstd::StreamingEncoder.new(checksum: true)
+    data = compressible_pattern(20_000)
+    buffer = Bytes.new(4096)
+    collected = IO::Memory.new
+    encoder.feed(data, buffer)
+    f = encoder.flush(buffer)
+    collected.write(buffer[0, f.output_written]) if f.output_written > 0
+    fin = encoder.finish(buffer)
+    collected.write(buffer[0, fin.output_written]) if fin.output_written > 0
+    assert fin.frame_complete?, "finish complete"
+    assert_equal data, zstd_cli_decompress(collected.to_slice.dup), "CLI reads finished frame"
+  end
+end

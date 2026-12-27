@@ -7,7 +7,9 @@ require "./zstd/fse"
 require "./zstd/huffman"
 require "./zstd/frame_header"
 require "./zstd/decoder"
+require "./zstd/streaming_decoder"
 require "./zstd/encoder"
+require "./zstd/streaming_encoder"
 
 module Zstd
   VERSION = {{ `shards version "#{__DIR__}"`.chomp.stringify }}
