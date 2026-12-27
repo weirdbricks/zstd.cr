@@ -211,7 +211,14 @@ Hard constraints:
   opt-in multithreaded `workers` columns, with the stock default-worker
   CLI column too; `benchmarks/bench_zstd_cr.cr --workers N` or
   `ZSTD_WORKERS=N` emits `ours-mt` CSV rows aggregated into a
-  multithreaded section).
+  multithreaded section). `bench/streaming.cr` is an opt-in release
+  benchmark (stdlib only, no minitest; `just bench-streaming`) for
+  streaming encode/decode across configured windows (including the
+  default 8 MiB window) and multi-window streams, random/incompressible
+  input, small-flush and flush-every-chunk/block patterns, checksum-disabled
+  decode, and GC allocation/RSS measurements (RSS prints `n/a` when
+  `/proc/self/status` is unavailable); it verifies every roundtrip and
+  is separate from the spec suite.
 - `scripts/interop.cr` runs the CLI interoperability specs
   (`crystal spec spec/interop_spec.cr`, warning + skips without the
   `zstd` CLI). Differential streaming verification beyond that lives
@@ -231,6 +238,7 @@ just format-check    # crystal tool format --check src spec bench scripts benchm
 just bench           # crystal run bench/bench.cr --release
 just bench-compare   # crystal run bench/compare.cr --release (vs stock zstd CLI)
 just bench-throughput # crystal run bench/throughput.cr --release (MB/s vs CLI)
+just bench-streaming  # crystal run bench/streaming.cr --release (streaming/memory)
 just interop         # ./scripts/interop.cr (runs spec/interop_spec.cr)
 ```
 

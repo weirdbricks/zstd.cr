@@ -444,6 +444,20 @@ fixture, zstd.cr compresses at ~1,440 MB/s versus ~720 MB/s for the
 stock CLI in its default multithreaded mode (single-threaded: ~383
 MB/s), producing one standard frame.
 
+`just bench-streaming` (`bench/streaming.cr`) is an opt-in release-mode
+benchmark for the streaming paths, separate from the specs: it measures
+`StreamingEncoder`/`StreamingDecoder` throughput across configured
+window sizes (64 KiB, 1 MiB, and the default 8 MiB) on long streams that
+span multiple windows, random/incompressible input, small-flush and
+flush-every-chunk/block patterns, checksum-enabled vs checksum-disabled
+decode, and per-operation GC allocation totals plus RSS/peak-RSS
+(from `/proc/self/status` on Linux; unavailable metrics print `n/a`).
+Every row verifies the roundtrip and the process exits non-zero on any
+mismatch. Pass `--help` for `--size`/`--windows`/`--patterns`/`--reps`/
+`--section` options; build with
+`crystal build bench/streaming.cr --release -o /tmp/zstd-streaming-bench`
+for repeated runs.
+
 ### Compared with didactic-drunk/zstd.cr
 
 `benchmarks/` compares zstd.cr with
@@ -494,6 +508,8 @@ just format          # crystal tool format src spec bench scripts benchmarks
 just format-check    # crystal tool format --check src spec bench scripts benchmarks
 just bench           # crystal run bench/bench.cr --release
 just bench-compare   # vs the stock zstd CLI
+just bench-throughput # crystal run bench/throughput.cr --release (MB/s vs CLI)
+just bench-streaming # crystal run bench/streaming.cr --release (streaming/memory)
 just interop         # scripts/interop.cr — CLI interoperability specs
 ```
 

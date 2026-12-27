@@ -85,3 +85,46 @@ compressed sizes are consistent across runs, and fails if any status is
 not `ok`.
 
 `benchmarks/results/` and `benchmarks/vendor/` are git-ignored.
+
+## Streaming and allocation benchmarks
+
+`bench/streaming.cr` is a separate, opt-in release benchmark for the
+streaming code paths (stdlib only, no minitest, and not part of the test
+suite). Run it with:
+
+```sh
+crystal run bench/streaming.cr --release -- [options]
+# or:
+just bench-streaming
+# repeated runs:
+crystal build bench/streaming.cr --release -o /tmp/zstd-streaming-bench
+/tmp/zstd-streaming-bench --size 16MiB --reps 3 --section all
+```
+
+It covers four sections (select with `--section throughput|flush|checksum|memory|all`):
+
+- **throughput**: `StreamingEncoder` -> `StreamingDecoder` encode/decode
+  MB/s across `--windows` (default `64KiB,1MiB,default`, where `default`
+  is the encoder's 8 MiB window) on long streams spanning multiple
+  windows (`span` column), over the shared fixtures (`text-like`,
+  `repetitive`, `random`, `zeros`). Random/incompressible input is
+  included by default.
+- **flush**: baseline stream vs `flush-small` (flush every
+  `--flush-interval`, default 4 KiB) vs `flush-chunk` (flush every
+  `--chunk`, default 64 KiB) vs `flush-block` (flush every 128 KiB
+  block) at the default window on `--flush-input` bytes
+  (default min(size, 1 MiB)).
+- **checksum**: checksummed frame decode with verification enabled vs
+  disabled (`verify_checksum: false`), reporting both MB/s and speedup.
+- **memory**: per-operation GC `total_bytes` allocation delta and RSS
+  delta/peak RSS (`/proc/self/status` on Linux; unavailable metrics print
+  `n/a`) for streaming encode and decode across
+  `--windows` on `--memory-input` bytes (default `--size`). Allocations
+  include output result buffers; a full `GC.collect` runs before each
+  snapshot.
+
+Defaults are level 3, 16 MiB input, 64 KiB chunks, 3 timed reps (best
+reported). Every row verifies the roundtrip and prints `ok` or
+`MISMATCH`; the exit status is non-zero on any mismatch. Use `--help`
+for the full option list and `--size`/`--windows`/`--patterns`/`--reps`
+to shorten smoke runs (`--size 256KiB --windows 64KiB,default --reps 1`).
