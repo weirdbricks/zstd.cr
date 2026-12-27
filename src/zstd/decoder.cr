@@ -511,6 +511,7 @@ module Zstd
                    @max_window_size : UInt64 = DEFAULT_MAX_WINDOW_SIZE,
                    @verify_checksum : Bool = true,
                    dictionary : Bytes? = nil)
+      validate_max_size!
       @parsed_dictionary = Dictionary.parse(dictionary)
       @dictionary = @parsed_dictionary.try(&.content)
       @predefined_ll = nil
@@ -540,6 +541,7 @@ module Zstd
     end
 
     def decompress(data : Bytes) : Bytes
+      validate_max_size!
       if data.empty?
         raise CorruptionError.new("empty zstd input")
       end
@@ -579,6 +581,7 @@ module Zstd
     end
 
     def decompress_to_io(data : Bytes, output : IO) : UInt64
+      validate_max_size!
       if data.empty?
         raise CorruptionError.new("empty zstd input")
       end
@@ -628,12 +631,16 @@ module Zstd
       pos + 8 + skip_size.to_i32
     end
 
+    private def validate_max_size! : Nil
+      limit = @max_size
+      if limit && limit < 0
+        raise LimitError.new("max_size must not be negative")
+      end
+    end
+
     private def frame_budget(total_before : UInt64) : UInt64?
       limit = @max_size
       return unless limit
-      if limit < 0
-        raise LimitError.new("max_size must not be negative")
-      end
       max = limit.to_u64
       if total_before > max
         raise LimitError.new("decompressed size exceeds max_size #{limit}")

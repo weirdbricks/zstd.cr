@@ -132,6 +132,21 @@ describe Zstd::FrameHeader do
     end
   end
 
+  it "rejects near-maximum parse offsets without overflow" do
+    hello = zstd_frame_spec_hello
+    [Int32::MAX, Int32::MAX - 1, Int32::MAX - 2, Int32::MAX - 3,
+     Int32::MAX - 4].each do |offset|
+      ex = assert_raises(Zstd::CorruptionError) do
+        Zstd::FrameHeader.parse(hello, offset)
+      end
+      assert_includes ex.message.to_s, "truncated"
+    end
+    assert_raises(Zstd::CorruptionError) do
+      Zstd::FrameHeader.parse(hello, -1)
+    end
+    assert_equal 6, Zstd::FrameHeader.parse(hello, 0).header_size
+  end
+
   it "rejects truncated optional header fields" do
     descriptor_only = Bytes[0x28, 0xb5, 0x2f, 0xfd, 0xA3]
     assert_raises(Zstd::CorruptionError) do

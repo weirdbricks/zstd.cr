@@ -320,6 +320,34 @@ describe Zstd::Decoder do
     end
   end
 
+  it "rejects negative max_size uniformly for empty frames and entry points" do
+    skippable = zstd_decoder_skippable(Bytes.empty, 15_u8)
+    standard = zstd_decoder_raw_single(Bytes.empty)
+    assert_raises(Zstd::LimitError) { Zstd::Decoder.new(max_size: -1) }
+    assert_raises(Zstd::LimitError) do
+      Zstd::Decoder.new(max_size: -1).decompress(skippable)
+    end
+    assert_raises(Zstd::LimitError) do
+      Zstd::Decoder.new(max_size: -1).decompress(standard)
+    end
+    assert_raises(Zstd::LimitError) do
+      Zstd.decompress(skippable, max_size: -1)
+    end
+    assert_raises(Zstd::LimitError) do
+      Zstd.decompress(standard, max_size: -1)
+    end
+    io = IO::Memory.new
+    assert_raises(Zstd::LimitError) do
+      Zstd::Decoder.new(max_size: -1).decompress_to_io(skippable, io)
+    end
+    assert_raises(Zstd::LimitError) do
+      Zstd::Decoder.new(max_size: -1).decompress_to_io(standard, io)
+    end
+    assert_raises(Zstd::LimitError) do
+      Zstd.decompress_to_io(skippable, io, max_size: -1)
+    end
+  end
+
   it "enforces max_window_size" do
     hello = zstd_decoder_hello_frame
     assert_raises(Zstd::LimitError) do
