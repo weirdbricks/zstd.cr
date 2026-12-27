@@ -203,6 +203,47 @@ module Zstd
     end
 
     @[AlwaysInline]
+    def unsafe_buffer_ptr : Pointer(UInt8)
+      @buffer.to_unsafe
+    end
+
+    @[AlwaysInline]
+    def take_state : {Int32, UInt64, Int32}
+      {@length, @bit_buf, @bit_count}
+    end
+
+    @[AlwaysInline]
+    def restore_state(length : Int32, bit_buf : UInt64, bit_count : Int32) : Nil
+      @length = length
+      @bit_buf = bit_buf
+      @bit_count = bit_count
+    end
+
+    @[AlwaysInline]
+    def write_bits_unchecked(value : UInt64, count : Int32) : Nil
+      @bit_buf |= value << @bit_count
+      @bit_count += count
+      if @bit_count >= 32
+        pos = @length
+        buf = @bit_buf
+        if BitReader::LITTLE_ENDIAN
+          (@buffer.to_unsafe + pos).as(UInt32*)[0] = (buf & 0xFFFF_FFFF_u64).to_u32
+        else
+          i = 0
+          while i < 4
+            @buffer[pos + i] = (buf & 0xFF_u64).to_u8
+            buf >>= 8
+            i += 1
+          end
+        end
+        @length = pos + 4
+        @bit_buf = buf >> 32
+        @bit_count -= 32
+      end
+      nil
+    end
+
+    @[AlwaysInline]
     private def flush_32 : Nil
       ensure_capacity(4)
       pos = @length

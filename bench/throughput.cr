@@ -124,8 +124,8 @@ module ZstdThroughput
       data = generate(name, size)
       compressed, ours_c_ms, decoded, ours_d_ms = ours_ms(data, level, reps)
       ours_ok = decoded == data
-      stock_compressed, stock_c_ms = stock_ms(["-#{level}", "-q", "-c"], data)
-      stock_decoded, stock_d_ms = stock_ms(["-d", "-q", "-c"], stock_compressed)
+      stock_compressed, stock_c_ms = stock_ms(["-#{level}", "-T1", "-q", "-c"], data)
+      stock_decoded, stock_d_ms = stock_ms(["-d", "-T1", "-q", "-c"], stock_compressed)
       stock_ok = stock_decoded == data
       all_ok = false unless ours_ok && stock_ok
       stock_c_ms = Math.max(stock_c_ms - overhead_c, 0.001)
@@ -143,12 +143,12 @@ module ZstdThroughput
 
   def self.measure_overhead : {Float64, Float64}
     empty = Bytes.empty
-    c = run_cli(["-3", "-q", "-c"], empty)
+    c = run_cli(["-3", "-T1", "-q", "-c"], empty)
     started = now
-    3.times { run_cli(["-3", "-q", "-c"], empty) }
+    3.times { run_cli(["-3", "-T1", "-q", "-c"], empty) }
     overhead_c = (now - started).total_milliseconds / 3
     started = now
-    3.times { run_cli(["-d", "-q", "-c"], c) }
+    3.times { run_cli(["-d", "-T1", "-q", "-c"], c) }
     overhead_d = (now - started).total_milliseconds / 3
     {overhead_c, overhead_d}
   end

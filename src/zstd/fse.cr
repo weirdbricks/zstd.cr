@@ -8,14 +8,17 @@ module Zstd::FSE
                 ((baseline.to_u32 & 0x7FFF_u32) << 12)
     end
 
+    @[AlwaysInline]
     def symbol : Int32
       (@packed & 0xFF_u32).to_i32
     end
 
+    @[AlwaysInline]
     def nb_bits : Int32
       ((@packed >> 8) & 0xF_u32).to_i32
     end
 
+    @[AlwaysInline]
     def baseline : Int32
       (@packed >> 12).to_i32
     end
@@ -226,6 +229,8 @@ module Zstd::FSE
     # symbol -> row base (`row * @table_size`) in `@direct`, `-1` absent
     @row_for : Array(Int32)
     @entries : Array(Entry)
+    @counts : Array(Int32)
+    @step_table : Slice(UInt32)?
 
     EMPTY             = 0xFFFF_u16
     UPDATE_BITS_SHIFT =         16
@@ -269,7 +274,11 @@ module Zstd::FSE
       @states = states
       @state_offsets = offsets
       @row_for = Array(Int32).new(symbol_count, -1)
+      counts = Array(Int32).new(symbol_count, 0)
+      entries.each { |entry| counts[entry.symbol] += 1 }
+      @counts = counts
       @direct = @accuracy_log <= 10 ? build_direct(offsets, states) : nil
+      @step_table = nil
     end
 
     def self.for(table : DecodeTable) : EncodeCodec
@@ -278,6 +287,78 @@ module Zstd::FSE
       codec = new(table)
       table.encode_codec = codec
       codec
+    end
+
+    def direct? : Bool
+      !@direct.nil?
+    end
+
+    def step_table_rows : Slice(UInt32)
+      if table = @step_table
+        return table
+      end
+      direct = @direct || raise ArgumentError.new("FSE table has no direct encoding rows")
+      entries = @entries
+      size = direct.size
+      table = Slice(UInt32).new(GC.malloc_atomic(size * sizeof(UInt32)).as(UInt32*), size)
+      mask = (1 << @accuracy_log) - 1
+      i = 0
+      while i < size
+        state = direct[i].to_i32
+        entry = entries[state]
+        bits = entry.nb_bits
+        value = (i & mask) - entry.baseline
+        table[i] = value.to_u32 | (bits.to_u32 << 10) | (state.to_u32 << 16)
+        i += 1
+      end
+      @step_table = table
+      table
+    end
+
+    def row_for_array : Array(Int32)
+      @row_for
+    end
+
+    def state_offsets_array : Array(Int32)
+      @state_offsets
+    end
+
+    def states_slice : Slice(Int32)
+      @states
+    end
+
+    def counts_array : Array(Int32)
+      @counts
+    end
+
+    def supports?(frequencies : Slice(Int32), max_symbol : Int32) : Bool
+      i = 0
+      limit = Math.min(max_symbol, frequencies.size - 1)
+      counts = @counts
+      symbol_count = @symbol_count
+      while i <= limit
+        if frequencies[i] > 0 && (i >= symbol_count || counts[i] == 0)
+          return false
+        end
+        i += 1
+      end
+      true
+    end
+
+    def cross_entropy_bits(frequencies : Slice(Int32), max_symbol : Int32) : Float64
+      bits = 0.0
+      log_size = @accuracy_log.to_f64
+      counts = @counts
+      i = 0
+      limit = Math.min(max_symbol, frequencies.size - 1)
+      while i <= limit
+        f = frequencies[i]
+        if f > 0
+          bits += f.to_f64 * (log_size - Math.log2(counts[i].to_f64))
+        end
+        i += 1
+      end
+      bits
     end
 
     def encode(codes : Array(Int32)) : {Int32, Array({Int32, Int32})}
@@ -591,13 +672,77 @@ module Zstd::FSE
       predefined, previous, updates)
   end
 
+  def self.plan_for_encoder(n : Int32, max_symbol : Int32, max_accuracy_log : Int32, # ameba:disable Metrics/CyclomaticComplexity
+                            previous : DecodeTable?, frequencies : Slice(Int32)) : EncodePlan?
+    return if n <= 0
+    distinct = 0
+    first_symbol = -1
+    ideal = 0.0
+    total = n.to_f64
+    limit = Math.min(max_symbol, frequencies.size - 1)
+    i = 0
+    while i <= limit
+      f = frequencies[i]
+      if f > 0
+        distinct += 1
+        first_symbol = i if first_symbol < 0
+        ideal += f.to_f64 * Math.log2(total / f.to_f64)
+      end
+      i += 1
+    end
+    return if distinct == 0
+    if distinct == 1
+      table = DecodeTable.rle(first_symbol)
+      return EncodePlan.new(MODE_RLE, table, nil, first_symbol, 0,
+        Slice(UInt32).empty, 8 + table.accuracy_log)
+    end
+    prev_codec : EncodeCodec? = nil
+    if prev = previous
+      codec = EncodeCodec.for(prev)
+      if codec.direct? && codec.supports?(frequencies, max_symbol)
+        cross = codec.cross_entropy_bits(frequencies, max_symbol)
+        if cross <= ideal + 1024.0
+          return EncodePlan.new(MODE_REPEAT, prev, nil, nil, 0,
+            Slice(UInt32).empty, 0)
+        end
+      end
+      prev_codec = codec
+    end
+    freq_array = Array(Int32).new(max_symbol + 1, 0)
+    i = 0
+    while i <= limit
+      freq_array[i] = frequencies[i]
+      i += 1
+    end
+    if pc = prev_codec
+      prev_counts = pc.counts_array
+      size = freq_array.size
+      j = 0
+      while j < size
+        if freq_array[j] == 0 && j < prev_counts.size && prev_counts[j] > 0
+          freq_array[j] = 1
+        end
+        j += 1
+      end
+    end
+    normalized = build_normalized(freq_array, max_accuracy_log, max_accuracy_log) || return
+    description = write_table_description(normalized, max_accuracy_log)
+    table = DecodeTable.from_normalized(normalized, max_accuracy_log)
+    EncodePlan.new(MODE_FSE, table, description, nil, 0, Slice(UInt32).empty, 0)
+  rescue ArgumentError
+    nil
+  rescue CorruptionError
+    nil
+  end
+
   def self.plan_encoding(codes : Slice(Int32), max_symbol : Int32,
                          max_accuracy_log : Int32, predefined : DecodeTable,
                          previous : DecodeTable?, updates : Slice(UInt32),
                          frequencies : Slice(Int32)? = nil) : EncodePlan
     raise ArgumentError.new("cannot plan encoding for empty symbol stream") if codes.empty?
     if codes.size >= LARGE_STREAM_THRESHOLD
-      if plan = fast_plan_for_large_stream(codes, max_symbol, max_accuracy_log, updates, frequencies)
+      if plan = fast_plan_for_large_stream(codes, max_symbol, max_accuracy_log,
+           previous, updates, frequencies)
         return plan
       end
     end
@@ -695,8 +840,9 @@ module Zstd::FSE
     {frequencies, distinct}
   end
 
-  private def self.fast_plan_for_large_stream(codes : Slice(Int32), max_symbol : Int32,
+  private def self.fast_plan_for_large_stream(codes : Slice(Int32), max_symbol : Int32, # ameba:disable Metrics/CyclomaticComplexity
                                               max_accuracy_log : Int32,
+                                              previous : DecodeTable?,
                                               updates : Slice(UInt32),
                                               provided : Slice(Int32)?) : EncodePlan?
     frequencies, distinct = stream_frequencies(codes, max_symbol, provided) ||
@@ -716,32 +862,51 @@ module Zstd::FSE
         updates[0, codes.size - 1], cost)
     end
     return if distinct < 2
-    best : EncodePlan? = nil
-    accuracy_logs(codes.size, max_accuracy_log).each do |accuracy_log|
-      plan = build_custom_plan(codes, frequencies, accuracy_log, max_accuracy_log, updates)
-      next unless plan
-      if current = best
-        best = plan if plan.cost_bits < current.cost_bits
-      else
-        best = plan
+    ideal = 0.0
+    total = codes.size.to_f64
+    j = 0
+    while j <= max_symbol && j < frequencies.size
+      f = frequencies[j]
+      ideal += f.to_f64 * Math.log2(total / f.to_f64) if f > 0
+      j += 1
+    end
+    best : PlanCandidate? = nil
+    best_state = 0
+    have_repeat_updates = false
+    if prev = previous
+      begin
+        codec = EncodeCodec.for(prev)
+        initial_state, update_bits = codec.encode_into(codes, updates)
+        cost = prev.accuracy_log + update_bits
+        best = PlanCandidate.new(MODE_REPEAT, prev, nil, nil, cost)
+        best_state = initial_state
+        have_repeat_updates = true
+        if cost.to_f64 <= ideal + 512.0
+          return EncodePlan.new(MODE_REPEAT, prev, nil, nil, initial_state,
+            updates[0, codes.size - 1], cost)
+        end
+      rescue ArgumentError
+        best = nil
+        have_repeat_updates = false
       end
     end
-    best
-  end
-
-  private def self.build_custom_plan(codes : Slice(Int32), frequencies : Array(Int32),
-                                     accuracy_log : Int32,
-                                     max_accuracy_log : Int32,
-                                     updates : Slice(UInt32)) : EncodePlan?
-    normalized = build_normalized(frequencies, accuracy_log, max_accuracy_log)
-    return unless normalized
-    description = write_table_description(normalized, accuracy_log)
-    table = DecodeTable.from_normalized(normalized, accuracy_log)
+    normalized = build_normalized(frequencies, max_accuracy_log, max_accuracy_log) || return
+    description = write_table_description(normalized, max_accuracy_log)
+    table = DecodeTable.from_normalized(normalized, max_accuracy_log)
     codec = EncodeCodec.for(table)
-    initial_state, update_bits = codec.encode_into(codes, updates)
-    cost = description.size * 8 + table.accuracy_log + update_bits
-    EncodePlan.new(MODE_FSE, table, description, nil, initial_state,
-      updates[0, codes.size - 1], cost)
+    custom_state, custom_update_bits = codec.encode_into(codes, updates)
+    custom_cost = description.size * 8 + table.accuracy_log + custom_update_bits
+    if best.nil? || custom_cost < best.cost_bits
+      EncodePlan.new(MODE_FSE, table, description, nil, custom_state,
+        updates[0, codes.size - 1], custom_cost)
+    else
+      if have_repeat_updates
+        repeat_state, _ = EncodeCodec.for(best.table).encode_into(codes, updates)
+        best_state = repeat_state
+      end
+      EncodePlan.new(best.mode, best.table, best.description, best.rle_symbol, best_state,
+        updates[0, codes.size - 1], best.cost_bits)
+    end
   rescue ArgumentError
     nil
   rescue CorruptionError

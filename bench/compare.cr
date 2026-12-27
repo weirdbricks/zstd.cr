@@ -53,7 +53,7 @@ module ZstdCompare
   def self.stock_compress(exe : String, data : Bytes, level : Int32) : Bytes
     output = IO::Memory.new
     error = IO::Memory.new
-    status = Process.run(exe, ["-#{level}", "-q", "-c"], input: IO::Memory.new(data),
+    status = Process.run(exe, ["-#{level}", "-T1", "-q", "-c"], input: IO::Memory.new(data),
       output: output, error: error)
     unless status.success?
       raise "zstd failed (#{status.exit_code}): #{error}"
@@ -64,7 +64,7 @@ module ZstdCompare
   def self.stock_decompress(exe : String, compressed : Bytes) : Bytes
     output = IO::Memory.new
     error = IO::Memory.new
-    status = Process.run(exe, ["-d", "-q", "-c"], input: IO::Memory.new(compressed),
+    status = Process.run(exe, ["-d", "-T1", "-q", "-c"], input: IO::Memory.new(compressed),
       output: output, error: error)
     unless status.success?
       raise "zstd -d failed (#{status.exit_code}): #{error}"

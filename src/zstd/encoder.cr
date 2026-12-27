@@ -27,6 +27,8 @@ module Zstd
     @seq_ptr : Pointer(Sequence)
     @seq_cap : Int32
     @seq_count : Int32
+    @fast_seq_ptr : Pointer(Int32)
+    @fast_seq_cap : Int32
 
     HASH_LOG             = 19
     HASH_SIZE            = 1 << HASH_LOG
@@ -137,6 +139,35 @@ module Zstd
       end
     end
 
+    private class FastFse
+      @steps : Pointer(UInt32)
+      @row_for : Pointer(Int32)
+      @state_offsets : Pointer(Int32)
+      @states : Pointer(Int32)
+      @accuracy_log : Int32
+
+      def initialize(table : FSE::DecodeTable)
+        codec = FSE::EncodeCodec.for(table)
+        @steps = codec.step_table_rows.to_unsafe
+        @row_for = codec.row_for_array.to_unsafe
+        @state_offsets = codec.state_offsets_array.to_unsafe
+        @states = codec.states_slice.to_unsafe
+        @accuracy_log = table.accuracy_log
+      end
+
+      getter accuracy_log : Int32
+
+      @[AlwaysInline]
+      def initial(symbol : Int32) : Int32
+        @states[@state_offsets[symbol]]
+      end
+
+      @[AlwaysInline]
+      def step(symbol : Int32, s_next : Int32) : UInt32
+        @steps[@row_for[symbol] + s_next]
+      end
+    end
+
     def initialize(@level : Int32 = DEFAULT_LEVEL, @checksum : Bool = true,
                    dictionary : Bytes? = nil)
       if @level < MIN_LEVEL || @level > MAX_LEVEL
@@ -152,6 +183,8 @@ module Zstd
       @seq_ptr = Pointer(Sequence).null
       @seq_cap = 0
       @seq_count = 0
+      @fast_seq_ptr = Pointer(Int32).null
+      @fast_seq_cap = 0
       @lit_buf = Bytes.empty
       @lit_size = 0
       @writer = BitWriter.new
@@ -167,9 +200,14 @@ module Zstd
 
     def compress(data : Bytes) : Bytes
       io = IO::Memory.new
-      if data.size >= LONG_KEY_THRESHOLD && @level <= 3
-        @key_mask = LONG_KEY_MASK
-        @match_start = 7
+      if data.size >= LONG_KEY_THRESHOLD
+        if @level <= 3
+          @key_mask = LONG_KEY_MASK
+          @match_start = 7
+        else
+          @key_mask = FULL_KEY_MASK
+          @match_start = 8
+        end
       else
         @key_mask = SHORT_KEY_MASK
         @match_start = 5
@@ -262,6 +300,10 @@ module Zstd
         period = periodic_period(data)
         if period > 0
           write_periodic_blocks(io, data, period, repeats, tables)
+          return
+        end
+        if data.size >= FAST_PATH_MIN_SIZE && @level <= 3
+          write_fast_blocks(io, data, tables)
           return
         end
       end
@@ -413,6 +455,161 @@ module Zstd
       end
     end
 
+    FAST_PATH_MIN_SIZE = 524_288
+    FAST_MAX_SEQUENCES = (MAX_BLOCK_SIZE // 8) + 2
+
+    private def write_fast_blocks(io : IO, data : Bytes, # ameba:disable Metrics/CyclomaticComplexity
+                                  tables : SequencesState) : Nil
+      hash_log = data.size <= 2_097_152 ? 16 : 17
+      hash_shift = 64 - hash_log
+      head = @match_head
+      if head.nil? || head.size != (1 << hash_log)
+        head = Array(Int32).new(1 << hash_log, 0)
+        @match_head = head
+      end
+      head_ptr = head.to_unsafe
+      ll_s = @ll_scratch
+      of_s = @of_scratch
+      ml_s = @ml_scratch
+      ll_s.ensure(1, 36)
+      of_s.ensure(1, 32)
+      ml_s.ensure(1, 53)
+      if @fast_seq_cap < FAST_MAX_SEQUENCES
+        @fast_seq_ptr = Pointer(Int32).malloc(FAST_MAX_SEQUENCES * 4)
+        @fast_seq_cap = FAST_MAX_SEQUENCES
+      end
+      fast_seq_ptr = @fast_seq_ptr
+      ll_freq_ptr = ll_s.freq.to_unsafe
+      of_freq_ptr = of_s.freq.to_unsafe
+      ml_freq_ptr = ml_s.freq.to_unsafe
+      ll_packed_ptr = LL_PACKED.to_unsafe
+      ml_packed_ptr = ML_PACKED.to_unsafe
+      ll_base_ptr = LL_BASE.to_unsafe
+      ll_bits_tab = LL_BITS.to_unsafe
+      ml_base_ptr = ML_BASE.to_unsafe
+      ml_bits_tab = ML_BITS.to_unsafe
+      data_ptr = data.to_unsafe
+      max_offset_u64 = effective_max_offset_for
+      max_offset = max_offset_u64 > Int32::MAX.to_u64 ? Int32::MAX : max_offset_u64.to_i32
+      offset = 0
+      total_input = data.size
+      while offset < total_input
+        chunk_size = Math.min(MAX_BLOCK_SIZE, total_input - offset)
+        last = offset + chunk_size >= total_input
+        chunk = data[offset, chunk_size]
+        if all_same_byte?(chunk)
+          write_block_header(io, last, BlockType::RLE, chunk_size)
+          io.write_byte(chunk[0])
+          offset += chunk_size
+          next
+        end
+        @lit_size = 0
+        ll_freq_ptr.clear(36)
+        of_freq_ptr.clear(32)
+        ml_freq_ptr.clear(53)
+        count = 0
+        extras_bits = 0
+        block_pos = offset
+        block_end = offset + chunk_size
+        anchor = block_pos
+        pos = block_pos
+        fast_limit = block_end - 12
+        while pos < fast_limit
+          key = (data_ptr + pos).as(UInt64*)[0]
+          w2 = (data_ptr + pos + 4).as(UInt64*)[0]
+          lh = hash_key(key ^ (w2 &* 0xD6E8FEB86659FD93_u64), hash_shift)
+          lv = head_ptr[lh]
+          head_ptr[lh] = pos &+ 1
+          if lv > 0
+            cand = lv &- 1
+            if cand < pos && pos &- cand <= max_offset &&
+               (data_ptr + cand).as(UInt64*)[0] == key &&
+               (data_ptr + cand + 4).as(UInt64*)[0] == w2
+              remaining = block_end &- pos
+              max_len = remaining < MAX_MATCH_LENGTH ? remaining : MAX_MATCH_LENGTH
+              match_len = extend_match(data_ptr, cand, pos, 12, max_len)
+              lit_len = pos &- anchor
+              append_literals(data_ptr + anchor, lit_len) if lit_len > 0
+              ml_len = match_len
+              if ml_len <= 18
+                ml_code = ml_len &- 3
+                ml_bits = 0
+                ml_extra = 0
+              elsif ml_len < CODE_SMALL_LIMIT
+                v = ml_packed_ptr[ml_len]
+                ml_code = (v & 0xFF).to_i32
+                ml_bits = ((v >> 8) & 0xFF).to_i32
+                ml_extra = ml_len &- (v >> 16).to_i32
+              else
+                ml_code = binary_code(ML_BASE, ml_len)
+                ml_bits = ml_bits_tab[ml_code]
+                ml_extra = ml_len &- ml_base_ptr[ml_code]
+              end
+              match_offset = pos &- cand
+              if lit_len == 0
+                ll_code = 0
+                ll_bits = 0
+                ll_extra = 0
+              elsif lit_len <= 15
+                ll_code = lit_len
+                ll_bits = 0
+                ll_extra = 0
+              elsif lit_len < CODE_SMALL_LIMIT
+                v = ll_packed_ptr[lit_len]
+                ll_code = (v & 0xFF).to_i32
+                ll_bits = ((v >> 8) & 0xFF).to_i32
+                ll_extra = lit_len &- (v >> 16).to_i32
+              else
+                ll_code = binary_code(LL_BASE, lit_len)
+                ll_bits = ll_bits_tab[ll_code]
+                ll_extra = lit_len &- ll_base_ptr[ll_code]
+              end
+              offset_value = match_offset &+ 3
+              of_code = 31 &- offset_value.leading_zeros_count
+              of_bits = of_code
+              of_extra = offset_value &- (1_i32.unsafe_shl(of_code))
+              extras_bits = extras_bits &+ ll_bits &+ ml_bits &+ of_bits
+              ll_freq_ptr[ll_code] = ll_freq_ptr[ll_code] &+ 1
+              ml_freq_ptr[ml_code] = ml_freq_ptr[ml_code] &+ 1
+              of_freq_ptr[of_code] = of_freq_ptr[of_code] &+ 1
+              sp = fast_seq_ptr + count * 4
+              sp[0] = ll_code | (of_code << 8) | (ml_code << 16)
+              sp[1] = ll_extra | (ll_bits << 24)
+              sp[2] = of_extra | (of_bits << 24)
+              sp[3] = ml_extra | (ml_bits << 24)
+              count &+= 1
+              pos &+= match_len
+              anchor = pos
+              next
+            end
+          end
+          step = ((pos &- anchor) >> SEARCH_STRENGTH) &+ 1
+          pos &+= step
+          pos = fast_limit if pos > fast_limit || pos < 0
+        end
+        if anchor < block_end
+          append_literals(data_ptr + anchor, block_end - anchor)
+        end
+        if count == 0
+          write_block_header(io, last, BlockType::RAW, chunk_size)
+          io.write(chunk)
+        else
+          literals = Slice.new(@lit_buf.to_unsafe, @lit_size)
+          compressed, new_tables = build_from_codes_fused(literals, count, tables,
+            chunk_size, extras_bits, fast_seq_ptr)
+          if compressed && new_tables && compressed.size < chunk_size
+            write_block_header(io, last, BlockType::COMPRESSED, compressed.size)
+            io.write(compressed)
+            tables = new_tables
+          else
+            write_block_header(io, last, BlockType::RAW, chunk_size)
+            io.write(chunk)
+          end
+        end
+        offset += chunk_size
+      end
+    end
+
     private def write_chunk(io : IO, chunk : Bytes, last : Bool,
                             repeats : {Int32, Int32, Int32},
                             tables : SequencesState, full : Bytes, block_pos : Int32,
@@ -468,7 +665,7 @@ module Zstd
         4
       elsif @level <= 3
         16
-      elsif @level <= 8
+      elsif @level <= 9
         32
       else
         64
@@ -629,6 +826,7 @@ module Zstd
     SEARCH_STRENGTH    =                         6
     SHORT_KEY_MASK     = 0x0000_00FF_FFFF_FFFF_u64
     LONG_KEY_MASK      = 0x00FF_FFFF_FFFF_FFFF_u64
+    FULL_KEY_MASK      = 0xFFFF_FFFF_FFFF_FFFF_u64
     LONG_KEY_THRESHOLD =                    65_536
     FLAT_PROBE_BYTES   =                      8192
 
@@ -871,24 +1069,10 @@ module Zstd
     private def extend_match(data : Pointer(UInt8), candidate : Int32, pos : Int32,
                              start : Int32, max_len : Int32) : Int32
       len = start
-      while len + 16 <= max_len
-        if (data + candidate + len).as(UInt64*)[0] == (data + pos + len).as(UInt64*)[0] &&
-           (data + candidate + len + 8).as(UInt64*)[0] == (data + pos + len + 8).as(UInt64*)[0]
-          len += 16
-        else
-          break
-        end
-      end
       while len + 8 <= max_len
-        if (data + candidate + len).as(UInt64*)[0] == (data + pos + len).as(UInt64*)[0]
-          len += 8
-        else
-          break
-        end
-      end
-      if len + 8 <= max_len
         diff = (data + candidate + len).as(UInt64*)[0] ^ (data + pos + len).as(UInt64*)[0]
-        return len + (diff.trailing_zeros_count >> 3)
+        return len + (diff.trailing_zeros_count >> 3) if diff != 0
+        len += 8
       end
       while len < max_len && data[candidate + len] == data[pos + len]
         len += 1
@@ -929,6 +1113,19 @@ module Zstd
       of_s.ensure(n, 32)
       ml_s.ensure(n, 53)
       extras_bits, new_repeats = compute_sequence_codes(sequences, n, repeats, ll_s, of_s, ml_s)
+      compressed, new_tables = build_from_codes(literals, n, tables, chunk_size, extras_bits, raw_literals_only)
+      return {nil, repeats, tables} unless compressed
+      return {nil, repeats, tables} unless new_tables
+      {compressed, new_repeats, new_tables}
+    end
+
+    private def build_from_codes(literals : Bytes, n : Int32,
+                                 tables : SequencesState, chunk_size : Int32,
+                                 extras_bits : Int32,
+                                 raw_literals_only : Bool = false) : {Bytes?, SequencesState?}
+      ll_s = @ll_scratch
+      of_s = @of_scratch
+      ml_s = @ml_scratch
       io = @block_io
       io.clear
       write_best_literals_section(io, literals, raw_literals_only)
@@ -937,7 +1134,7 @@ module Zstd
       # bits and headers. When even that floor cannot beat the raw
       # block, skip entropy coding entirely (the caller emits raw).
       floor = io.bytesize + ((extras_bits + 7) >> 3) + (n * 3) // 2 + 32
-      return {nil, repeats, tables} if floor >= chunk_size
+      return {nil, nil} if floor >= chunk_size
       ll_plan = FSE.plan_encoding(Slice.new(ll_s.codes.to_unsafe, n), 35, 9,
         FSE::DecodeTable.predefined_literals_length, tables.ll_table, ll_s.updates, ll_s.freq)
       of_plan = FSE.plan_encoding(Slice.new(of_s.codes.to_unsafe, n), 31, 8,
@@ -961,8 +1158,7 @@ module Zstd
       write_sequences_header(io, n)
       write_sequence_tables(io, ll_plan, of_plan, ml_plan)
       io.write(bitstream)
-      new_tables = tables.with_tables(ll_plan.table, of_plan.table, ml_plan.table)
-      {io.to_slice, new_repeats, new_tables}
+      {io.to_slice, tables.with_tables(ll_plan.table, of_plan.table, ml_plan.table)}
     end
 
     private def compute_sequence_codes(sequences : Slice(Sequence), n : Int32,
@@ -1086,9 +1282,9 @@ module Zstd
         ll_bits = ll_packed >> 24
         ml_bits = ml_packed >> 24
         of_bits = of_packed_bits >> 24
-        writer.write_bits_fast((ll_packed & 0xFFFFFF).to_u64, ll_bits) if ll_bits > 0
-        writer.write_bits_fast((ml_packed & 0xFFFFFF).to_u64, ml_bits) if ml_bits > 0
-        writer.write_bits_fast((of_packed_bits & 0xFFFFFF).to_u64, of_bits) if of_bits > 0
+        writer.write_bits_unchecked((ll_packed & 0xFFFFFF).to_u64, ll_bits) if ll_bits > 0
+        writer.write_bits_unchecked((ml_packed & 0xFFFFFF).to_u64, ml_bits) if ml_bits > 0
+        writer.write_bits_unchecked((of_packed_bits & 0xFFFFFF).to_u64, of_bits) if of_bits > 0
         if i > 0
           u = i - 1
           of_packed = of_updates_ptr[u]
@@ -1097,12 +1293,253 @@ module Zstd
           of_nb = ((of_packed >> 16) & 0xF).to_i32
           ml_nb = ((ml_packed >> 16) & 0xF).to_i32
           ll_nb = ((ll_packed >> 16) & 0xF).to_i32
-          writer.write_bits_fast((of_packed & 0xFFFF).to_u64, of_nb) if of_nb > 0
-          writer.write_bits_fast((ml_packed & 0xFFFF).to_u64, ml_nb) if ml_nb > 0
-          writer.write_bits_fast((ll_packed & 0xFFFF).to_u64, ll_nb) if ll_nb > 0
+          writer.write_bits_unchecked((of_packed & 0xFFFF).to_u64, of_nb) if of_nb > 0
+          writer.write_bits_unchecked((ml_packed & 0xFFFF).to_u64, ml_nb) if ml_nb > 0
+          writer.write_bits_unchecked((ll_packed & 0xFFFF).to_u64, ll_nb) if ll_nb > 0
         end
         i -= 1
       end
+    end
+
+    private def write_sequence_stream_fused(writer : BitWriter, n : Int32, # ameba:disable Metrics/CyclomaticComplexity
+                                            seq_ptr : Pointer(Int32),
+                                            ll_fast : FastFse, of_fast : FastFse,
+                                            ml_fast : FastFse,
+                                            ll_rle : Bool, of_rle : Bool, ml_rle : Bool) : Nil
+      ptr = writer.unsafe_buffer_ptr
+      pos, bit_buf, bit_count = writer.take_state
+      last = seq_ptr + (n - 1) * 4
+      last_codes = last[0]
+      s_ll = ll_rle ? 0 : ll_fast.initial(last_codes & 0xFF)
+      s_of = of_rle ? 0 : of_fast.initial((last_codes >> 8) & 0xFF)
+      s_ml = ml_rle ? 0 : ml_fast.initial((last_codes >> 16) & 0xFF)
+      cur = seq_ptr + (n - 1) * 4
+      loop do
+        ll_packed = cur[1]
+        of_packed_bits = cur[2]
+        ml_packed = cur[3]
+        ll_bits = ll_packed >> 24
+        ml_bits = ml_packed >> 24
+        of_bits = of_packed_bits >> 24
+        if ll_bits > 0
+          bit_buf |= (ll_packed & 0xFFFFFF).to_u64 << bit_count
+          bit_count += ll_bits
+          if bit_count >= 32
+            if BitReader::LITTLE_ENDIAN
+              (ptr + pos).as(UInt32*)[0] = (bit_buf & 0xFFFF_FFFF_u64).to_u32
+            else
+              tmp = bit_buf
+              j = 0
+              while j < 4
+                ptr[pos + j] = (tmp & 0xFF_u64).to_u8
+                tmp >>= 8
+                j += 1
+              end
+            end
+            pos += 4
+            bit_buf >>= 32
+            bit_count -= 32
+          end
+        end
+        if ml_bits > 0
+          bit_buf |= (ml_packed & 0xFFFFFF).to_u64 << bit_count
+          bit_count += ml_bits
+          if bit_count >= 32
+            if BitReader::LITTLE_ENDIAN
+              (ptr + pos).as(UInt32*)[0] = (bit_buf & 0xFFFF_FFFF_u64).to_u32
+            else
+              tmp = bit_buf
+              j = 0
+              while j < 4
+                ptr[pos + j] = (tmp & 0xFF_u64).to_u8
+                tmp >>= 8
+                j += 1
+              end
+            end
+            pos += 4
+            bit_buf >>= 32
+            bit_count -= 32
+          end
+        end
+        if of_bits > 0
+          bit_buf |= (of_packed_bits & 0xFFFFFF).to_u64 << bit_count
+          bit_count += of_bits
+          if bit_count >= 32
+            if BitReader::LITTLE_ENDIAN
+              (ptr + pos).as(UInt32*)[0] = (bit_buf & 0xFFFF_FFFF_u64).to_u32
+            else
+              tmp = bit_buf
+              j = 0
+              while j < 4
+                ptr[pos + j] = (tmp & 0xFF_u64).to_u8
+                tmp >>= 8
+                j += 1
+              end
+            end
+            pos += 4
+            bit_buf >>= 32
+            bit_count -= 32
+          end
+        end
+        break if cur == seq_ptr
+        prev = cur - 4
+        cur_codes = prev[0]
+        unless of_rle
+          p = of_fast.step((cur_codes >> 8) & 0xFF, s_of)
+          nb = ((p >> 10) & 0xF).to_i32
+          if nb > 0
+            bit_buf |= (p & 0x3FF).to_u64 << bit_count
+            bit_count += nb
+            if bit_count >= 32
+              if BitReader::LITTLE_ENDIAN
+                (ptr + pos).as(UInt32*)[0] = (bit_buf & 0xFFFF_FFFF_u64).to_u32
+              else
+                tmp = bit_buf
+                j = 0
+                while j < 4
+                  ptr[pos + j] = (tmp & 0xFF_u64).to_u8
+                  tmp >>= 8
+                  j += 1
+                end
+              end
+              pos += 4
+              bit_buf >>= 32
+              bit_count -= 32
+            end
+          end
+          s_of = (p >> 16).to_i32
+        end
+        unless ml_rle
+          p = ml_fast.step((cur_codes >> 16) & 0xFF, s_ml)
+          nb = ((p >> 10) & 0xF).to_i32
+          if nb > 0
+            bit_buf |= (p & 0x3FF).to_u64 << bit_count
+            bit_count += nb
+            if bit_count >= 32
+              if BitReader::LITTLE_ENDIAN
+                (ptr + pos).as(UInt32*)[0] = (bit_buf & 0xFFFF_FFFF_u64).to_u32
+              else
+                tmp = bit_buf
+                j = 0
+                while j < 4
+                  ptr[pos + j] = (tmp & 0xFF_u64).to_u8
+                  tmp >>= 8
+                  j += 1
+                end
+              end
+              pos += 4
+              bit_buf >>= 32
+              bit_count -= 32
+            end
+          end
+          s_ml = (p >> 16).to_i32
+        end
+        unless ll_rle
+          p = ll_fast.step(cur_codes & 0xFF, s_ll)
+          nb = ((p >> 10) & 0xF).to_i32
+          if nb > 0
+            bit_buf |= (p & 0x3FF).to_u64 << bit_count
+            bit_count += nb
+            if bit_count >= 32
+              if BitReader::LITTLE_ENDIAN
+                (ptr + pos).as(UInt32*)[0] = (bit_buf & 0xFFFF_FFFF_u64).to_u32
+              else
+                tmp = bit_buf
+                j = 0
+                while j < 4
+                  ptr[pos + j] = (tmp & 0xFF_u64).to_u8
+                  tmp >>= 8
+                  j += 1
+                end
+              end
+              pos += 4
+              bit_buf >>= 32
+              bit_count -= 32
+            end
+          end
+          s_ll = (p >> 16).to_i32
+        end
+        cur = prev
+      end
+      writer.restore_state(pos, bit_buf, bit_count)
+      writer.write_bits_fast(s_ml.to_u64, ml_fast.accuracy_log)
+      writer.write_bits_fast(s_of.to_u64, of_fast.accuracy_log)
+      writer.write_bits_fast(s_ll.to_u64, ll_fast.accuracy_log)
+    end
+
+    private def build_from_codes_fused(literals : Bytes, n : Int32,
+                                       tables : SequencesState, chunk_size : Int32,
+                                       extras_bits : Int32,
+                                       seq_ptr : Pointer(Int32)) : {Bytes?, SequencesState?}
+      ll_s = @ll_scratch
+      of_s = @of_scratch
+      ml_s = @ml_scratch
+      io = @block_io
+      io.clear
+      if literals.size <= 16_384
+        write_raw_rle_literals_header(io, 0_u8, literals.size)
+        io.write(literals) unless literals.empty?
+      else
+        write_best_literals_section(io, literals)
+      end
+      floor = io.bytesize + ((extras_bits + 7) >> 3) + (n * 3) // 2 + 32
+      return {nil, nil} if floor >= chunk_size
+      ll_plan = FSE.plan_for_encoder(n, 35, 9, tables.ll_table, ll_s.freq)
+      of_plan = FSE.plan_for_encoder(n, 31, 8, tables.of_table, of_s.freq)
+      ml_plan = FSE.plan_for_encoder(n, 52, 9, tables.ml_table, ml_s.freq)
+      if ll_plan && of_plan && ml_plan
+        ll_codec = FSE::EncodeCodec.for(ll_plan.table)
+        of_codec = FSE::EncodeCodec.for(of_plan.table)
+        ml_codec = FSE::EncodeCodec.for(ml_plan.table)
+        if ll_codec.direct? && of_codec.direct? && ml_codec.direct?
+          ll_fast = FastFse.new(ll_plan.table)
+          of_fast = FastFse.new(of_plan.table)
+          ml_fast = FastFse.new(ml_plan.table)
+          writer = @writer
+          writer.reset
+          writer.reserve(n * 20 + 64)
+          write_sequence_stream_fused(writer, n, seq_ptr, ll_fast, of_fast, ml_fast,
+            ll_plan.mode == FSE::MODE_RLE, of_plan.mode == FSE::MODE_RLE, ml_plan.mode == FSE::MODE_RLE)
+          bitstream = writer.finish_slice
+          write_sequences_header(io, n)
+          write_sequence_tables(io, ll_plan, of_plan, ml_plan)
+          io.write(bitstream)
+          return {io.to_slice, tables.with_tables(ll_plan.table, of_plan.table, ml_plan.table)}
+        end
+      end
+      ll_s.ensure(n, 36)
+      of_s.ensure(n, 32)
+      ml_s.ensure(n, 53)
+      fi = 0
+      while fi < n
+        sq = seq_ptr + fi * 4
+        sq_codes = sq[0]
+        ll_s.codes[fi] = sq_codes & 0xFF
+        of_s.codes[fi] = (sq_codes >> 8) & 0xFF
+        ml_s.codes[fi] = (sq_codes >> 16) & 0xFF
+        ll_s.xtra[fi] = sq[1]
+        of_s.xtra[fi] = sq[2]
+        ml_s.xtra[fi] = sq[3]
+        fi += 1
+      end
+      ll_old = FSE.plan_encoding(Slice.new(ll_s.codes.to_unsafe, n), 35, 9,
+        FSE::DecodeTable.predefined_literals_length, tables.ll_table, ll_s.updates, ll_s.freq)
+      of_old = FSE.plan_encoding(Slice.new(of_s.codes.to_unsafe, n), 31, 8,
+        FSE::DecodeTable.predefined_offset, tables.of_table, of_s.updates, of_s.freq)
+      ml_old = FSE.plan_encoding(Slice.new(ml_s.codes.to_unsafe, n), 52, 9,
+        FSE::DecodeTable.predefined_match_length, tables.ml_table, ml_s.updates, ml_s.freq)
+      writer = @writer
+      writer.reset
+      writer.reserve(n * 20 + 64)
+      write_sequence_stream(writer, n, ll_s, of_s, ml_s, ll_old, of_old, ml_old)
+      writer.write_bits_fast(ml_old.initial_state.to_u64, ml_old.table.accuracy_log)
+      writer.write_bits_fast(of_old.initial_state.to_u64, of_old.table.accuracy_log)
+      writer.write_bits_fast(ll_old.initial_state.to_u64, ll_old.table.accuracy_log)
+      bitstream = writer.finish_slice
+      write_sequences_header(io, n)
+      write_sequence_tables(io, ll_old, of_old, ml_old)
+      io.write(bitstream)
+      {io.to_slice, tables.with_tables(ll_old.table, of_old.table, ml_old.table)}
     end
 
     # Sequences section header byte: LL mode bits [7:6], offset

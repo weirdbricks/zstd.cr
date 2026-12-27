@@ -349,6 +349,24 @@ describe Zstd::Encoder do
     end
   end
 
+  it "roundtrips large non-periodic text payloads through the fused path" do
+    words = ["the", "quick", "brown", "fox", "jumps", "over", "lazy",
+             "dog", "zstandard", "compression", "frame", "sequence"]
+    rng = Random.new(0x1234_u64)
+    io = IO::Memory.new
+    while io.pos < 1_048_576
+      io << words[rng.rand(words.size)]
+      io << ' '
+    end
+    data = io.to_slice[0, 1_048_576].dup
+    [1, 3].each do |level|
+      compressed = Zstd::Encoder.new(level, true).compress(data)
+      assert compressed.size < data.size // 3, "level=#{level} size=#{compressed.size}"
+      assert_equal data, Zstd.decompress(compressed), "level=#{level} roundtrip"
+      assert_equal data, zstd_cli_decompress(compressed), "level=#{level} CLI" if zstd_cli
+    end
+  end
+
   it "does not enter the periodic fast path for near-periodic payloads" do
     rng = Random.new(2026_u64)
     data = Bytes.new(1_048_576) do |i|
