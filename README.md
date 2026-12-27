@@ -463,6 +463,12 @@ fixture, zstd.cr compresses at ~1,440 MB/s versus ~720 MB/s for the
 stock CLI in its default multithreaded mode (single-threaded: ~383
 MB/s), producing one standard frame.
 
+`just bench-incompressible` (`bench/incompressible.cr`) is a release-mode
+microbenchmark guard for large random/incompressible one-shot
+compression: it reports MB/s and per-compress allocation ratio, verifies
+the roundtrip, and exits non-zero if the output buffer grows repeatedly
+(allocating more than 1.5x the input).
+
 `just bench-streaming` (`bench/streaming.cr`) is an opt-in release-mode
 benchmark for the streaming paths, separate from the specs: it measures
 `StreamingEncoder`/`StreamingDecoder` throughput across configured
@@ -532,6 +538,7 @@ just bench           # crystal run bench/bench.cr --release
 just bench-compare   # vs the stock zstd CLI
 just bench-throughput # crystal run bench/throughput.cr --release (MB/s vs CLI)
 just bench-streaming # crystal run bench/streaming.cr --release (streaming/memory)
+just bench-incompressible # crystal run bench/incompressible.cr --release (random guard)
 just interop         # scripts/interop.cr — CLI interoperability specs
 ```
 

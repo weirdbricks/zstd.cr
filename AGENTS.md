@@ -245,7 +245,10 @@ Hard constraints:
   input, small-flush and flush-every-chunk/block patterns, checksum-disabled
   decode, and GC allocation/RSS measurements (RSS prints `n/a` when
   `/proc/self/status` is unavailable); it verifies every roundtrip and
-  is separate from the spec suite.
+  is separate from the spec suite. `bench/incompressible.cr`
+  (`just bench-incompressible`) is a one-shot random-incompressible
+  microbenchmark guard reporting MB/s and allocation ratio, failing on
+  repeated output-buffer growth.
 - `scripts/interop.cr` runs the CLI interoperability specs
   (`crystal spec spec/interop_spec.cr`, warning + skips without the
   `zstd` CLI). Differential streaming verification beyond that lives
@@ -266,6 +269,7 @@ just bench           # crystal run bench/bench.cr --release
 just bench-compare   # crystal run bench/compare.cr --release (vs stock zstd CLI)
 just bench-throughput # crystal run bench/throughput.cr --release (MB/s vs CLI)
 just bench-streaming  # crystal run bench/streaming.cr --release (streaming/memory)
+just bench-incompressible # crystal run bench/incompressible.cr --release (random guard)
 just interop         # ./scripts/interop.cr (runs spec/interop_spec.cr)
 ```
 

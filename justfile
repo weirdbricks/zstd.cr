@@ -40,6 +40,9 @@ bench-throughput:
 bench-streaming:
     crystal run bench/streaming.cr --release
 
+bench-incompressible:
+    crystal run bench/incompressible.cr --release
+
 interop:
     ./scripts/interop.cr
 

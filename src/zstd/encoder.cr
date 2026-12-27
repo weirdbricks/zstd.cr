@@ -247,9 +247,13 @@ module Zstd
       end
       blocks = data.size // MAX_BLOCK_SIZE
       blocks += 1 if data.size % MAX_BLOCK_SIZE != 0
+      output_plan = data.size + 64 + blocks * 3
+      incompressible = incompressible_output?(data)
       # Start small and let IO::Memory grow geometrically so compressible
-      # inputs do not reserve an input-sized output buffer up front.
-      io = IO::Memory.new(Math.min(data.size + 64 + blocks * 3, 1024))
+      # inputs do not reserve an input-sized output buffer up front. Raw
+      # incompressible output is near input size, so size it up front to
+      # avoid repeated growth copies.
+      io = IO::Memory.new(incompressible ? output_plan : Math.min(output_plan, 1024))
       if data.size >= LONG_KEY_THRESHOLD
         if @level <= 3
           @key_mask = LONG_KEY_MASK
@@ -264,7 +268,7 @@ module Zstd
       end
       @frame_total_input = data.size.to_u64
       write_frame_header(io, data.size)
-      write_blocks(io, data)
+      write_blocks(io, data, true, incompressible)
       if @checksum
         write_u32_le_value(io, (XXH64.digest(data) & 0xFFFF_FFFF_u64).to_u32)
       end
@@ -362,7 +366,9 @@ module Zstd
     protected def encode_blocks_only(data : Bytes, final_block : Bool) : Bytes
       blocks = data.size // MAX_BLOCK_SIZE
       blocks += 1 if data.size % MAX_BLOCK_SIZE != 0
-      io = IO::Memory.new(Math.min(data.size + 64 + blocks * 3, 1024))
+      output_plan = data.size + 64 + blocks * 3
+      incompressible = incompressible_output?(data)
+      io = IO::Memory.new(incompressible ? output_plan : Math.min(output_plan, 1024))
       @standalone_blocks = true
       if data.size >= LONG_KEY_THRESHOLD
         if @level <= 3
@@ -377,7 +383,7 @@ module Zstd
         @match_start = 5
       end
       @frame_total_input = data.size.to_u64
-      write_blocks(io, data, final_block)
+      write_blocks(io, data, final_block, incompressible)
       io.to_slice
     ensure
       @frame_total_input = nil
@@ -430,7 +436,8 @@ module Zstd
       end
     end
 
-    private def write_blocks(io : IO, data : Bytes, final_block : Bool = true) : Nil
+    private def write_blocks(io : IO, data : Bytes, final_block : Bool = true,
+                             incompressible : Bool? = nil) : Nil
       if data.empty?
         write_block_header(io, final_block, BlockType::RAW, 0)
         return
@@ -457,7 +464,7 @@ module Zstd
       # input instead of joining it with the whole input into a new
       # buffer; `MatchSource` reads the two ranges transparently.
       source = MatchSource.new(data.to_unsafe, history.to_unsafe, bias, data.size)
-      if history.empty? && write_special_paths(io, data, repeats, tables, final_block)
+      if history.empty? && write_special_paths(io, data, repeats, tables, final_block, incompressible)
         return
       end
       hash_log = data.size <= 65_536 ? 16 : 17
@@ -488,15 +495,19 @@ module Zstd
     private def write_special_paths(io : IO, data : Bytes,
                                     repeats : {Int32, Int32, Int32},
                                     tables : SequencesState,
-                                    final_block : Bool = true) : Bool
+                                    final_block : Bool = true,
+                                    incompressible : Bool? = nil) : Bool
       period = periodic_period(data)
       if period > 0
         write_periodic_blocks(io, data, period, repeats, tables, final_block)
         return true
       end
-      if data.size >= FAST_PATH_MIN_SIZE && incompressible_large?(data)
-        write_raw_blocks(io, data, final_block)
-        return true
+      if data.size >= FAST_PATH_MIN_SIZE
+        raw = incompressible.nil? ? incompressible_large?(data) : incompressible
+        if raw
+          write_raw_blocks(io, data, final_block)
+          return true
+        end
       end
       fast = (data.size >= 65_536 && @level <= 3) ||
              (data.size >= 65_536 && data.size <= 131_072 && high_entropy?(data))
@@ -1207,6 +1218,15 @@ module Zstd
     # the cap conservatively abandons the fast-raw classification and
     # falls back to the normal compression path.
     INCOMPRESSIBLE_MAX_PROBES = 32
+
+    # Mirrors the special-path classification so the caller can pick the
+    # output buffer capacity before writing (raw output is near input size).
+    private def incompressible_output?(data : Bytes) : Bool
+      return false if data.size < FAST_PATH_MIN_SIZE
+      dict = @dictionary
+      return false if dict && !dict.empty?
+      incompressible_large?(data)
+    end
 
     # Cheap whole-input incompressibility check for large inputs: a
     # fixed-size sample must have near-maximal byte entropy and share no
