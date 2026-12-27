@@ -339,21 +339,47 @@ module Zstd
                4, 4, 5, 7, 8, 9, 10, 11,
                12, 13, 14, 15, 16]
 
+    private class TableCache(T)
+      MAX_ENTRIES = 4
+
+      @entries : Array({Bytes, T})
+
+      def initialize
+        @entries = Array({Bytes, T}).new(MAX_ENTRIES)
+      end
+
+      def lookup(slice : Bytes) : Tuple(T, Int32)?
+        @entries.each do |(key, table)|
+          next unless slice.size >= key.size
+          if slice[0, key.size] == key
+            return {table, key.size}
+          end
+        end
+        nil
+      end
+
+      def store(key : Bytes, table : T) : Nil
+        @entries.shift if @entries.size >= MAX_ENTRIES
+        @entries << {key, table}
+      end
+    end
+
     private struct SequenceBitReader
       getter bits_remaining : Int32
       getter? overread : Bool
 
+      @ptr : Pointer(UInt8)
       @buffer : Bytes
       @data_size : Int32
 
-      def initialize(bitstream : Bytes)
+      def initialize(bitstream : Bytes, padded : Bytes)
         raise CorruptionError.new("empty bitstream") if bitstream.empty?
         last = bitstream[bitstream.size - 1]
         raise CorruptionError.new("bitstream end marker missing") if last == 0_u8
         @bits_remaining = (bitstream.size - 1) * 8 + (last.bit_length - 1)
         @data_size = bitstream.size
-        padded = Bytes.new(bitstream.size + 8)
         padded[0, bitstream.size].copy_from(bitstream)
+        @ptr = padded.to_unsafe
         @buffer = padded
         @overread = false
       end
@@ -362,30 +388,36 @@ module Zstd
       def read_bits_fast(count : Int32) : UInt32
         return 0_u32 if count == 0
         cursor = @bits_remaining
-        ptr = @buffer.to_unsafe
         if count <= cursor
           start = cursor - count
-          word = (ptr + (start >> 3)).as(UInt64*)[0]
-          value = ((word >> (start & 7)) & ((1_u64 << count) - 1_u64)).to_u32
-          @bits_remaining = cursor - count
+          word = (((@ptr + (start >> 3)).as(UInt64*)[0] >> (start & 7)) & 0xFFFF_FFFF_u64).to_u32
+          value = word & ((1_u32 << count) - 1_u32)
+          @bits_remaining = start
           value
         else
-          available = cursor
-          raw = 0_u64
-          if available > 0
-            bytes = (available + 7) >> 3
-            k = 0
-            while k < bytes && k < @data_size
-              raw |= ptr[k].to_u64 << (8 * k)
-              k += 1
-            end
-            raw &= (1_u64 << available) - 1_u64
-          end
-          value = (raw << (count - available)).to_u32
-          @overread = true
-          @bits_remaining = 0
-          value
+          read_bits_overrun(count)
         end
+      end
+
+      @[NoInline]
+      private def read_bits_overrun(count : Int32) : UInt32
+        cursor = @bits_remaining
+        ptr = @ptr
+        available = cursor
+        raw = 0_u64
+        if available > 0
+          bytes = (available + 7) >> 3
+          k = 0
+          while k < bytes && k < @data_size
+            raw |= ptr[k].to_u64 << (8 * k)
+            k += 1
+          end
+          raw &= (1_u64 << available) - 1_u64
+        end
+        value = (raw << (count - available)).to_u32
+        @overread = true
+        @bits_remaining = 0
+        value
       end
 
       @[AlwaysInline]
@@ -586,9 +618,6 @@ module Zstd
         check_additional(bytes.size.to_i64)
         @output.concat(bytes)
         @history.concat(bytes)
-        if state = @checksum_state
-          state.update(bytes)
-        end
       end
 
       def append_fill(byte : UInt8, count : Int32) : Nil
@@ -596,14 +625,10 @@ module Zstd
         fill = Bytes.new(count, byte)
         @output.concat(fill)
         @history.concat(fill)
-        if state = @checksum_state
-          state.update(fill)
-        end
       end
 
       def append_match(offset : Int32, length : Int32) : Nil
         check_additional(length.to_i64)
-        out_start = @output.size
         hs = @history.size
         if offset <= hs
           if offset >= length
@@ -631,9 +656,6 @@ module Zstd
             @history << byte
             i += 1
           end
-        end
-        if state = @checksum_state
-          state.update(Slice.new(@output.to_unsafe + out_start, length))
         end
       end
 
@@ -681,6 +703,14 @@ module Zstd
     @predefined_ll : FSE::DecodeTable?
     @predefined_of : FSE::DecodeTable?
     @predefined_ml : FSE::DecodeTable?
+    @bitstream_scratch : Bytes
+    @table_symbols_buf : Slice(Int32)
+    @table_next_buf : Slice(Int32)
+    @ll_cache : TableCache(FSE::DecodeTable)
+    @of_cache : TableCache(FSE::DecodeTable)
+    @ml_cache : TableCache(FSE::DecodeTable)
+    @huffman_cache : TableCache(Huffman::DecodeTable)
+    @literals_scratch : Bytes
     @state : State
     @input_buffer : Array(UInt8)
     @input_offset : Int32
@@ -718,6 +748,14 @@ module Zstd
       @predefined_ll = nil
       @predefined_of = nil
       @predefined_ml = nil
+      @bitstream_scratch = Bytes.empty
+      @table_symbols_buf = Slice(Int32).empty
+      @table_next_buf = Slice(Int32).empty
+      @ll_cache = TableCache(FSE::DecodeTable).new
+      @of_cache = TableCache(FSE::DecodeTable).new
+      @ml_cache = TableCache(FSE::DecodeTable).new
+      @huffman_cache = TableCache(Huffman::DecodeTable).new
+      @literals_scratch = Bytes.empty
       @state = State::FrameMagic
       @input_buffer = Array(UInt8).new
       @input_offset = 0
@@ -1007,8 +1045,8 @@ module Zstd
       ensure_open
       collected = IO::Memory.new
       remaining = input
+      buffer = Bytes.new(max_output)
       loop do
-        buffer = Bytes.new(max_output)
         result = feed(remaining, buffer)
         if result.input_consumed > 0
           remaining = remaining[result.input_consumed,
@@ -1078,9 +1116,14 @@ module Zstd
 
     private def top_up(input : Bytes, from : Int32) : Int32
       if @input_offset > 0
-        leftover = buffered_bytes.dup
-        @input_buffer.clear
-        @input_buffer.concat(leftover)
+        leftover = @input_buffer.size - @input_offset
+        if leftover > 0
+          buf = @input_buffer.to_unsafe.to_slice(@input_buffer.size)
+          buf[0, leftover].move_from(buf[@input_offset, leftover])
+          @input_buffer.truncate(0, leftover)
+        else
+          @input_buffer.clear
+        end
         @input_offset = 0
       end
       @input_buffer.concat(input[from, input.size - from])
@@ -1362,9 +1405,15 @@ module Zstd
       return Step::NeedInput if buffered_input_size.to_u64 < needed
       frame = @frame || raise CorruptionError.new("block outside frame")
       take = needed.to_i32
-      payload = buffered_bytes[0, take].dup
+      # Decode straight from the bounded input buffer before consuming the
+      # payload, avoiding a per-block copy. The decoder only reads the slice;
+      # leftover input is retained in place.
+      decode_block(frame, buffered_bytes[0, take])
       consume_input(take)
-      decode_block(frame, payload)
+      if checksum = frame.checksum_state
+        output = frame.output
+        checksum.update(output.to_unsafe.to_slice(output.size)) unless output.empty?
+      end
       @pending = frame.take_block_output
       @pending_offset = 0
       @total_produced += @pending.size.to_u64
@@ -1448,7 +1497,7 @@ module Zstd
       end
       max_block = MAX_BLOCK_SIZE.to_u64
       block_max = window_size < max_block ? window_size : max_block
-      checksum_state = header.content_checksum? ? XXH64::State.new : nil
+      checksum_state = header.content_checksum? && @verify_checksum ? XXH64::State.new : nil
       @frame = FrameState.new(block_max, budget, fcs, window_size,
         checksum_state, @dictionary, @parsed_dictionary)
       @frame_header = header
@@ -1472,6 +1521,16 @@ module Zstd
     end
 
     # --- Per-block decoding (adapted from Decoder, one block at a time) --
+
+    private def literals_scratch(size : Int32) : Bytes
+      return Bytes.empty if size <= 0
+      scratch = @literals_scratch
+      if scratch.size < size
+        scratch = Slice(UInt8).new(GC.malloc_atomic(size.to_u64).as(UInt8*), size)
+        @literals_scratch = scratch
+      end
+      scratch[0, size]
+    end
 
     private def decode_block(state : FrameState, payload : Bytes) : Nil
       if @block_size > state.block_max
@@ -1552,7 +1611,8 @@ module Zstd
           raise CorruptionError.new("truncated RLE literals")
         end
         byte = content[lh_size]
-        literals = Bytes.new(regen) { byte }
+        literals = literals_scratch(regen)
+        literals.fill(byte)
         {literals, lh_size + 1}
       end
     end
@@ -1588,10 +1648,16 @@ module Zstd
     private def resolve_huffman_table(lit_type : UInt8, lit_content : Bytes,
                                       state : FrameState) : {Huffman::DecodeTable, Bytes}
       if lit_type == 2_u8
+        if hit = @huffman_cache.lookup(lit_content)
+          parsed, consumed = hit
+          state.huffman = parsed
+          return {parsed, lit_content[consumed, lit_content.size - consumed]}
+        end
         parsed, consumed = Huffman.read_table(lit_content)
         if consumed <= 0 || consumed > lit_content.size
           raise CorruptionError.new("invalid huffman table size")
         end
+        @huffman_cache.store(lit_content[0, consumed].dup, parsed)
         state.huffman = parsed
         {parsed, lit_content[consumed, lit_content.size - consumed]}
       else
@@ -1644,10 +1710,8 @@ module Zstd
     private def decode_single_huffman_stream(table : Huffman::DecodeTable,
                                              streams_data : Bytes,
                                              regen : Int32) : Bytes
-      decoded = table.decode_stream(streams_data, regen)
-      if decoded.size != regen
-        raise CorruptionError.new("huffman stream size mismatch")
-      end
+      decoded = literals_scratch(regen)
+      table.decode_stream_into(streams_data, decoded.to_unsafe, 0, regen)
       decoded
     end
 
@@ -1689,7 +1753,7 @@ module Zstd
       if last_size < 0
         raise CorruptionError.new("invalid huffman stream sizes")
       end
-      result = Bytes.new(regen)
+      result = literals_scratch(regen)
       out_ptr = result.to_unsafe
       pos = 6
       decode_huffman_slice(table, streams_data, pos, len1, segment_size, out_ptr, 0)
@@ -1745,6 +1809,18 @@ module Zstd
       {ll_mode, of_mode, ml_mode, cursor + 1}
     end
 
+    private def sequence_reader(seq_data : Bytes,
+                                cursor : Int32) : SequenceBitReader
+      bitstream = sequence_bitstream(seq_data, cursor)
+      buffer_size = bitstream.size + 8
+      padded = @bitstream_scratch
+      if padded.size < buffer_size
+        padded = Bytes.new(buffer_size)
+        @bitstream_scratch = padded
+      end
+      SequenceBitReader.new(bitstream, padded)
+    end
+
     private def sequence_bitstream(seq_data : Bytes, cursor : Int32) : Bytes
       if cursor >= seq_data.size
         raise CorruptionError.new("missing sequence bitstream")
@@ -1777,8 +1853,7 @@ module Zstd
       state.ll_table = ll_table
       state.of_table = of_table
       state.ml_table = ml_table
-      bitstream = sequence_bitstream(seq_data, cursor)
-      reader = SequenceBitReader.new(bitstream)
+      reader = sequence_reader(seq_data, cursor)
       ll_state, of_state, ml_state = reader.read_initial_states(ll_table.accuracy_log, of_table.accuracy_log, ml_table.accuracy_log)
       ll_entries = ll_table.entries.to_unsafe
       of_entries = of_table.entries.to_unsafe
@@ -1933,19 +2008,17 @@ module Zstd
                                      cursor : Int32) : {FSE::DecodeTable, Int32}
       max_symbol = max_symbol_for(kind)
       max_accuracy_log = kind == :of ? 8 : 9
-      table, cursor = case mode
-                      when 0_u8
-                        {predefined_table(kind), cursor}
-                      when 1_u8
-                        build_rle_table(kind, max_symbol, seq_data, cursor)
-                      when 2_u8
-                        build_fse_table(kind, max_symbol, max_accuracy_log,
-                          seq_data, cursor)
-                      else
-                        {repeat_table(previous, kind), cursor}
-                      end
-      validate_table(table, max_symbol, max_accuracy_log, kind)
-      {table, cursor}
+      case mode
+      when 0_u8
+        {predefined_table(kind), cursor}
+      when 1_u8
+        build_rle_table(kind, max_symbol, seq_data, cursor)
+      when 2_u8
+        build_fse_table(kind, max_symbol, max_accuracy_log,
+          seq_data, cursor)
+      else
+        {repeat_table(previous, kind), cursor}
+      end
     end
 
     private def max_symbol_for(kind : Symbol) : Int32
@@ -1984,12 +2057,46 @@ module Zstd
         raise CorruptionError.new("truncated FSE sequence table")
       end
       slice = seq_data[cursor, seq_data.size - cursor]
-      table, consumed = FSE.read_table_description(slice, max_symbol,
-        max_accuracy_log)
+      cache = table_cache_for(kind)
+      if hit = cache.lookup(slice)
+        table, consumed = hit
+        return {table, cursor + consumed}
+      end
+      symbols_buf = table_symbols_buffer(max_accuracy_log)
+      next_buf = table_next_buffer
+      needed = 1 << max_accuracy_log
+      entries_buf = Slice(FSE::Entry).new(
+        GC.malloc_atomic(needed * sizeof(FSE::Entry)).as(FSE::Entry*), needed)
+      table, consumed = FSE.read_table_description_into(slice, max_symbol,
+        max_accuracy_log, entries_buf, symbols_buf, next_buf)
       if consumed <= 0 || consumed > slice.size
         raise CorruptionError.new("invalid #{kind} FSE table size")
       end
+      cache.store(slice[0, consumed].dup, table)
       {table, cursor + consumed}
+    end
+
+    private def table_cache_for(kind : Symbol) : TableCache(FSE::DecodeTable)
+      case kind
+      when :ll then @ll_cache
+      when :of then @of_cache
+      else          @ml_cache
+      end
+    end
+
+    private def table_symbols_buffer(max_accuracy_log : Int32) : Slice(Int32)
+      needed = 1 << max_accuracy_log
+      if @table_symbols_buf.size < needed
+        @table_symbols_buf = Slice(Int32).new(needed)
+      end
+      @table_symbols_buf
+    end
+
+    private def table_next_buffer : Slice(Int32)
+      if @table_next_buf.size < 64
+        @table_next_buf = Slice(Int32).new(64)
+      end
+      @table_next_buf
     end
 
     private def repeat_table(previous : FSE::DecodeTable?,
