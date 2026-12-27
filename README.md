@@ -970,20 +970,21 @@ fixtures at level 3, using release builds:
 
 | pattern | input | zstd.cr bytes | stock bytes | ratio | zstd.cr compress | stock compress | zstd.cr decompress | stock decompress |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| text-like | 65,536 | 10,178 | 10,663 | 0.1553x | 4.18ms | 3.32ms | 0.60ms | 2.02ms |
-| repetitive | 65,536 | 38 | 37 | 0.0006x | 0.80ms | 3.29ms | 0.71ms | 1.78ms |
-| random | 65,536 | 65,550 | 65,549 | 1.0002x | 2.24ms | 3.48ms | 0.07ms | 2.08ms |
-| zeros | 65,536 | 15 | 23 | 0.0002x | 0.06ms | 3.06ms | 0.53ms | 2.03ms |
-| text-like | 1,048,576 | 160,648 | 168,071 | 0.1532x | 91.12ms | 7.46ms | 11.13ms | 4.36ms |
-| repetitive | 1,048,576 | 229 | 121 | 0.0002x | 6.20ms | 5.27ms | 6.94ms | 3.36ms |
-| random | 1,048,576 | 1,048,613 | 1,048,610 | 1.0000x | 33.81ms | 6.58ms | 1.27ms | 4.71ms |
-| zeros | 1,048,576 | 45 | 51 | 0.0000x | 0.87ms | 4.82ms | 7.48ms | 3.48ms |
+| text-like | 65,536 | 10,178 | 10,663 | 0.1553x | 1.44ms | 3.37ms | 0.24ms | 1.97ms |
+| repetitive | 65,536 | 38 | 37 | 0.0006x | 0.33ms | 2.77ms | 0.03ms | 1.98ms |
+| random | 65,536 | 65,550 | 65,549 | 1.0002x | 1.30ms | 3.34ms | 0.03ms | 1.83ms |
+| zeros | 65,536 | 15 | 23 | 0.0002x | 0.01ms | 2.93ms | 0.06ms | 2.23ms |
+| text-like | 1,048,576 | 160,649 | 168,071 | 0.1532x | 19.73ms | 7.86ms | 3.42ms | 4.47ms |
+| repetitive | 1,048,576 | 229 | 121 | 0.0002x | 1.79ms | 4.68ms | 0.62ms | 3.26ms |
+| random | 1,048,576 | 1,048,613 | 1,048,610 | 1.0000x | 17.35ms | 6.73ms | 0.54ms | 5.09ms |
+| zeros | 1,048,576 | 45 | 51 | 0.0000x | 0.15ms | 5.08ms | 0.61ms | 3.48ms |
 
 Stock timings include `zstd` CLI process startup, so small-file rows flatter
-zstd.cr; at 1 MiB zstd.cr compression is roughly 2-12x slower and
-decompression roughly 2-3x slower than stock libzstd on these patterns, with
-comparable or slightly better compression ratio on text-like data. The pure
-Crystal implementation favours a small, clear codebase over speed; see
+zstd.cr; at 1 MiB zstd.cr compression is roughly 2-3x slower than the stock
+CLI on text-like and random data and often faster on repetitive/zero data,
+while decompression is comparable on these fixtures, with comparable or
+slightly better compression ratio on text-like data. The pure Crystal
+implementation favours a small, clear codebase over speed; see
 `bench/compare.cr` to reproduce (override sizes/levels with `--size` / `--level`).
 
 ## Development

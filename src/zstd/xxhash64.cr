@@ -1,4 +1,6 @@
 module Zstd::XXH64
+  LITTLE_ENDIAN = (Bytes[1_u8, 0_u8, 0_u8, 0_u8].to_unsafe.as(UInt32*))[0] == 1_u32
+
   PRIME64_1 = 0x9E3779B185EBCA87_u64
   PRIME64_2 = 0xC2B2AE3D27D4EB4F_u64
   PRIME64_3 = 0x165667B19E3779F9_u64
@@ -95,6 +97,7 @@ module Zstd::XXH64
       h
     end
 
+    @[AlwaysInline]
     private def reset_accumulators(seed : UInt64) : Nil
       @v1 = seed &+ PRIME64_1 &+ PRIME64_2
       @v2 = seed &+ PRIME64_2
@@ -102,6 +105,7 @@ module Zstd::XXH64
       @v4 = seed &- PRIME64_1
     end
 
+    @[AlwaysInline]
     private def process_stripe(data : Bytes, offset : Int32) : Nil
       @v1 = round(@v1, read64(data, offset))
       @v2 = round(@v2, read64(data, offset + 8))
@@ -109,15 +113,18 @@ module Zstd::XXH64
       @v4 = round(@v4, read64(data, offset + 24))
     end
 
+    @[AlwaysInline]
     private def rotl(value : UInt64, count : Int32) : UInt64
       (value << count) | (value >> (64 - count))
     end
 
+    @[AlwaysInline]
     private def round(acc : UInt64, input : UInt64) : UInt64
       acc = acc &+ (input &* PRIME64_2)
       rotl(acc, 31) &* PRIME64_1
     end
 
+    @[AlwaysInline]
     private def merge_round(acc : UInt64, val : UInt64) : UInt64
       val = round(0_u64, val)
       acc ^= val
@@ -125,24 +132,36 @@ module Zstd::XXH64
       acc
     end
 
+    @[AlwaysInline]
     private def read64(data : Bytes, offset : Int32) : UInt64
-      value = 0_u64
-      i = 0
-      while i < 8
-        value |= data[offset + i].to_u64 << (8 * i)
-        i += 1
+      if LITTLE_ENDIAN
+        ptr = data.to_unsafe + offset
+        ptr.as(UInt64*)[0]
+      else
+        value = 0_u64
+        i = 0
+        while i < 8
+          value |= data[offset + i].to_u64 << (8 * i)
+          i += 1
+        end
+        value
       end
-      value
     end
 
+    @[AlwaysInline]
     private def read32(data : Bytes, offset : Int32) : UInt32
-      value = 0_u32
-      i = 0
-      while i < 4
-        value |= data[offset + i].to_u32 << (8 * i)
-        i += 1
+      if LITTLE_ENDIAN
+        ptr = data.to_unsafe + offset
+        ptr.as(UInt32*)[0]
+      else
+        value = 0_u32
+        i = 0
+        while i < 4
+          value |= data[offset + i].to_u32 << (8 * i)
+          i += 1
+        end
+        value
       end
-      value
     end
   end
 end

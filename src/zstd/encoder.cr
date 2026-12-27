@@ -22,8 +22,12 @@ module Zstd
     # a decoder that initialized from the same dictionary.
     getter parsed_dictionary : Dictionary?
 
+    @match_head : Array(Int32)?
+    @match_prev : Array(Int32)?
+
     HASH_LOG             = 16
     HASH_SIZE            = 1 << HASH_LOG
+    LITTLE_ENDIAN        = (Bytes[1_u8, 0_u8, 0_u8, 0_u8].to_unsafe.as(UInt32*))[0] == 1_u32
     SINGLE_SEGMENT_LIMIT = 8_u64 * 1024_u64 * 1024_u64
     MAX_OFFSET           = 8 * 1024 * 1024
     MAX_MATCH_LENGTH     = 131_074
@@ -64,6 +68,36 @@ module Zstd
       12, 13, 14, 15, 16,
     ] of Int32
 
+    CODE_SMALL_LIMIT = 256
+
+    LL_CODE_SMALL = begin
+      table = StaticArray(Int32, CODE_SMALL_LIMIT).new(0)
+      code = 0
+      i = 0
+      while i < CODE_SMALL_LIMIT
+        while code + 1 < LL_BASE.size && LL_BASE[code + 1] <= i
+          code += 1
+        end
+        table[i] = code
+        i += 1
+      end
+      table
+    end
+
+    ML_CODE_SMALL = begin
+      table = StaticArray(Int32, CODE_SMALL_LIMIT).new(0)
+      code = 0
+      i = 0
+      while i < CODE_SMALL_LIMIT
+        while code + 1 < ML_BASE.size && ML_BASE[code + 1] <= i
+          code += 1
+        end
+        table[i] = code
+        i += 1
+      end
+      table
+    end
+
     private struct Sequence
       getter literals_length : Int32
       getter offset : Int32
@@ -81,6 +115,8 @@ module Zstd
       @parsed_dictionary = Dictionary.parse(dictionary)
       @dictionary = @parsed_dictionary.try(&.content)
       @frame_total_input = nil
+      @match_head = nil
+      @match_prev = nil
     end
 
     def compress(data : String) : Bytes
@@ -243,10 +279,18 @@ module Zstd
     end
 
     private def all_same_byte?(chunk : Bytes) : Bool
+      size = chunk.size
+      return true if size <= 1
       first = chunk[0]
+      ptr = chunk.to_unsafe
+      expected = first.to_u64 * 0x0101010101010101_u64
       i = 1
-      while i < chunk.size
-        return false if chunk[i] != first
+      while i + 8 <= size
+        return false if (ptr + i).as(UInt64*)[0] != expected
+        i += 8
+      end
+      while i < size
+        return false if ptr[i] != first
         i += 1
       end
       true
@@ -275,6 +319,22 @@ module Zstd
       tail > 0 ? dict[dict.size - tail, tail] : Bytes.empty
     end
 
+    private def match_buffers(size : Int32) : {Pointer(Int32), Pointer(Int32)}
+      head = @match_head
+      if head
+        head.fill(-1)
+      else
+        head = Array(Int32).new(HASH_SIZE, -1)
+        @match_head = head
+      end
+      prev = @match_prev
+      if prev.nil? || prev.size < size
+        prev = Array(Int32).new(size, 0)
+        @match_prev = prev
+      end
+      {head.to_unsafe, prev.to_unsafe}
+    end
+
     private def encode_compressed_block(chunk : Bytes,
                                         repeats : {Int32, Int32, Int32},
                                         tables : SequencesState,
@@ -299,52 +359,59 @@ module Zstd
       len = chunk.size
       literals = IO::Memory.new
       sequences = [] of Sequence
-      head = Array(Int32).new(HASH_SIZE, -1)
-      prev = Array(Int32).new(combined.size, -1)
+      head_ptr, prev_ptr = match_buffers(combined.size)
+      data_ptr = combined.to_unsafe
+      data_size = combined.size
       depth = chain_depth
       hist = combined.size - len
-      max_offset = effective_max_offset_for(chunk)
+      max_offset_u64 = effective_max_offset_for(chunk)
+      max_offset = max_offset_u64 > Int32::MAX.to_u64 ? Int32::MAX : max_offset_u64.to_i32
       # Pre-insert dictionary history positions so matches can seed
       # from the dictionary (offsets are `pos - candidate` in the
       # combined buffer, so dictionary-crossing copies are plain
       # overlapping matches exactly as the decoder resolves them).
       i = 0
       while i < hist
-        insert_position(combined, i, head, prev)
+        insert_position(data_ptr, data_size, i, head_ptr, prev_ptr)
         i += 1
       end
       anchor = hist
       pos = hist
-      while pos < combined.size - 2
-        candidate, match_len = find_match(combined, pos, head, prev, depth, max_offset)
+      while pos < data_size - 2
+        h = hash3(data_ptr, data_size, pos)
+        candidate, match_len = find_match(data_ptr, data_size, pos, h, head_ptr, prev_ptr, depth, max_offset)
         if candidate >= 0 && match_len >= 3
           lit_len = pos - anchor
           literals.write(combined[anchor, lit_len]) if lit_len > 0
           sequences << Sequence.new(lit_len, pos - candidate, match_len)
           insert_end = pos + match_len
-          i = pos
+          prev_ptr[pos] = head_ptr[h]
+          head_ptr[h] = pos
+          i = pos + 1
           while i < insert_end
-            insert_position(combined, i, head, prev)
+            insert_position(data_ptr, data_size, i, head_ptr, prev_ptr)
             i += 1
           end
           pos = insert_end
           anchor = pos
         else
-          insert_position(combined, pos, head, prev)
+          prev_ptr[pos] = head_ptr[h]
+          head_ptr[h] = pos
           pos += 1
         end
       end
       return {nil, repeats, tables} if sequences.empty?
-      if anchor < combined.size
-        literals.write(combined[anchor, combined.size - anchor])
+      if anchor < data_size
+        literals.write(combined[anchor, data_size - anchor])
       end
       build_compressed_block(literals.to_slice, sequences, repeats, tables)
     end
 
-    private def insert_position(chunk : Bytes, pos : Int32,
-                                head : Array(Int32), prev : Array(Int32)) : Nil
-      return if pos + 2 >= chunk.size
-      h = hash3(chunk, pos)
+    @[AlwaysInline]
+    private def insert_position(data : Pointer(UInt8), size : Int32, pos : Int32,
+                                head : Pointer(Int32), prev : Pointer(Int32)) : Nil
+      return if pos + 2 >= size
+      h = hash3(data, size, pos)
       prev[pos] = head[h]
       head[h] = pos
     end
@@ -363,25 +430,21 @@ module Zstd
       end
     end
 
-    private def find_match(chunk : Bytes, pos : Int32, head : Array(Int32),
-                           prev : Array(Int32), depth : Int32,
-                           max_offset : UInt64 = MAX_OFFSET.to_u64) : {Int32, Int32}
-      h = hash3(chunk, pos)
+    @[AlwaysInline]
+    private def find_match(data : Pointer(UInt8), size : Int32, pos : Int32, h : Int32,
+                           head : Pointer(Int32), prev : Pointer(Int32), depth : Int32,
+                           max_offset : Int32 = MAX_OFFSET) : {Int32, Int32}
       candidate = head[h]
       best_pos = -1
       best_len = 2
-      max_len = Math.min(chunk.size - pos, MAX_MATCH_LENGTH)
+      remaining = size - pos
+      max_len = remaining < MAX_MATCH_LENGTH ? remaining : MAX_MATCH_LENGTH
       steps = 0
       while candidate >= 0 && steps < depth
         offset = pos - candidate
-        if offset > 0 && offset.to_u64 <= max_offset
-          if chunk[candidate] == chunk[pos] &&
-             chunk[candidate + 1] == chunk[pos + 1] &&
-             chunk[candidate + 2] == chunk[pos + 2]
-            len = 3
-            while len < max_len && chunk[candidate + len] == chunk[pos + len]
-              len += 1
-            end
+        if offset > 0 && offset <= max_offset
+          if prefix_matches?(data, candidate, pos)
+            len = extend_match(data, candidate, pos, 3, max_len)
             if len > best_len
               best_len = len
               best_pos = candidate
@@ -395,25 +458,76 @@ module Zstd
       {best_pos, best_len}
     end
 
-    private def hash3(chunk : Bytes, pos : Int32) : Int32
-      key = chunk[pos].to_u32 | (chunk[pos + 1].to_u32 << 8) | (chunk[pos + 2].to_u32 << 16)
+    @[AlwaysInline]
+    private def prefix_matches?(data : Pointer(UInt8), candidate : Int32, pos : Int32) : Bool
+      data[candidate] == data[pos] &&
+        data[candidate + 1] == data[pos + 1] &&
+        data[candidate + 2] == data[pos + 2]
+    end
+
+    @[AlwaysInline]
+    private def extend_match(data : Pointer(UInt8), candidate : Int32, pos : Int32,
+                             start : Int32, max_len : Int32) : Int32
+      len = start
+      while len + 8 <= max_len
+        if (data + candidate + len).as(UInt64*)[0] == (data + pos + len).as(UInt64*)[0]
+          len += 8
+        else
+          break
+        end
+      end
+      while len < max_len && data[candidate + len] == data[pos + len]
+        len += 1
+      end
+      len
+    end
+
+    @[AlwaysInline]
+    private def hash3(data : Pointer(UInt8), size : Int32, pos : Int32) : Int32
+      key = if LITTLE_ENDIAN && pos + 4 <= size
+              (data + pos).as(UInt32*)[0] & 0x00FF_FFFF_u32
+            else
+              data[pos].to_u32 | (data[pos + 1].to_u32 << 8) | (data[pos + 2].to_u32 << 16)
+            end
       ((key &* 0x9E3779B1_u32) >> (32 - HASH_LOG)).to_i32
     end
 
     private def ll_code_for(length : Int32) : {Int32, Int32, Int32}
-      code = LL_BASE.size - 1
-      while code > 0 && length < LL_BASE[code]
-        code -= 1
-      end
+      code = if length < CODE_SMALL_LIMIT
+               LL_CODE_SMALL[length]
+             else
+               lo = 0
+               hi = LL_BASE.size - 1
+               while lo < hi
+                 mid = (lo + hi + 1) >> 1
+                 if length >= LL_BASE[mid]
+                   lo = mid
+                 else
+                   hi = mid - 1
+                 end
+               end
+               lo
+             end
       bits = LL_BITS[code]
       {code, bits, length - LL_BASE[code]}
     end
 
     private def ml_code_for(length : Int32) : {Int32, Int32, Int32}
-      code = ML_BASE.size - 1
-      while code > 0 && length < ML_BASE[code]
-        code -= 1
-      end
+      code = if length < CODE_SMALL_LIMIT
+               ML_CODE_SMALL[length]
+             else
+               lo = 0
+               hi = ML_BASE.size - 1
+               while lo < hi
+                 mid = (lo + hi + 1) >> 1
+                 if length >= ML_BASE[mid]
+                   lo = mid
+                 else
+                   hi = mid - 1
+                 end
+               end
+               lo
+             end
       bits = ML_BITS[code]
       {code, bits, length - ML_BASE[code]}
     end
@@ -505,35 +619,32 @@ module Zstd
       of_updates = of_plan.updates
       ml_state = ml_plan.initial_state
       ml_updates = ml_plan.updates
-      ops = [] of {UInt64, Int32}
-      ops << {ll_state.to_u64, ll_plan.table.accuracy_log}
-      ops << {of_state.to_u64, of_plan.table.accuracy_log}
-      ops << {ml_state.to_u64, ml_plan.table.accuracy_log}
-      i = 0
-      while i < n
+      writer = BitWriter.new
+      i = n - 1
+      while i >= 0
         ll_extra, ll_bits = ll_extras[i]
         ml_extra, ml_bits = ml_extras[i]
         of_extra, of_bits = of_extras[i]
-        ops << {of_extra.to_u64, of_bits} if of_bits > 0
-        ops << {ml_extra.to_u64, ml_bits} if ml_bits > 0
-        ops << {ll_extra.to_u64, ll_bits} if ll_bits > 0
-        if i < n - 1
-          ll_value, ll_update_bits = ll_updates[i]
-          ml_value, ml_update_bits = ml_updates[i]
-          of_value, of_update_bits = of_updates[i]
-          ops << {ll_value.to_u64, ll_update_bits} if ll_update_bits > 0
-          ops << {ml_value.to_u64, ml_update_bits} if ml_update_bits > 0
-          ops << {of_value.to_u64, of_update_bits} if of_update_bits > 0
+        writer.write_bits_fast(ll_extra.to_u64, ll_bits)
+        writer.write_bits_fast(ml_extra.to_u64, ml_bits)
+        writer.write_bits_fast(of_extra.to_u64, of_bits)
+        if i > 0
+          u = i - 1
+          ll_value, ll_update_bits = ll_updates[u]
+          ml_value, ml_update_bits = ml_updates[u]
+          of_value, of_update_bits = of_updates[u]
+          writer.write_bits_fast(of_value.to_u64, of_update_bits)
+          writer.write_bits_fast(ml_value.to_u64, ml_update_bits)
+          writer.write_bits_fast(ll_value.to_u64, ll_update_bits)
         end
-        i += 1
+        i -= 1
       end
-      writer = BitWriter.new
-      j = ops.size - 1
-      while j >= 0
-        value, bits = ops[j]
-        writer.write_bits(value, bits) if bits > 0
-        j -= 1
-      end
+      ml_log = ml_plan.table.accuracy_log
+      of_log = of_plan.table.accuracy_log
+      ll_log = ll_plan.table.accuracy_log
+      writer.write_bits_fast(ml_state.to_u64, ml_log)
+      writer.write_bits_fast(of_state.to_u64, of_log)
+      writer.write_bits_fast(ll_state.to_u64, ll_log)
       bitstream = writer.finish
       io = IO::Memory.new
       write_best_literals_section(io, literals)
@@ -569,7 +680,7 @@ module Zstd
       if rle = rle_literals_section(literals)
         best = rle if rle.size < best.size
       end
-      if huffman = huffman_literals_section(literals)
+      if huffman = huffman_literals_section(literals, best.size)
         best = huffman if huffman.size < best.size
       end
       io.write(best)
@@ -615,45 +726,94 @@ module Zstd
       end
     end
 
-    private def huffman_literals_section(literals : Bytes) : Bytes?
+    private def huffman_literals_section(literals : Bytes, best_size : Int32) : Bytes?
       table = Huffman::EncodeTable.build(literals)
       return unless table
       tree = table.tree_description
-      regen = literals.size
-      if regen <= 1023
-        stream = table.encode_stream(literals)
-        comp = tree.size + stream.size
-        return if comp > 1023
-        value = 2_u32 | (regen.to_u32 << 4) | (comp.to_u32 << 14)
-        io = IO::Memory.new
-        write_u24_le_value(io, value)
-        io.write(tree)
-        io.write(stream)
-        io.to_slice.dup
+      lengths = table.lengths
+      if literals.size <= 1023
+        huffman_single_literals_section(literals, table, tree, lengths, best_size)
       else
-        segment = (regen + 3) // 4
-        last_segment = regen - 3 * segment
-        streams = [
-          table.encode_stream(literals[0, segment]),
-          table.encode_stream(literals[segment, segment]),
-          table.encode_stream(literals[2 * segment, segment]),
-          table.encode_stream(literals[3 * segment, last_segment]),
-        ]
-        return if streams.any? { |stream| stream.size > 0xFFFF }
-        comp = tree.size + 6 + streams.sum(&.size)
-        if regen <= 16383 && comp <= 16383
-          value = 2_u32 | (2_u32 << 2) | (regen.to_u32 << 4) | (comp.to_u32 << 18)
-          io = IO::Memory.new
-          write_u32_le_value(io, value)
-          write_four_stream_literals(io, tree, streams)
-        elsif regen <= 262143 && comp <= 262143
-          value = 2_u64 | (3_u64 << 2) | (regen.to_u64 << 4) | (comp.to_u64 << 22)
-          io = IO::Memory.new
-          write_u32_le_value(io, (value & 0xFFFF_FFFF_u64).to_u32)
-          io.write_byte(((value >> 32) & 0xFF_u64).to_u8)
-          write_four_stream_literals(io, tree, streams)
-        end
+        huffman_four_stream_literals_section(literals, table, tree, lengths, best_size)
       end
+    end
+
+    private def huffman_single_literals_section(literals : Bytes, table : Huffman::EncodeTable,
+                                                tree : Bytes, lengths : Array(Int32),
+                                                best_size : Int32) : Bytes?
+      regen = literals.size
+      stream_size = huffman_stream_size(literals, lengths)
+      comp = tree.size + stream_size
+      return if comp > 1023
+      return if 3 + comp >= best_size
+      stream = table.encode_stream(literals)
+      value = 2_u32 | (regen.to_u32 << 4) | (comp.to_u32 << 14)
+      io = IO::Memory.new
+      write_u24_le_value(io, value)
+      io.write(tree)
+      io.write(stream)
+      io.to_slice.dup
+    end
+
+    private def huffman_four_stream_literals_section(literals : Bytes, table : Huffman::EncodeTable,
+                                                     tree : Bytes, lengths : Array(Int32),
+                                                     best_size : Int32) : Bytes?
+      regen = literals.size
+      segment = (regen + 3) // 4
+      last_segment = regen - 3 * segment
+      size0 = huffman_stream_size(literals[0, segment], lengths)
+      size1 = huffman_stream_size(literals[segment, segment], lengths)
+      size2 = huffman_stream_size(literals[2 * segment, segment], lengths)
+      size3 = huffman_stream_size(literals[3 * segment, last_segment], lengths)
+      largest = Math.max(Math.max(size0, size1), Math.max(size2, size3))
+      return if largest > 0xFFFF
+      comp = tree.size + 6 + size0 + size1 + size2 + size3
+      header_size = huffman_four_stream_header_size(regen, comp)
+      return if header_size.nil?
+      return if header_size + comp >= best_size
+      streams = [
+        table.encode_stream(literals[0, segment]),
+        table.encode_stream(literals[segment, segment]),
+        table.encode_stream(literals[2 * segment, segment]),
+        table.encode_stream(literals[3 * segment, last_segment]),
+      ]
+      comp = tree.size + 6 + streams.sum(&.size)
+      huffman_four_stream_section(regen, tree, streams, comp, header_size)
+    end
+
+    private def huffman_four_stream_header_size(regen : Int32, comp : Int32) : Int32?
+      if regen <= 16383 && comp <= 16383
+        4
+      elsif regen <= 262143 && comp <= 262143
+        5
+      end
+    end
+
+    private def huffman_four_stream_section(regen : Int32, tree : Bytes, streams : Array(Bytes),
+                                            comp : Int32, header_size : Int32) : Bytes
+      io = IO::Memory.new
+      if header_size == 4
+        value = 2_u32 | (2_u32 << 2) | (regen.to_u32 << 4) | (comp.to_u32 << 18)
+        write_u32_le_value(io, value)
+      else
+        value = 2_u64 | (3_u64 << 2) | (regen.to_u64 << 4) | (comp.to_u64 << 22)
+        write_u32_le_value(io, (value & 0xFFFF_FFFF_u64).to_u32)
+        io.write_byte(((value >> 32) & 0xFF_u64).to_u8)
+      end
+      write_four_stream_literals(io, tree, streams)
+    end
+
+    private def huffman_stream_size(data : Bytes, lengths : Array(Int32)) : Int32
+      bits = 0
+      data_ptr = data.to_unsafe
+      lengths_ptr = lengths.to_unsafe
+      i = 0
+      size = data.size
+      while i < size
+        bits += lengths_ptr[data_ptr[i]]
+        i += 1
+      end
+      (bits + 8) // 8
     end
 
     private def write_four_stream_literals(io : IO, tree : Bytes,

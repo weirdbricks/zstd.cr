@@ -1,5 +1,7 @@
 module Zstd
   class BitReader
+    LITTLE_ENDIAN = (Bytes[1_u8, 0_u8, 0_u8, 0_u8].to_unsafe.as(UInt32*))[0] == 1_u32
+
     getter bits_remaining : Int32
     getter? overread : Bool
 
@@ -13,11 +15,12 @@ module Zstd
       @overread = false
     end
 
+    @[AlwaysInline]
     def read_bits(count : Int32) : UInt32
       raise ArgumentError.new("negative bit count") if count < 0
       raise ArgumentError.new("bit count too large") if count > 32
       return 0_u32 if count == 0
-      value = peek_bits(count)
+      value = peek_bits_fast(count)
       if count > @bits_remaining
         @overread = true
         @bits_remaining = 0
@@ -27,9 +30,37 @@ module Zstd
       value
     end
 
+    @[AlwaysInline]
+    def read_bits_fast(count : Int32) : UInt32
+      return 0_u32 if count == 0
+      cursor = @bits_remaining
+      value = if count <= cursor
+                extract(cursor - count, count)
+              else
+                available = cursor
+                raw = available > 0 ? extract(0, available).to_u64 : 0_u64
+                (raw << (count - available)).to_u32
+              end
+      remaining = cursor - count
+      if remaining < 0
+        @overread = true
+        @bits_remaining = 0
+      else
+        @bits_remaining = remaining
+      end
+      value
+    end
+
+    @[AlwaysInline]
     def peek_bits(count : Int32) : UInt32
       raise ArgumentError.new("negative bit count") if count < 0
       raise ArgumentError.new("bit count too large") if count > 32
+      return 0_u32 if count == 0
+      peek_bits_fast(count)
+    end
+
+    @[AlwaysInline]
+    def peek_bits_fast(count : Int32) : UInt32
       return 0_u32 if count == 0
       cursor = @bits_remaining
       if count <= cursor
@@ -41,8 +72,15 @@ module Zstd
       end
     end
 
+    @[AlwaysInline]
     def skip_bits(count : Int32) : Nil
       raise ArgumentError.new("negative bit count") if count < 0
+      skip_bits_fast(count)
+      nil
+    end
+
+    @[AlwaysInline]
+    def skip_bits_fast(count : Int32) : Nil
       if count > @bits_remaining
         @overread = true
         @bits_remaining = 0
@@ -70,10 +108,24 @@ module Zstd
       bit
     end
 
+    @[AlwaysInline]
     private def extract(start : Int32, count : Int32) : UInt32
       return 0_u32 if count == 0
       byte_index = start >> 3
       bit_offset = start & 7
+      mask = (1_u64 << count) - 1_u64
+      if byte_index + 8 <= @data.size
+        ptr = @data.to_unsafe + byte_index
+        word = if LITTLE_ENDIAN
+                 ptr.as(UInt64*)[0]
+               else
+                 ptr[0].to_u64 | (ptr[1].to_u64 << 8) | (ptr[2].to_u64 << 16) |
+                   (ptr[3].to_u64 << 24) | (ptr[4].to_u64 << 32) |
+                   (ptr[5].to_u64 << 40) | (ptr[6].to_u64 << 48) |
+                   (ptr[7].to_u64 << 56)
+               end
+        return ((word >> bit_offset) & mask).to_u32
+      end
       needed = bit_offset + count
       bytes_needed = (needed + 7) >> 3
       word = 0_u64
@@ -85,7 +137,6 @@ module Zstd
         end
         i += 1
       end
-      mask = (1_u64 << count) - 1_u64
       ((word >> bit_offset) & mask).to_u32
     end
   end
@@ -94,8 +145,10 @@ module Zstd
     @finished : Bytes?
 
     def initialize
-      @bytes = Array(UInt8).new
-      @bit_pos = 0
+      @buffer = Bytes.new(256)
+      @length = 0
+      @bit_buf = 0_u64
+      @bit_count = 0
       @finished = nil
     end
 
@@ -103,22 +156,65 @@ module Zstd
       raise Error.new("bit writer already finished") if @finished
       raise ArgumentError.new("negative bit count") if count < 0
       raise ArgumentError.new("bit count too large") if count > 64
-      remaining = count
+      return if count == 0
       bits = value
-      while remaining > 0
-        byte_index = @bit_pos >> 3
-        while @bytes.size <= byte_index
-          @bytes << 0_u8
-        end
-        bit_offset = @bit_pos & 7
-        take = Math.min(8 - bit_offset, remaining)
-        mask = (1_u64 << take) - 1_u64
-        chunk = (bits & mask).to_u8
-        @bytes[byte_index] |= chunk << bit_offset
-        bits >>= take
-        @bit_pos += take
-        remaining -= take
+      remaining = count
+      while remaining > 32
+        write_bits_small(bits & 0xFFFF_FFFF_u64, 32)
+        bits >>= 32
+        remaining -= 32
       end
+      write_bits_small(bits, remaining)
+      nil
+    end
+
+    @[AlwaysInline]
+    def write_bits_fast(value : UInt64, count : Int32) : Nil
+      mask = count == 32 ? 0xFFFF_FFFF_u64 : ((1_u64 << count) - 1_u64)
+      @bit_buf |= (value & mask) << @bit_count
+      @bit_count += count
+      flush_full_bytes
+      nil
+    end
+
+    @[AlwaysInline]
+    private def write_bits_small(value : UInt64, count : Int32) : Nil
+      mask = count == 32 ? 0xFFFF_FFFF_u64 : ((1_u64 << count) - 1_u64)
+      @bit_buf |= (value & mask) << @bit_count
+      @bit_count += count
+      flush_full_bytes
+    end
+
+    @[AlwaysInline]
+    private def flush_full_bytes : Nil
+      bytes_to_flush = @bit_count >> 3
+      return if bytes_to_flush == 0
+      ensure_capacity(bytes_to_flush)
+      pos = @length
+      buf = @bit_buf
+      i = 0
+      while i < bytes_to_flush
+        @buffer[pos + i] = (buf & 0xFF_u64).to_u8
+        buf >>= 8
+        i += 1
+      end
+      @length = pos + bytes_to_flush
+      @bit_buf = buf
+      @bit_count -= bytes_to_flush * 8
+      nil
+    end
+
+    private def ensure_capacity(additional : Int32) : Nil
+      needed = @length + additional
+      return if needed <= @buffer.size
+      new_size = @buffer.size
+      new_size = 256 if new_size == 0
+      while new_size < needed
+        new_size *= 2
+      end
+      resized = Bytes.new(new_size)
+      @buffer[0, @length].copy_to(resized)
+      @buffer = resized
       nil
     end
 
@@ -127,15 +223,9 @@ module Zstd
     end
 
     def write_bits(value : Int32, count : Int32) : Nil
-      raise ArgumentError.new("negative bit count") if count < 0
-      raise ArgumentError.new("bit count too large") if count > 64
-      return if count == 0
-      if count == 64
-        write_bits(value.to_i64.to_u64, 64)
-      else
-        masked = value.to_i64 & ((1_i64 << count) - 1_i64)
-        write_bits(masked.to_u64, count)
-      end
+      bits = value.unsafe_as(UInt32).to_u64
+      bits |= 0xFFFF_FFFF_0000_0000_u64 if value < 0
+      write_bits(bits, count)
     end
 
     def write_bit(bit : Bool) : Nil
@@ -151,13 +241,18 @@ module Zstd
         return finished
       end
       write_bits(1_u64, 1)
-      result = Bytes.new(@bytes.size) { |i| @bytes[i] }
+      extra = @bit_count > 0 ? 1 : 0
+      ensure_capacity(extra) if extra > 0
+      @buffer[@length] = (@bit_buf & 0xFF_u64).to_u8 if extra > 0
+      final_size = @length + extra
+      result = Bytes.new(final_size)
+      @buffer[0, final_size].copy_to(result)
       @finished = result
       result
     end
 
     def bits_written : Int32
-      @bit_pos
+      (@length << 3) + @bit_count
     end
   end
 end

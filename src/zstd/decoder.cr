@@ -26,8 +26,6 @@ module Zstd
                12, 13, 14, 15, 16]
 
     class FrameState
-      getter output : Array(UInt8)
-      getter history : Array(UInt8)
       getter dictionary : Bytes?
       getter block_max : UInt64
       getter budget : UInt64?
@@ -41,17 +39,25 @@ module Zstd
       property r2 : UInt64
       property r3 : UInt64
 
-      @history_seed : Bytes
+      @buffer : Bytes
+      @seed_size : Int32
+      @size : Int32
 
       def initialize(@block_max : UInt64, @budget : UInt64?,
                      @fcs : UInt64?, @window_size : UInt64,
                      dictionary : Bytes? = nil,
                      dict_tables : Dictionary? = nil)
-        @output = Array(UInt8).new
-        @history_seed = self.class.bounded_dictionary_tail(dictionary, @window_size)
+        seed = self.class.bounded_dictionary_tail(dictionary, @window_size)
+        @seed_size = seed.size
+        initial = @seed_size
+        if fcs = @fcs
+          reserve = fcs > 1_048_576_u64 ? 1_048_576 : fcs.to_i32
+          initial += reserve
+        end
+        @buffer = Bytes.new(initial)
+        @buffer[0, @seed_size].copy_from(seed) if @seed_size > 0
+        @size = @seed_size
         @dictionary = dictionary ? dictionary.dup : nil
-        @history = Array(UInt8).new
-        @history.concat(@history_seed) unless @history_seed.empty?
         # Formatted dictionaries seed the initial entropy/repeat
         # state (RFC 8878 section 5): repeat-mode sequence tables
         # and treeless Huffman literals may reference these tables
@@ -65,6 +71,10 @@ module Zstd
         @r2 = repeats[1].to_u64
         @r3 = repeats[2].to_u64
         @block_start = 0
+      end
+
+      def output : Bytes
+        @buffer[@seed_size, @size - @seed_size]
       end
 
       def self.bounded_dictionary_tail(dictionary : Bytes?, window_size : UInt64) : Bytes
@@ -86,7 +96,7 @@ module Zstd
       end
 
       def decoded_in_frame : UInt64
-        @output.size.to_u64
+        (@size - @seed_size).to_u64
       end
 
       # Bytes a match at the current position may reference: dictionary
@@ -96,7 +106,7 @@ module Zstd
       end
 
       def history_byte_at(offset : Int32) : UInt8?
-        return @history[@history.size - offset] if offset <= @history.size
+        return @buffer[@size - offset] if offset <= @size
         dict = @dictionary
         computed : UInt8? = nil
         return computed unless dict
@@ -108,11 +118,11 @@ module Zstd
       end
 
       def start_block : Nil
-        @block_start = @output.size
+        @block_start = @size - @seed_size
       end
 
       def check_additional(additional : Int64) : Nil
-        new_frame_size = @output.size.to_i64 + additional
+        new_frame_size = decoded_in_frame.to_i64 + additional
         if frame_size = @fcs
           if new_frame_size.to_u64 > frame_size
             raise CorruptionError.new("decoded data exceeds frame content size")
@@ -128,30 +138,65 @@ module Zstd
         end
       end
 
+      private def ensure_capacity(additional : Int32) : Nil
+        needed = @size + additional
+        return if needed <= @buffer.size
+        new_size = @buffer.size
+        new_size = 256 if new_size == 0
+        while new_size < needed
+          new_size *= 2
+        end
+        resized = Bytes.new(new_size)
+        @buffer[0, @size].copy_to(resized)
+        @buffer = resized
+      end
+
       def append_slice(bytes : Bytes) : Nil
-        check_additional(bytes.size.to_i64)
-        @output.concat(bytes)
-        @history.concat(bytes)
+        n = bytes.size
+        return if n == 0
+        check_additional(n.to_i64)
+        ensure_capacity(n)
+        @buffer[@size, n].copy_from(bytes)
+        @size += n
       end
 
       def append_fill(byte : UInt8, count : Int32) : Nil
+        return if count <= 0
         check_additional(count.to_i64)
-        count.times do
-          @output << byte
-          @history << byte
-        end
+        ensure_capacity(count)
+        @buffer[@size, count].fill(byte)
+        @size += count
       end
 
       def append_match(offset : Int32, length : Int32) : Nil
+        return if length <= 0
         check_additional(length.to_i64)
+        ensure_capacity(length)
+        if offset <= @size
+          dest = @size
+          src = dest - offset
+          if offset >= length
+            @buffer[dest, length].copy_from(@buffer[src, length])
+          else
+            @buffer[dest, offset].copy_from(@buffer[src, offset])
+            filled = offset
+            while filled < length
+              take = Math.min(filled, length - filled)
+              @buffer[dest + filled, take].copy_from(@buffer[dest, take])
+              filled += take
+            end
+          end
+          @size += length
+          return
+        end
         length.times do
           byte = history_byte_at(offset)
           unless byte
             raise CorruptionError.new(
               "match offset #{offset} is outside the retained window and dictionary")
           end
-          @output << byte
-          @history << byte
+          @buffer[@size] = byte
+          @size += 1
         end
       end
     end
@@ -298,7 +343,7 @@ module Zstd
       {budget, fcs}
     end
 
-    private def decode_frame(data : Bytes, offset : Int32, total_before : UInt64) : {Array(UInt8), Int32}
+    private def decode_frame(data : Bytes, offset : Int32, total_before : UInt64) : {Bytes, Int32}
       header = FrameHeader.parse(data, offset)
       pos = offset + header.header_size
       budget, fcs = validate_frame_header(header, total_before)
@@ -390,11 +435,7 @@ module Zstd
       expected_checksum = Zstd.read_u32_le(data, pos)
       pos += 4
       if @verify_checksum
-        frame_bytes = if state.output.empty?
-                        Bytes.empty
-                      else
-                        state.output.to_unsafe.to_slice(state.output.size)
-                      end
+        frame_bytes = state.output
         actual_checksum = (XXH64.digest(frame_bytes, 0_u64) & 0xFFFFFFFF_u64).to_u32
         if actual_checksum != expected_checksum
           raise CorruptionError.new("zstd content checksum mismatch")
@@ -405,7 +446,7 @@ module Zstd
 
     private def validate_frame_size(state : FrameState, fcs : UInt64?) : Nil
       if expected_fcs = fcs
-        if state.output.size.to_u64 != expected_fcs
+        if state.decoded_in_frame != expected_fcs
           raise CorruptionError.new("decoded frame size does not match frame content size")
         end
       end
@@ -861,11 +902,11 @@ module Zstd
     end
 
     private def read_bits_checked(reader : BitReader, count : Int32) : UInt32
+      return 0_u32 if count == 0
       if count < 0 || count > 31
         raise CorruptionError.new("invalid bit count #{count}")
       end
-      return 0_u32 if count == 0
-      value = reader.read_bits(count)
+      value = reader.read_bits_fast(count)
       if reader.overread?
         raise CorruptionError.new("sequence bitstream overread")
       end
@@ -967,7 +1008,6 @@ module Zstd
       existing = @predefined_ll
       return existing if existing
       table = FSE::DecodeTable.predefined_literals_length
-      validate_table(table, 35, 9, :ll)
       @predefined_ll = table
       table
     end
@@ -976,7 +1016,6 @@ module Zstd
       existing = @predefined_of
       return existing if existing
       table = FSE::DecodeTable.predefined_offset
-      validate_table(table, 31, 8, :of)
       @predefined_of = table
       table
     end
@@ -985,7 +1024,6 @@ module Zstd
       existing = @predefined_ml
       return existing if existing
       table = FSE::DecodeTable.predefined_match_length
-      validate_table(table, 52, 9, :ml)
       @predefined_ml = table
       table
     end

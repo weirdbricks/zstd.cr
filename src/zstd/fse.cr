@@ -54,30 +54,15 @@ module Zstd::FSE
     end
 
     def self.predefined_literals_length : DecodeTable
-      normalized = [
-        4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1,
-        2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
-        -1, -1, -1, -1,
-      ] of Int32
-      from_normalized(normalized, 6)
+      PREDEFINED_LITERALS_LENGTH
     end
 
     def self.predefined_match_length : DecodeTable
-      normalized = [
-        1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1,
-        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-        -1, -1, -1, -1, -1, -1, -1,
-      ] of Int32
-      from_normalized(normalized, 6)
+      PREDEFINED_MATCH_LENGTH
     end
 
     def self.predefined_offset : DecodeTable
-      normalized = [
-        1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1,
-        1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1,
-      ] of Int32
-      from_normalized(normalized, 5)
+      PREDEFINED_OFFSET
     end
 
     def self.rle(symbol : Int32) : DecodeTable
@@ -168,6 +153,24 @@ module Zstd::FSE
     end
   end
 
+  PREDEFINED_LITERALS_LENGTH = DecodeTable.from_normalized([
+    4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
+    -1, -1, -1, -1,
+  ] of Int32, 6)
+
+  PREDEFINED_MATCH_LENGTH = DecodeTable.from_normalized([
+    1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    -1, -1, -1, -1, -1, -1, -1,
+  ] of Int32, 6)
+
+  PREDEFINED_OFFSET = DecodeTable.from_normalized([
+    1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1,
+  ] of Int32, 5)
+
   # Sequence table modes (RFC 8878 section 3.1.1.2): the two bits
   # per symbol type in the sequences section header byte.
   MODE_PREDEFINED = 0
@@ -196,6 +199,7 @@ module Zstd::FSE
       @table.entries.each_with_index do |entry, index|
         @states_by_symbol[entry.symbol] << index
       end
+      @state_maps = Array(Array(UInt32)?).new(max_symbol + 1, nil)
     end
 
     def encode(codes : Array(Int32)) : {Int32, Array({Int32, Int32})}
@@ -204,31 +208,89 @@ module Zstd::FSE
       states = states_for(codes[n - 1])
       s_next = states[0]
       updates = Array({Int32, Int32}).new(n - 1, {0, 0})
+      entries = @table.entries
+      states_by_symbol = @states_by_symbol
+      state_maps = @state_maps
       i = n - 2
       while i >= 0
-        candidate_states = states_for(codes[i])
-        found_state = -1
-        found_value = 0
-        found_bits = 0
-        candidate_states.each do |state|
-          entry = @table[state]
-          bits = entry.nb_bits
-          baseline = entry.baseline
-          if s_next >= baseline && s_next < baseline + (1 << bits)
-            found_state = state
-            found_value = s_next - baseline
-            found_bits = bits
-            break
-          end
-        end
-        if found_state < 0
-          raise ArgumentError.new("failed to find FSE predecessor state")
-        end
+        found_state, found_value, found_bits = transition_for(codes[i], s_next,
+          states_by_symbol, state_maps, entries)
         updates[i] = {found_value, found_bits}
         s_next = found_state
         i -= 1
       end
       {s_next, updates}
+    end
+
+    private def transition_for(symbol : Int32, s_next : Int32,
+                               states_by_symbol : Array(Array(Int32)),
+                               state_maps : Array(Array(UInt32)?),
+                               entries : Array(Entry)) : {Int32, Int32, Int32}
+      if symbol < 0 || symbol >= states_by_symbol.size
+        raise ArgumentError.new("symbol #{symbol} outside FSE table")
+      end
+      candidate_states = states_by_symbol[symbol]
+      if candidate_states.empty?
+        raise ArgumentError.new("symbol #{symbol} absent from FSE table")
+      end
+      if candidate_states.size > 4
+        transition_from_map(symbol, candidate_states, s_next, state_maps, entries)
+      else
+        transition_from_states(candidate_states, s_next, entries)
+      end
+    end
+
+    private def transition_from_map(symbol : Int32, candidate_states : Array(Int32),
+                                    s_next : Int32, state_maps : Array(Array(UInt32)?),
+                                    entries : Array(Entry)) : {Int32, Int32, Int32}
+      map = state_maps[symbol]
+      if map.nil?
+        map = build_state_map(candidate_states, entries)
+        state_maps[symbol] = map
+      end
+      if s_next < map.size
+        mapped = map[s_next]
+        if mapped != 0xFFFF_FFFF_u32
+          found_state = (mapped & 0x3FF).to_i32
+          found_bits = ((mapped >> 10) & 0xF).to_i32
+          found_value = (mapped >> 14).to_i32
+          return {found_state, found_value, found_bits}
+        end
+      end
+      raise ArgumentError.new("failed to find FSE predecessor state")
+    end
+
+    private def build_state_map(candidate_states : Array(Int32),
+                                entries : Array(Entry)) : Array(UInt32)
+      table_size = entries.size
+      map = Array(UInt32).new(table_size, 0xFFFF_FFFF_u32)
+      candidate_states.each do |state|
+        entry = entries[state]
+        bits = entry.nb_bits
+        baseline = entry.baseline
+        finish = baseline + (1 << bits)
+        finish = table_size if finish > table_size
+        state_bits = state.to_u32 | (bits.to_u32 << 10)
+        j = baseline
+        while j < finish
+          map[j] = state_bits | ((j - baseline).to_u32 << 14) if map[j] == 0xFFFF_FFFF_u32
+          j += 1
+        end
+      end
+      map
+    end
+
+    private def transition_from_states(candidate_states : Array(Int32), s_next : Int32,
+                                       entries : Array(Entry)) : {Int32, Int32, Int32}
+      candidate_states.each do |state|
+        entry = entries[state]
+        bits = entry.nb_bits
+        baseline = entry.baseline
+        if s_next >= baseline && s_next < baseline + (1 << bits)
+          return {state, s_next - baseline, bits}
+        end
+      end
+      raise ArgumentError.new("failed to find FSE predecessor state")
     end
 
     private def states_for(symbol : Int32) : Array(Int32)

@@ -20,16 +20,19 @@ module Zstd::Huffman
       raise CorruptionError.new("negative Huffman output size") if expected_size < 0
       reader = BitReader.new(data)
       result = Bytes.new(expected_size)
+      entries = @entries
+      result_ptr = result.to_unsafe
+      max_bits = @max_bits
       i = 0
       while i < expected_size
-        index = reader.peek_bits(@max_bits).to_i32
-        raise CorruptionError.new("invalid Huffman table lookup") if index < 0 || index >= @entries.size
-        entry = @entries[index]
-        if entry.nb_bits <= 0 || entry.nb_bits > @max_bits
+        index = reader.peek_bits_fast(max_bits).to_i32
+        raise CorruptionError.new("invalid Huffman table lookup") if index < 0 || index >= entries.size
+        entry = entries[index]
+        if entry.nb_bits <= 0 || entry.nb_bits > max_bits
           raise CorruptionError.new("invalid Huffman table entry")
         end
-        result[i] = entry.symbol
-        reader.skip_bits(entry.nb_bits)
+        result_ptr[i] = entry.symbol
+        reader.skip_bits_fast(entry.nb_bits)
         i += 1
       end
       raise CorruptionError.new("corrupt Huffman bitstream") unless reader.exhausted?
@@ -53,7 +56,14 @@ module Zstd::Huffman
     def self.build(data : Bytes) : EncodeTable?
       return if data.empty?
       freqs = Array(Int32).new(256, 0)
-      data.each { |byte| freqs[byte] += 1 }
+      data_ptr = data.to_unsafe
+      freqs_ptr = freqs.to_unsafe
+      i = 0
+      size = data.size
+      while i < size
+        freqs_ptr[data_ptr[i]] += 1
+        i += 1
+      end
       last_symbol = -1
       nonzero = 0
       256.times do |symbol|
@@ -94,12 +104,15 @@ module Zstd::Huffman
 
     def encode_stream(data : Bytes) : Bytes
       writer = BitWriter.new
+      data_ptr = data.to_unsafe
+      lengths_ptr = @lengths.to_unsafe
+      codes_ptr = @codes.to_unsafe
       i = data.size - 1
       while i >= 0
-        symbol = data[i]
-        nb_bits = @lengths[symbol]
+        symbol = data_ptr[i]
+        nb_bits = lengths_ptr[symbol]
         raise CorruptionError.new("symbol absent from Huffman table") if nb_bits <= 0
-        writer.write_bits(@codes[symbol].to_u64, nb_bits)
+        writer.write_bits_fast(codes_ptr[symbol].to_u64, nb_bits)
         i -= 1
       end
       writer.finish
@@ -113,35 +126,36 @@ module Zstd::Huffman
         leaves << {freq.to_i64, symbol} if freq > 0
       end
       leaves.sort_by! { |entry| {entry[0], entry[1]} }
-      current = leaves.map { |entry| {entry[0], [entry[1]]} }
+      capacity = leaves.size * max_bits + 1
+      weights = Array(Int64).new(capacity)
+      symbols = Array(Int32).new(capacity)
+      lefts = Array(Int32).new(capacity)
+      rights = Array(Int32).new(capacity)
+      leaves.each do |leaf|
+        weights << leaf[0]
+        symbols << leaf[1]
+        lefts << -1
+        rights << -1
+      end
+      current = Array(Int32).new(leaves.size) { |i| i }
       (max_bits - 1).times do
-        packages = Array({Int64, Array(Int32)}).new
-        i = 0
-        while i + 1 < current.size
-          left = current[i]
-          right = current[i + 1]
-          packages << {left[0] + right[0], left[1] + right[1]}
-          i += 2
-        end
-        merged = Array({Int64, Array(Int32)}).new
-        li = 0
-        pi = 0
-        while li < leaves.size || pi < packages.size
-          if pi >= packages.size || (li < leaves.size && leaves[li][0] <= packages[pi][0])
-            merged << {leaves[li][0], [leaves[li][1]]}
-            li += 1
-          else
-            merged << packages[pi]
-            pi += 1
-          end
-        end
-        current = merged
+        current = package_merge_round(leaves, current, weights, symbols, lefts, rights)
       end
       needed = 2 * leaves.size - 2
       raise CorruptionError.new("cannot build length-limited Huffman tree") if current.size < needed
       lengths = Array(Int32).new(256, 0)
-      current[0, needed].each do |item|
-        item[1].each { |symbol| lengths[symbol] += 1 }
+      stack = Array(Int32).new(2 * max_bits)
+      current[0, needed].each do |root|
+        stack << root
+        while !stack.empty?
+          node = stack.pop
+          if symbols[node] >= 0
+            lengths[symbols[node]] += 1
+          else
+            stack << lefts[node]
+            stack << rights[node]
+          end
+        end
       end
       leaves.each do |leaf|
         symbol = leaf[1]
@@ -150,6 +164,36 @@ module Zstd::Huffman
         end
       end
       lengths
+    end
+
+    private def self.package_merge_round(leaves : Array({Int64, Int32}), current : Array(Int32),
+                                         weights : Array(Int64), symbols : Array(Int32),
+                                         lefts : Array(Int32), rights : Array(Int32)) : Array(Int32)
+      packages = Array(Int32).new(current.size // 2)
+      i = 0
+      while i + 1 < current.size
+        left = current[i]
+        right = current[i + 1]
+        weights << weights[left] + weights[right]
+        symbols << -1
+        lefts << left
+        rights << right
+        packages << weights.size - 1
+        i += 2
+      end
+      merged = Array(Int32).new(leaves.size + packages.size)
+      li = 0
+      pi = 0
+      while li < leaves.size || pi < packages.size
+        if pi >= packages.size || (li < leaves.size && leaves[li][0] <= weights[packages[pi]])
+          merged << li
+          li += 1
+        else
+          merged << packages[pi]
+          pi += 1
+        end
+      end
+      merged
     end
 
     private def self.weights_for_lengths(lengths : Array(Int32), max_bits : Int32) : Array(Int32)
