@@ -1,3 +1,4 @@
+#!/usr/bin/env crystal
 require "../src/zstd"
 
 module ZstdCompare

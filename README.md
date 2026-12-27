@@ -969,8 +969,8 @@ shards install
 just test          # build once, run specs in parallel
 just test-serial   # build once, run specs serially
 just lint          # ameba
-just format-check  # crystal tool format --check src spec bench
-just format        # crystal tool format src spec bench
+just format-check  # crystal tool format --check src spec bench scripts
+just format        # crystal tool format src spec bench scripts
 just bench         # crystal run bench/bench.cr --release
 just bench-compare # crystal run bench/compare.cr --release (vs stock zstd CLI)
 just interop       # ./scripts/interop.cr (runs spec/interop_spec.cr)
@@ -984,7 +984,7 @@ git config core.hooksPath .githooks
 
 The hook checks for credential-shaped strings in staged lines, runs ameba, and
 typechecks the library plus every spec file, `bench/bench.cr`,
-`bench/compare.cr`, and `scripts/interop.cr` with
+`bench/compare.cr`, `scripts/interop.cr`, and `scripts/pre_commit.cr` with
 `--warnings all --error-on-warnings`. All repo tooling (interop runner,
 benchmark comparison, pre-commit hook) is written in Crystal.
 
