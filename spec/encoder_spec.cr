@@ -796,3 +796,71 @@ describe "Zstd::Encoder full-range Huffman literals" do
     end
   end
 end
+
+describe "Zstd::Encoder small fast path and incompressible gate" do
+  it "compresses 64 KiB text-like input at levels 1 and 3" do
+    words = ["the", "quick", "brown", "fox", "jumps", "over", "lazy",
+             "dog", "zstandard", "compression", "frame", "sequence"]
+    rng = Random.new(0x1234_u64)
+    io = IO::Memory.new
+    while io.pos < 65_536
+      io << words[rng.rand(words.size)]
+      io << ' '
+    end
+    data = io.to_slice[0, 65_536].dup
+    [1, 3].each do |level|
+      compressed = Zstd::Encoder.new(level: level, checksum: true).compress(data)
+      assert compressed.size < 11_500, "level #{level} small fast path ratio"
+      assert_equal data, Zstd.decompress(compressed), "level #{level} roundtrip"
+      assert_equal data, zstd_cli_decompress(compressed), "level #{level} CLI" if zstd_cli
+    end
+  end
+
+  it "emits raw blocks for large incompressible input at all levels" do
+    rng = Random.new(0xBEEF_u64)
+    data = Bytes.new(1_048_576) { rng.rand(256).to_u8 }
+    [1, 3, 9].each do |level|
+      compressed = Zstd::Encoder.new(level: level, checksum: true).compress(data)
+      info = Zstd.frame_info(compressed)
+      pos = info.header_size
+      blocks = 0
+      loop do
+        header = Zstd.read_u24_le(compressed, pos)
+        pos += 3
+        block_type = ((header >> 1) & 3_u32).to_u8
+        assert_equal Zstd::BlockType::RAW, block_type, "level #{level} block #{blocks}"
+        pos += (header >> 3).to_i32
+        blocks += 1
+        break if (header & 1_u32) != 0
+      end
+      assert blocks >= 8, "expected multiple raw blocks at level #{level}"
+      assert compressed.size <= data.size + 64, "level #{level} raw frame overhead"
+      assert_equal data, Zstd.decompress(compressed), "level #{level} roundtrip"
+      assert_equal data, zstd_cli_decompress(compressed), "level #{level} CLI" if zstd_cli
+    end
+  end
+
+  it "keeps repeated high-entropy blocks compressible" do
+    rng = Random.new(42_u64)
+    block = Bytes.new(262_144) { rng.rand(256).to_u8 }
+    data = block + block + block + block
+    compressed = Zstd::Encoder.new(level: 3, checksum: true).compress(data)
+    assert compressed.size < data.size // 2, "repeated block should compress"
+    assert_equal data, Zstd.decompress(compressed)
+    assert_equal data, zstd_cli_decompress(compressed) if zstd_cli
+  end
+
+  it "reuses cached FSE plans across varying payloads safely" do
+    encoder = Zstd::Encoder.new(level: 3, checksum: true)
+    rng = Random.new(99_u64)
+    payloads = [
+      ("alpha beta gamma " * 4_000).to_slice.dup,
+      Bytes.new(40_000) { |i| (97 + (i % 7)).to_u8 },
+      Bytes.new(40_000) { rng.rand(128).to_u8 },
+    ]
+    payloads.each_with_index do |data, index|
+      compressed = encoder.compress(data)
+      assert_equal data, Zstd.decompress(compressed), "payload #{index} roundtrip"
+    end
+  end
+end

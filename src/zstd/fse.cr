@@ -417,8 +417,16 @@ module Zstd::FSE
       table
     end
 
+    def direct_rows : Slice(UInt16)
+      @direct || raise ArgumentError.new("FSE table has no direct encoding rows")
+    end
+
     def row_for_array : Array(Int32)
       @row_for
+    end
+
+    def entries_slice : Slice(Entry)
+      @entries
     end
 
     def state_offsets_array : Array(Int32)
@@ -691,8 +699,13 @@ module Zstd::FSE
             baseline = (next_state << bits) - table_size
             return unless entry.baseline == baseline
             state_slot = state.to_u16
+            pattern = state_slot.to_u64 * 0x0001_0001_0001_0001_u64
             j = baseline
             finish = baseline + (1 << bits)
+            while j + 4 <= finish
+              (direct_ptr + base + j).as(UInt64*)[0] = pattern
+              j += 4
+            end
             while j < finish
               direct_ptr[base + j] = state_slot
               j += 1
