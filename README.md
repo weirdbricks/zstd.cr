@@ -14,7 +14,8 @@ C bindings or runtime dependency on libzstd.
   offsets, frame content size checks, and xxHash64 content checksums.
 - Encoder emits standard frames with raw, RLE, and LZ77 compressed blocks
   (raw, RLE, or Huffman-compressed literals plus LZ77 sequences encoded with
-  predefined FSE tables), with optional content checksum. Frames from the encoder are readable by the
+  predefined FSE tables, including repeat-offset codes 1..3 whenever they
+  resolve to the match offset), with optional content checksum. Frames from the encoder are readable by the
   reference `zstd` CLI.
 - `decompress_to_io` writes decoded output to any `IO` instead of returning a
   single buffer.
@@ -258,7 +259,7 @@ end
 | RLE literals | Yes | Yes |
 | Huffman-compressed literals | Yes | Yes (direct tree headers, 1 or 4 streams) |
 | Sequences with FSE tables | Yes (predefined, RLE, compressed, repeat) | Yes (predefined tables) |
-| Repeat offsets | Yes | Not emitted |
+| Repeat offsets | Yes | Yes (codes 1..3 emitted when they resolve to the match offset) |
 | Frame content size field | Parsed and checked | Emitted |
 | xxHash64 content checksum | Verified when enabled | Optional (`checksum: true` by default) |
 | Dictionaries / trained dictionaries | No | No |

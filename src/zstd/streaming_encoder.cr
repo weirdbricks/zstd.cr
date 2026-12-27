@@ -468,9 +468,14 @@ module Zstd
     end
 
     # Repeat-offset history (three slots) maintained across blocks of
-    # the current frame, following the decoder's update rules. This
-    # encoder emits explicit offsets rather than repeat-offset codes,
-    # so the history is tracked for state completeness/inspection.
+    # the current frame, following the decoder's update rules (see
+    # `Decoder#resolve_offset`). The encoder emits repeat-offset
+    # codes 1..3 whenever they resolve to the match offset, so this
+    # state stays in lockstep with the decoder's. It resets to
+    # {1, 4, 8} per frame (`reset`/`close`/`abandon` clearing) and
+    # persists across blocks and `feed`/`flush` boundaries within a
+    # frame; raw/RLE blocks and compressed candidates that fall back
+    # to raw leave it untouched, exactly as the decoder's state is.
     def repeat_offsets : {Int32, Int32, Int32}
       @repeat_offsets
     end
@@ -840,6 +845,7 @@ module Zstd
     private def seal_closed : Nil
       @pending_input = IO::Memory.new
       @history = Bytes.empty
+      @repeat_offsets = {1, 4, 8}
       @closed = true
       @finished = true
       nil
@@ -921,10 +927,13 @@ module Zstd
         update_history(chunk)
         return
       end
-      compressed = encode_compressed_block(chunk)
+      compressed, suffix_repeats = encode_compressed_block(chunk)
       if compressed && compressed.size < chunk.size
         write_block_header(@pending_output, last, BlockType::COMPRESSED, compressed.size)
         @pending_output.write(compressed)
+        # Only an emitted compressed block advances the decoder's
+        # repeat state; commit the tentative state only now.
+        @repeat_offsets = suffix_repeats
       else
         write_block_header(@pending_output, last, BlockType::RAW, chunk.size)
         @pending_output.write(chunk)
@@ -981,7 +990,14 @@ module Zstd
 
     # Encodes *chunk* as a compressed block payload, allowing matches
     # into `@history` (the sliding window from previous blocks).
-    private def encode_compressed_block(chunk : Bytes) : Bytes?
+    # Repeat-offset codes are chosen from a *tentative* copy of
+    # `@repeat_offsets` (seeded from the committed state, so repeat
+    # state persists across blocks within the frame); the resulting
+    # state is returned alongside the payload and committed by the
+    # caller only if the block is actually emitted compressed. If
+    # the caller falls back to a raw block the decoder never sees
+    # these sequences, so its repeat state must not move.
+    private def encode_compressed_block(chunk : Bytes) : {Bytes?, {Int32, Int32, Int32}}
       history_size = @history.size
       combined = join_bytes(@history, chunk)
       len = combined.size
@@ -1005,7 +1021,6 @@ module Zstd
           lit_len = pos - anchor
           literals.write(combined[anchor, lit_len]) if lit_len > 0
           sequences << Sequence.new(lit_len, pos - candidate, match_len)
-          remember_offset(pos - candidate, lit_len)
           insert_end = pos + match_len
           j = pos
           while j < insert_end
@@ -1019,7 +1034,7 @@ module Zstd
           pos += 1
         end
       end
-      return if sequences.empty?
+      return {nil, @repeat_offsets} if sequences.empty?
 
       literals.write(combined[anchor, len - anchor]) if anchor < len
       build_compressed_block(literals.to_slice, sequences)
@@ -1035,18 +1050,49 @@ module Zstd
       joined
     end
 
-    private def remember_offset(offset : Int32, literals_length : Int32) : Nil
-      r1, r2, r3 = @repeat_offsets
+    # Chooses the offset value to emit for a match at *offset* with
+    # *literals_length* literals, given the decoder's current repeat
+    # offsets {r1, r2, r3}. This is the inverse of the decoder's
+    # resolution (see `Decoder#resolve_offset`): when one of the
+    # repeat codes 1..3 would resolve to exactly *offset*, that code
+    # is emitted instead of the explicit offset (`offset + 3`). The
+    # literals-length-zero rules differ: code 1 selects r2, code 2
+    # selects r3, and code 3 selects `r1 - 1` (only valid when
+    # `r1 > 1`, so it can never match a real offset of 0).
+    private def offset_value_for(offset : Int32, literals_length : Int32,
+                                 r1 : Int32, r2 : Int32, r3 : Int32) : Int32
       if literals_length == 0
-        case offset
-        when 1 then @repeat_offsets = {r2, r3, r1}
-        when 2 then @repeat_offsets = {r3, r1, r2}
-        else        @repeat_offsets = {offset, r1, r2}
+        return 1 if offset == r2
+        return 2 if offset == r3
+        return 3 if r1 > 1 && offset == r1 - 1
+      else
+        return 1 if offset == r1
+        return 2 if offset == r2
+        return 3 if offset == r3
+      end
+      offset + 3
+    end
+
+    # Repeat offsets after emitting *offset_value*, mirroring the
+    # decoder's canonical update exactly (explicit values and the
+    # literals-length-zero code 3 shift in the resolved offset;
+    # repeat codes 1 and 2 rotate the existing slots).
+    private def updated_repeats(offset_value : Int32, literals_length : Int32,
+                                r1 : Int32, r2 : Int32, r3 : Int32) : {Int32, Int32, Int32}
+      return {offset_value - 3, r1, r2} if offset_value > 3
+      if literals_length == 0
+        case offset_value
+        when 1 then {r2, r1, r3}
+        when 2 then {r3, r1, r2}
+        else        {r1 - 1, r1, r2}
         end
       else
-        @repeat_offsets = {offset, r1, r2}
+        case offset_value
+        when 1 then {r1, r2, r3}
+        when 2 then {r2, r1, r3}
+        else        {r3, r1, r2}
+        end
       end
-      nil
     end
 
     private def insert_position(data : Bytes, pos : Int32,
@@ -1112,15 +1158,14 @@ module Zstd
       {code, bits, length - ML_BASE[code]}
     end
 
-    private def of_code_for(offset : Int32) : {Int32, Int32, Int32}
-      offset_value = offset + 3
+    private def of_code_for(offset_value : Int32) : {Int32, Int32, Int32}
       code = offset_value.bit_length - 1
       {code, code, offset_value - (1 << code)}
     end
 
-    private def build_compressed_block(literals : Bytes, sequences : Array(Sequence)) : Bytes?
+    private def build_compressed_block(literals : Bytes, sequences : Array(Sequence)) : {Bytes?, {Int32, Int32, Int32}}
       n = sequences.size
-      return if n == 0
+      return {nil, @repeat_offsets} if n == 0
 
       ll_codes = Array(Int32).new(n)
       of_codes = Array(Int32).new(n)
@@ -1128,10 +1173,13 @@ module Zstd
       ll_extras = Array({Int32, Int32}).new(n)
       of_extras = Array({Int32, Int32}).new(n)
       ml_extras = Array({Int32, Int32}).new(n)
+      r1, r2, r3 = @repeat_offsets
       sequences.each do |seq|
         ll_code, ll_bits, ll_extra = ll_code_for(seq.literals_length)
         ml_code, ml_bits, ml_extra = ml_code_for(seq.match_length)
-        of_code, of_bits, of_extra = of_code_for(seq.offset)
+        offset_value = offset_value_for(seq.offset, seq.literals_length, r1, r2, r3)
+        r1, r2, r3 = updated_repeats(offset_value, seq.literals_length, r1, r2, r3)
+        of_code, of_bits, of_extra = of_code_for(offset_value)
         ll_codes << ll_code
         ll_extras << {ll_extra, ll_bits}
         ml_codes << ml_code
@@ -1180,7 +1228,7 @@ module Zstd
       write_sequences_header(io, n)
       io.write_byte(0_u8)
       io.write(bitstream)
-      io.to_slice.dup
+      {io.to_slice.dup, {r1, r2, r3}}
     end
 
     private def write_best_literals_section(io : IO, literals : Bytes) : Nil

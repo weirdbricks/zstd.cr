@@ -52,6 +52,174 @@ module ZstdEncoderSpecHelpers
       end
     end
   end
+
+  # Decodes the predefined-FSE sequences of every compressed block in
+  # *frame* and returns {literals_length, offset_value, resolved_offset}
+  # triples by simulating the decoder's repeat-offset state (starting
+  # {1, 4, 8}, persisted across blocks). Raises (fails the test via
+  # exception) if a block is not a predefined-FSE compressed block
+  # with raw/RLE/single-stream-Huffman literals in a shape this
+  # helper understands; flunk is not a method here, so raise.
+  def zstd_repeat_offset_sequences(frame : Bytes) : Array({Int32, Int32, Int32})
+    info = Zstd.frame_info(frame)
+    pos = info.header_size
+    repeats = {1, 4, 8}
+    results = [] of {Int32, Int32, Int32}
+    loop do
+      header = Zstd.read_u24_le(frame, pos)
+      pos += 3
+      last = (header & 1_u32) != 0
+      btype = ((header >> 1) & 3_u32).to_u8
+      size = (header >> 3).to_i32
+      if btype == Zstd::BlockType::COMPRESSED
+        payload = frame[pos, size]
+        block_results, repeats = zstd_block_sequences(payload, repeats)
+        results.concat(block_results)
+      end
+      pos += btype == Zstd::BlockType::RLE ? 1 : size
+      break if last
+    end
+    results
+  end
+
+  def zstd_block_sequences(payload : Bytes, repeats : {Int32, Int32, Int32}) : {Array({Int32, Int32, Int32}), {Int32, Int32, Int32}}
+    seq_start = zstd_literals_section_size(payload)
+    n, seq_hdr = zstd_sequence_count(payload, seq_start)
+    flags = payload[seq_start + seq_hdr]
+    raise "expected predefined sequence tables, flags=#{flags}" unless flags == 0_u8
+    bitstream = payload[seq_start + seq_hdr + 1,
+      payload.size - seq_start - seq_hdr - 1]
+    reader = Zstd::BitReader.new(bitstream)
+    ll_table = Zstd::FSE::DecodeTable.predefined_literals_length
+    of_table = Zstd::FSE::DecodeTable.predefined_offset
+    ml_table = Zstd::FSE::DecodeTable.predefined_match_length
+    states = {
+      reader.read_bits(ll_table.accuracy_log).to_i32,
+      reader.read_bits(of_table.accuracy_log).to_i32,
+      reader.read_bits(ml_table.accuracy_log).to_i32,
+    }
+    r1, r2, r3 = repeats
+    results = [] of {Int32, Int32, Int32}
+    ll_state, of_state, ml_state = states
+    n.times do |index|
+      ll_len, offset_value, ll_state, of_state, ml_state =
+        zstd_read_one_sequence(reader, ll_table, of_table, ml_table, ll_state, of_state, ml_state, index == n - 1)
+      offset, r1, r2, r3 = zstd_resolve_offset(offset_value, ll_len == 0, r1, r2, r3)
+      results << {ll_len, offset_value, offset}
+    end
+    if reader.bits_remaining != 0 || reader.overread?
+      raise "sequence bitstream not fully consumed"
+    end
+    {results, {r1, r2, r3}}
+  end
+
+  def zstd_read_one_sequence(reader : Zstd::BitReader,
+                             ll_table : Zstd::FSE::DecodeTable,
+                             of_table : Zstd::FSE::DecodeTable,
+                             ml_table : Zstd::FSE::DecodeTable,
+                             ll_state : Int32, of_state : Int32,
+                             ml_state : Int32, last : Bool) : {Int32, Int32, Int32, Int32, Int32}
+    ll_entry = ll_table[ll_state]
+    of_entry = of_table[of_state]
+    ml_entry = ml_table[ml_state]
+    offset_value = (1 << of_entry.symbol) +
+                   (of_entry.symbol > 0 ? reader.read_bits(of_entry.symbol).to_i32 : 0)
+    if zstd_ml_bits(ml_entry.symbol) > 0
+      reader.read_bits(zstd_ml_bits(ml_entry.symbol))
+    end
+    ll_extra = zstd_ll_bits(ll_entry.symbol) > 0 ? reader.read_bits(zstd_ll_bits(ll_entry.symbol)).to_i32 : 0
+    ll_len = zstd_ll_base(ll_entry.symbol) + ll_extra
+    return {ll_len, offset_value, ll_state, of_state, ml_state} if last
+    ll_state = ll_entry.baseline + (ll_entry.nb_bits > 0 ? reader.read_bits(ll_entry.nb_bits).to_i32 : 0)
+    ml_state = ml_entry.baseline + (ml_entry.nb_bits > 0 ? reader.read_bits(ml_entry.nb_bits).to_i32 : 0)
+    of_state = of_entry.baseline + (of_entry.nb_bits > 0 ? reader.read_bits(of_entry.nb_bits).to_i32 : 0)
+    {ll_len, offset_value, ll_state, of_state, ml_state}
+  end
+
+  # Size in bytes of the literals section starting a compressed block
+  # payload, for shapes the encoders in this repo emit (raw, RLE, and
+  # single-stream Huffman).
+  def zstd_literals_section_size(payload : Bytes) : Int32
+    first = payload[0]
+    lit_type = first & 3_u8
+    fmt = (first >> 2) & 3_u8
+    if lit_type <= 1_u8
+      case fmt
+      when 0_u8, 2_u8
+        regen = (first >> 3).to_i32
+        1 + (lit_type == 1_u8 ? 1 : regen)
+      when 1_u8
+        regen = ((Zstd.read_u16_le(payload, 0).to_u32 >> 4).to_i32)
+        2 + (lit_type == 1_u8 ? 1 : regen)
+      else
+        regen = ((Zstd.read_u24_le(payload, 0) >> 4).to_i32)
+        3 + (lit_type == 1_u8 ? 1 : regen)
+      end
+    else
+      case fmt
+      when 0_u8
+        value = Zstd.read_u24_le(payload, 0)
+        3 + ((value >> 14) & 0x3FF_u32).to_i32
+      when 1_u8
+        value = Zstd.read_u24_le(payload, 0)
+        3 + ((value >> 14) & 0x3FF_u32).to_i32
+      when 2_u8
+        value = Zstd.read_u32_le(payload, 0)
+        4 + ((value >> 18) & 0x3FFF_u32).to_i32
+      else
+        value = Zstd.read_u32_le(payload, 0).to_u64 | (payload[4].to_u64 << 32)
+        5 + ((value >> 22) & 0xFFFFF_u64).to_i32
+      end
+    end
+  end
+
+  def zstd_sequence_count(payload : Bytes, start : Int32) : {Int32, Int32}
+    first = payload[start].to_i32
+    if first < 128
+      {first, 1}
+    elsif first < 255
+      {((first - 128) << 8) + payload[start + 1].to_i32, 2}
+    else
+      {payload[start + 1].to_i32 + (payload[start + 2].to_i32 << 8) + 0x7F00, 3}
+    end
+  end
+
+  # The decoder's canonical repeat-offset resolution (mirrors
+  # `Decoder#resolve_offset`); returns {resolved, new_r1, new_r2, new_r3}.
+  def zstd_resolve_offset(offset_value : Int32, ll_zero : Bool,
+                          r1 : Int32, r2 : Int32, r3 : Int32) : {Int32, Int32, Int32, Int32}
+    return {offset_value - 3, offset_value - 3, r1, r2} if offset_value > 3
+    if ll_zero
+      case offset_value
+      when 1 then {r2, r2, r1, r3}
+      when 2 then {r3, r3, r1, r2}
+      else        {r1 - 1, r1 - 1, r1, r2}
+      end
+    else
+      case offset_value
+      when 1 then {r1, r1, r2, r3}
+      when 2 then {r2, r2, r1, r3}
+      else        {r3, r3, r1, r2}
+      end
+    end
+  end
+
+  def zstd_ll_base(symbol : Int32) : Int32
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22,
+     24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384,
+     32768, 65536][symbol]
+  end
+
+  def zstd_ll_bits(symbol : Int32) : Int32
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2,
+     3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16][symbol]
+  end
+
+  def zstd_ml_bits(symbol : Int32) : Int32
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7,
+     8, 9, 10, 11, 12, 13, 14, 15, 16][symbol]
+  end
 end
 
 class Minitest::Spec
@@ -222,5 +390,163 @@ describe Zstd::Encoder do
     assert_equal data.size.to_u64, info.frame_content_size
     assert_equal data, Zstd.decompress(compressed)
     assert_equal data, zstd_cli_decompress(compressed) if zstd_cli
+  end
+
+  it "emits repeat offset code 3 for a match at the initial r3" do
+    # Period 8 with literals first: the first match has offset 8,
+    # which is the initial r3, so it must be emitted as code 3
+    # (ll > 0). Repeating the same period later reuses r1 via code 1.
+    data = ("abcdefgh" * 50 + "abcdefgh").to_slice.dup
+    compressed = Zstd::Encoder.new(3, true).compress(data)
+    assert_equal data, Zstd.decompress(compressed), "initial r3 roundtrip"
+    sequences = zstd_repeat_offset_sequences(compressed)
+    assert_equal [{8, 3, 8}], sequences, "initial r3 emitted as repeat code 3"
+  end
+
+  it "emits repeat offset code 2 for a match at the initial r2" do
+    # Period 4: the first match has offset 4, the initial r2, so it
+    # must be emitted as code 2 with nonzero literals length.
+    data = ("abcd" * 20_000).to_slice.dup
+    compressed = Zstd::Encoder.new(3, true).compress(data)
+    assert_equal data, Zstd.decompress(compressed), "initial r2 roundtrip"
+    sequences = zstd_repeat_offset_sequences(compressed)
+    assert_equal [{4, 2, 4}], sequences, "initial r2 emitted as repeat code 2"
+  end
+
+  it "emits repeat offset code 1 for a match at offset one" do
+    # A byte repeated after a single different byte produces offset-1
+    # matches; the first one is the initial r1 (code 1, ll > 0) and
+    # later ll == 0 offset-1 matches resolve through r1 as well.
+    io = IO::Memory.new
+    io.write(("x" * 300).to_slice)
+    io.write_byte('y'.ord.to_u8)
+    io.write(("x" * 300).to_slice)
+    data = io.to_slice.dup
+    compressed = Zstd::Encoder.new(3, true).compress(data)
+    assert_equal data, Zstd.decompress(compressed), "offset one roundtrip"
+    sequences = zstd_repeat_offset_sequences(compressed)
+    assert_equal([{1, 1, 1}, {1, 22, 19}, {0, 1, 1}], sequences,
+      "offset one emitted as repeat code 1")
+  end
+
+  it "emits repeat codes for repeated offsets with zero literals" do
+    # Alternating periods: after both offsets enter the repeat
+    # history, consecutive matches have literals_length == 0 and
+    # must reuse the repeat slots (code 1 under the ll == 0 rules
+    # selects r2, which is exactly how the alternation resolves).
+    data = (("abcdefgh" * 500) + ("xyz12345" * 500) +
+            ("abcdefgh" * 500) + ("xyz12345" * 500)).to_slice.dup
+    compressed = Zstd::Encoder.new(3, true).compress(data)
+    assert_equal data, Zstd.decompress(compressed), "ll0 repeated offsets roundtrip"
+    sequences = zstd_repeat_offset_sequences(compressed)
+    assert_equal([{8, 3, 8}, {8, 1, 8}, {0, 4131, 4128}, {0, 1, 8}, {0, 1, 4128}, {0, 1, 8}],
+      sequences, "ll0 matches reuse repeat offsets")
+    ll_zero = sequences.select { |seq| seq[0] == 0 }
+    assert_equal [4131, 1, 1, 1], ll_zero.map { |seq| seq[1] }, "ll0 offset values"
+    assert_equal [4128, 8, 4128, 8], ll_zero.map { |seq| seq[2] }, "ll0 resolved offsets"
+  end
+
+  it "handles zero literals with the r1 minus one rule" do
+    # After an explicit offset of 8 enters r1, a ll == 0 match at
+    # offset 7 (r1 - 1) is only expressible as repeat code 3 under
+    # the ll == 0 rules; the encoder must either emit code 3 (which
+    # the decoder resolves to r1 - 1) or an explicit offset, and
+    # either way the frame must decode. This corpus drives the
+    # match finder through consecutive ll == 0 sequences.
+    data = (("abcdefgh" * 100) + "ZZ" + ("abcdefgh" * 100) +
+            "ZZ" + ("abcdefgh" * 100)).to_slice.dup
+    compressed = Zstd::Encoder.new(3, true).compress(data)
+    assert_equal data, Zstd.decompress(compressed), "r1 minus one roundtrip"
+    sequences = zstd_repeat_offset_sequences(compressed)
+    ll_zero = sequences.select { |seq| seq[0] == 0 }
+    assert ll_zero.size >= 1, "ll0 sequences present: #{sequences.inspect}"
+    ll_zero.each do |seq|
+      assert seq[2] > 0, "ll0 resolved offset positive: #{seq.inspect}"
+      refute(seq[1] == 3 && seq[2] == 0, "code 3 under ll0 never resolves to 0: #{seq.inspect}")
+    end
+    assert_equal data, zstd_cli_decompress(compressed) if zstd_cli
+  end
+
+  it "resolves every emitted offset under independent decoder simulation" do
+    payloads = [
+      ("abc" * 10_000).to_slice.dup,
+      ("abcd" * 20_000).to_slice.dup,
+      (("abcdefgh" * 500) + ("xyz12345" * 500) + ("abcdefgh" * 500)).to_slice.dup,
+      ("The quick brown fox jumps over the lazy dog. " * 5000).to_slice.dup,
+      Bytes.new(300_000) { |i| (97 + (i % 8)).to_u8 },
+      ("hello world, hello zstd, hello world! " * 3000).to_slice.dup,
+    ]
+    payloads.each_with_index do |data, payload_index|
+      compressed = Zstd::Encoder.new(3, true).compress(data)
+      assert_equal data, Zstd.decompress(compressed), "payload #{payload_index} roundtrip"
+      sequences = zstd_repeat_offset_sequences(compressed)
+      refute sequences.empty?, "payload #{payload_index} has sequences"
+      sequences.each do |ll_len, offset_value, resolved|
+        assert resolved > 0, "payload #{payload_index} resolved offset positive"
+        assert resolved <= data.size, "payload #{payload_index} resolved offset in range"
+        assert offset_value >= 1, "payload #{payload_index} offset value positive"
+        _ = ll_len
+      end
+      codes = sequences.map { |seq| seq[1] }
+      # Most payloads reuse a repeat slot; the pure period-3 corpus
+      # (payload 0, offset 3) goes explicit on its single match.
+      if payload_index > 0
+        assert(codes.any? { |code| code >= 1 && code <= 3 },
+          "payload #{payload_index} emits repeat codes: #{codes.inspect}")
+      end
+    end
+  end
+
+  it "persists repeat state across blocks within one frame" do
+    # 300 KiB at period 8 spans three blocks; the first match of
+    # blocks 2 and 3 has ll > 0 and offset 8 == r1, so it must be
+    # emitted as repeat code 1 only if state persisted across
+    # the block boundary (a fresh {1, 4, 8} would need code 3).
+    data = Bytes.new(300_000) { |i| (97 + (i % 8)).to_u8 }
+    compressed = Zstd::Encoder.new(3, true).compress(data)
+    assert_equal data, Zstd.decompress(compressed), "cross-block roundtrip"
+    sequences = zstd_repeat_offset_sequences(compressed)
+    assert_equal [{8, 3, 8}, {8, 1, 8}, {8, 1, 8}], sequences,
+      "repeat state persists across blocks"
+    assert_equal data, zstd_cli_decompress(compressed) if zstd_cli
+  end
+
+  it "improves compression ratio on periodic data via repeat offsets" do
+    # Alternating two periods reuses the same two offsets with
+    # ll == 0; repeat codes cost 0 extra bits, while explicit
+    # offsets cost ~14 bits each. Compare against the pre-repeat
+    # baseline size for this corpus (explicit offsets only).
+    data = (("abcdefgh" * 2000) + ("ABCDEFGH" * 2000) +
+            ("abcdefgh" * 2000) + ("ABCDEFGH" * 2000)).to_slice.dup
+    compressed = Zstd::Encoder.new(3, true).compress(data)
+    assert_equal data, Zstd.decompress(compressed), "ratio corpus roundtrip"
+    sequences = zstd_repeat_offset_sequences(compressed)
+    assert_equal 6, sequences.size, "ratio corpus sequence count"
+    assert_equal [3, 1, 16131, 1, 1, 1], sequences.map { |seq| seq[1] },
+      "ratio corpus offset values"
+    # Explicit-only emission of these sequences was 58 bytes;
+    # repeat codes bring the frame to 55 bytes.
+    assert compressed.size <= 55,
+      "repeat offsets shrink periodic frame (size=#{compressed.size})"
+    assert_equal data, zstd_cli_decompress(compressed) if zstd_cli
+  end
+
+  it "produces CLI decodable frames using repeat offsets" do
+    skip "zstd CLI not installed" unless zstd_cli
+    payloads = [
+      ("abcd" * 20_000).to_slice.dup,
+      (("abcdefgh" * 500) + ("xyz12345" * 500) + ("abcdefgh" * 500) +
+       ("xyz12345" * 500)).to_slice.dup,
+      Bytes.new(300_000) { |i| (97 + (i % 8)).to_u8 },
+    ]
+    payloads.each_with_index do |data, index|
+      compressed = Zstd::Encoder.new(3, true).compress(data)
+      sequences = zstd_repeat_offset_sequences(compressed)
+      assert(sequences.any? { |seq| seq[1] >= 1 && seq[1] <= 3 },
+        "payload #{index} uses repeat codes")
+      assert_equal data, zstd_cli_decompress(compressed),
+        "CLI decodes repeat-offset frame #{index}"
+      assert_equal data, Zstd.decompress(compressed), "decoder roundtrip #{index}"
+    end
   end
 end

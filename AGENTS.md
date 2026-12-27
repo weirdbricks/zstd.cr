@@ -158,6 +158,14 @@ Formatting is enforced separately with `just format-check`.
 - Repeat offsets have three history slots (including the special rules for
   literal length 0 and offset values 1..3); offset values 1..3 encode
   repeat-offset selections rather than literal distances.
+- Both encoders emit repeat-offset codes 1..3: `offset_value_for` inverts
+  `Decoder#resolve_offset` (initial slots {1, 4, 8}; ll == 0 code 1 selects
+  r2, code 2 selects r3, code 3 selects `r1 - 1` and is only used when
+  `r1 > 1`), and `updated_repeats` mirrors the decoder's canonical update.
+  Repeat state is per frame and persists across blocks; in the streaming
+  encoder it is only committed when a compressed block is actually emitted
+  (raw fallbacks/RLE leave the decoder's state untouched) and resets on
+  `reset`/`close`/`abandon`; `#repeat_offsets` exposes it.
 - Blocks are at most 128 KiB (`MAX_BLOCK_SIZE`); frame window size comes from
   the window descriptor unless single-segment, where it is the frame content
   size. Decoder must enforce `max_window_size`, `max_size`, frame content size

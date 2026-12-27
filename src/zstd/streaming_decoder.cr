@@ -103,6 +103,32 @@ module Zstd
   # content size; non-single-segment frames bound history to the
   # declared window.
   #
+  # Checksum and frame-content-size verification (issue #13): when a
+  # frame's header sets the checksum flag, a fresh `XXH64::State` is
+  # created for that frame and updated incrementally with every
+  # decoded byte (raw/RLE blocks, compressed-block literals, and
+  # match copies alike), so the state at frame end equals the
+  # one-shot `XXH64.digest` of the frame's decoded content regardless
+  # of input/output chunking. The 4-byte content checksum following
+  # the final block is compared against the low 32 bits of that
+  # digest; a mismatch raises `CorruptionError`, unless the decoder
+  # was created with `verify_checksum: false`, in which case the
+  # checksum bytes are still consumed identically and the decoded
+  # output is unchanged. Frames without the checksum flag carry no
+  # checksum state and verify nothing. The running decoded byte
+  # count (`current_frame_decoded`) is compared against the declared
+  # frame content size when present: decoding beyond it raises
+  # `CorruptionError` immediately, and a complete frame whose count
+  # differs from it is rejected in `finish_frame` (also independent
+  # of `verify_checksum`). All of this state -- checksum, decoded
+  # count, history, repeat offsets -- lives in a per-frame
+  # `FrameState` created in `start_frame` and discarded in
+  # `finish_frame`, so concatenated frames (with any mix of checksum
+  # flags and content sizes) verify independently. Open
+  # (unterminated) frames accepted by `end_input`/`close` carry no
+  # final block, so neither a checksum nor FCS equality is required
+  # for them (see `end_input`).
+  #
   # For ergonomic one-shot streaming of a chunk, see `decompress_chunk`.
   #
   # Some streaming senders (e.g. openrsync's encoder) never end a frame:

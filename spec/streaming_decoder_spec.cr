@@ -2667,3 +2667,418 @@ describe "zstd streaming decoder open stream end" do
     assert decoder.finished?, "finished via end_input"
   end
 end
+
+# Issue #13: incremental XXH64 state vs one-shot digest, checksum
+# verification/reset, verify_checksum opt-out, FCS checks, open ends.
+module StreamingDecoderChecksumHelpers
+  # Low 32 bits of the one-shot XXH64 digest, as stored on the wire.
+  def sd13_low32(data : Bytes) : UInt32
+    (Zstd::XXH64.digest(data) & 0xFFFFFFFF_u64).to_u32
+  end
+
+  def sd13_le32(data : Bytes, offset : Int32) : UInt32
+    Zstd.read_u32_le(data, offset)
+  end
+
+  # Corrupts the last byte of a frame assumed to end with a 4-byte
+  # content checksum (flipping 0xFF always changes the stored value).
+  def sd13_corrupt_tail(frame : Bytes) : Bytes
+    corrupted = frame.dup
+    last = corrupted.size - 1
+    corrupted[last] = (corrupted[last] ^ 0xFF_u8)
+    corrupted
+  end
+
+  # Feeds `data` to a fresh StreamingEncoder in `input_chunk` pieces
+  # (small output buffers) and finishes the frame, returning the
+  # compressed bytes. Used to check the encoder's incremental
+  # checksum tail against one-shot XXH64.digest.
+  def sd13_streaming_finish_frame(data : Bytes, input_chunk : Int32) : Bytes
+    encoder = Zstd::StreamingEncoder.new(checksum: true)
+    collected = IO::Memory.new
+    offset = 0
+    while offset < data.size
+      piece = data[offset, Math.min(input_chunk, data.size - offset)]
+      piece_offset = 0
+      while piece_offset < piece.size
+        buffer = Bytes.new(97)
+        result = encoder.feed(piece[piece_offset,
+          piece.size - piece_offset], buffer)
+        collected.write(buffer[0, result.output_written]) \
+          if result.output_written > 0
+        piece_offset += result.input_consumed
+        if result.input_consumed == 0 && result.output_written == 0
+          flunk "encoder made no progress at #{offset}"
+        end
+      end
+      offset += piece.size
+    end
+    loop do
+      buffer = Bytes.new(97)
+      result = encoder.finish(buffer)
+      collected.write(buffer[0, result.output_written]) \
+        if result.output_written > 0
+      break unless result.needs_more_output?
+      flunk "encoder made no progress finishing" \
+             if result.output_written == 0
+    end
+    collected.to_slice.dup
+  end
+
+  # Finishes one frame on an already-used encoder and returns its bytes.
+  def sd13_encoder_finish(encoder : Zstd::StreamingEncoder,
+                          data : Bytes) : Bytes
+    collected = IO::Memory.new
+    buffer = Bytes.new(64)
+    result = encoder.feed(data, buffer)
+    collected.write(buffer[0, result.output_written]) \
+      if result.output_written > 0
+    flunk "encoder made no progress feeding #{data.size} bytes" \
+      if result.input_consumed != data.size
+    loop do
+      finish_buffer = Bytes.new(64)
+      result = encoder.finish(finish_buffer)
+      collected.write(finish_buffer[0, result.output_written]) \
+        if result.output_written > 0
+      break unless result.needs_more_output?
+      flunk "encoder made no progress finishing" \
+             if result.output_written == 0
+    end
+    collected.to_slice.dup
+  end
+end
+
+class Minitest::Spec
+  include StreamingDecoderChecksumHelpers
+end
+
+describe "zstd streaming decoder incremental checksum and FCS" do
+  it "matches one-shot XXH64 digest for incremental state updates" do
+    [0, 1, 31, 32, 33, 63, 64, 100, 1000, 131_072].each do |size|
+      data = Bytes.new(size) { |i| ((i * 31 + 7) % 251).to_u8 }
+      expected = Zstd::XXH64.digest(data)
+      [1, 7, 31, 32, 33, 64, 999].each do |chunk|
+        state = Zstd::XXH64::State.new
+        offset = 0
+        while offset < data.size
+          take = Math.min(chunk, data.size - offset)
+          state.update(data[offset, take])
+          offset += take
+        end
+        assert_equal expected, state.digest,
+          "incremental digest size=#{size} chunk=#{chunk}"
+        # digest is a pure snapshot: repeated calls agree, and an
+        # update after a digest continues the same stream.
+        assert_equal expected, state.digest,
+          "digest idempotent size=#{size} chunk=#{chunk}"
+      end
+      state = Zstd::XXH64::State.new
+      halfway = data.size // 2
+      state.update(data[0, halfway])
+      _snapshot = state.digest
+      state.update(data[halfway, data.size - halfway])
+      assert_equal expected, state.digest,
+        "update after digest size=#{size}"
+    end
+  end
+
+  it "verifies checksums decoded in many input and output chunks" do
+    payloads = [
+      Bytes.empty,
+      bytes_of("x"),
+      bytes_of("checksum chunking payload"),
+      ("repeated words for matches " * 400).to_slice.dup,
+      random_bytes(5000, 13001_u64),
+      sd_entropy_payload("small-alphabet", 20_000),
+      Bytes.new(200_000) { |i| ((i * 17 + 3) % 256).to_u8 },
+    ]
+    payloads.each_with_index do |data, index|
+      frame = Zstd.compress(data)
+      assert Zstd.frame_info(frame).content_checksum?,
+        "fixture #{index} must carry a checksum"
+      assert_equal sd13_low32(data),
+        sd13_le32(frame, frame.size - 4),
+        "fixture #{index} tail is the one-shot checksum"
+      [1, 17, 4096].each do |input_chunk|
+        [1, 13, 4096].each do |output_size|
+          actual = streaming_decode(frame, input_chunk: input_chunk,
+            output_size: output_size)
+          assert_equal data, actual,
+            "payload #{index} in=#{input_chunk} out=#{output_size}"
+        end
+      end
+    end
+  end
+
+  it "rejects a corrupted checksum at the final checksum byte" do
+    data = ("corrupted checksum payload " * 120).to_slice.dup
+    frame = Zstd.compress(data)
+    corrupted = sd13_corrupt_tail(frame)
+    decoder = Zstd::StreamingDecoder.new
+    sd_collect(decoder, corrupted[0, corrupted.size - 4], 32)
+    (corrupted.size - 4...(corrupted.size - 1)).each do |i|
+      decoder.feed(corrupted[i, 1], Bytes.new(16))
+      assert decoder.current_frame?, "frame open during checksum at #{i}"
+    end
+    assert_raises(Zstd::CorruptionError) do
+      decoder.feed(corrupted[corrupted.size - 1, 1], Bytes.new(16))
+    end
+  end
+
+  it "emits identical output with verify_checksum false on bad checksum" do
+    data = ("unverified output payload " * 200).to_slice.dup
+    frame = Zstd.compress(data)
+    corrupted = sd13_corrupt_tail(frame)
+    expected = streaming_decode(corrupted, input_chunk: 31,
+      output_size: 7, verify_checksum: false)
+    assert_equal data, expected, "verify_checksum false output"
+    assert_equal streaming_decode(frame), expected,
+      "verified and unverified output identical"
+    assert_raises(Zstd::CorruptionError) do
+      streaming_decode(corrupted, input_chunk: 31, output_size: 7)
+    end
+  end
+
+  it "decodes no-checksum frames and omitted-checksum open frames" do
+    data = ("no checksum stream payload " * 30).to_slice.dup
+    plain = Zstd.compress(data, checksum: false)
+    refute Zstd.frame_info(plain).content_checksum?,
+      "fixture must omit the checksum flag"
+    assert_equal data, streaming_decode(plain, input_chunk: 5,
+      output_size: 11), "no-checksum frame"
+    # verify_checksum true also accepts flag-absent frames.
+    assert_equal data, streaming_decode(plain, verify_checksum: true),
+      "no-checksum frame with verification on"
+    # Open frame whose header sets the checksum flag but which ends
+    # at a flushed block with no checksum bytes: end_input accepts.
+    open_frame = sd_hand_open_frame(data, 0x04_u8)
+    bytes, status = sd_decode_open(open_frame, output_size: 33)
+    assert_equal data, bytes, "checksum-omitted open frame"
+    assert_equal Zstd::StreamingDecoder::Status::OpenEnded, status,
+      "checksum-omitted open status"
+    # Same for an open frame without the flag.
+    open_plain = sd_hand_open_frame(data, 0x00_u8)
+    bytes2, status2 = sd_decode_open(open_plain, output_size: 33)
+    assert_equal data, bytes2, "flagless open frame"
+    assert_equal Zstd::StreamingDecoder::Status::OpenEnded, status2,
+      "flagless open status"
+  end
+
+  it "resets checksum state across concatenated frames with different flags" do
+    first_data = ("first concatenated frame " * 120).to_slice.dup
+    second_data = ("second frame without checksum " * 120).to_slice.dup
+    third_data = random_bytes(4000, 13002_u64)
+    fourth_data = Bytes.empty
+    stream = join_frames([
+      Zstd.compress(first_data, checksum: true),
+      Zstd.compress(second_data, checksum: false),
+      Zstd.compress(third_data, checksum: true),
+      Zstd.compress(fourth_data, checksum: true),
+      Zstd.compress(first_data, checksum: false),
+    ])
+    expected = first_data + second_data + third_data + fourth_data +
+               first_data
+    assert_equal expected, streaming_decode(stream, input_chunk: 13,
+      output_size: 29), "concatenated frames with mixed checksum flags"
+    # Corrupting any checksummed frame in the stream is detected,
+    # proving each frame verified against its own fresh state.
+    bad_second = sd13_corrupt_tail(Zstd.compress(second_data))
+    bad_stream = join_frames([
+      Zstd.compress(first_data, checksum: true),
+      Zstd.compress(second_data, checksum: false),
+      bad_second,
+      Zstd.compress(third_data, checksum: false),
+    ])
+    assert_raises(Zstd::CorruptionError) do
+      streaming_decode(bad_stream, input_chunk: 13, output_size: 29)
+    end
+    # With verification off the same stream yields identical bytes.
+    assert_equal first_data + second_data + second_data + third_data,
+      streaming_decode(bad_stream, input_chunk: 13, output_size: 29,
+        verify_checksum: false),
+      "unverified concatenated output"
+  end
+
+  it "tracks current_frame_decoded within and between frames" do
+    first_data = ("decoded counting first frame " * 100).to_slice.dup
+    second_data = bytes_of("second counting frame")
+    stream = Zstd.compress(first_data) + Zstd.compress(second_data)
+    decoder = Zstd::StreamingDecoder.new
+    assert_equal 0_u64, decoder.current_frame_decoded,
+      "decoded count before any frame"
+    collected = IO::Memory.new
+    offset = 0
+    saw_first_frame = false
+    while offset < stream.size
+      buffer = Bytes.new(16)
+      result = decoder.feed(stream[offset, 1], buffer)
+      offset += result.input_consumed
+      flunk "no progress at #{offset}" \
+        if result.input_consumed == 0 && result.output_produced == 0
+      collected.write(buffer[0, result.output_produced]) \
+        if result.output_produced > 0
+      if decoder.frames_completed == 0
+        if decoder.current_frame?
+          saw_first_frame = true
+          assert decoder.current_frame_decoded <= first_data.size.to_u64,
+            "decoded count within first frame at #{offset}"
+        else
+          assert_equal 0_u64, decoder.current_frame_decoded,
+            "decoded count before first header at #{offset}"
+        end
+      elsif decoder.frames_completed == 1
+        if decoder.current_frame?
+          assert decoder.current_frame_decoded <= second_data.size.to_u64,
+            "decoded count within second frame at #{offset}"
+        else
+          assert_equal 0_u64, decoder.current_frame_decoded,
+            "decoded count resets between frames at #{offset}"
+        end
+      end
+    end
+    assert saw_first_frame, "observed the first frame in progress"
+    collected.write(streaming_finish(decoder))
+    assert_equal first_data + second_data, collected.to_slice,
+      "counted stream bytes"
+    assert_equal 2, decoder.frames_completed, "two frames completed"
+    assert_equal 0_u64, decoder.current_frame_decoded,
+      "decoded count after finish"
+  end
+
+  it "matches declared FCS on complete frames and rejects mismatches" do
+    payload = ("frame content size payload " * 100).to_slice.dup
+    # Matched FCS (encoder-written and hand-built) decodes.
+    encoded = Zstd.compress(payload)
+    assert_equal payload.size.to_u64,
+      Zstd.frame_info(encoded).frame_content_size,
+      "fixture declares its content size"
+    assert_equal payload, streaming_decode(encoded, input_chunk: 7,
+      output_size: 9), "matched FCS frame"
+    matched = sd_hand_frame(payload, 0x84_u8, window_size: 4096_u64,
+      content_size: payload.size.to_u64)
+    assert_equal payload, streaming_decode(matched, input_chunk: 7,
+      output_size: 9), "hand-built matched FCS with checksum"
+    # Declared larger than decoded: rejected at the complete frame.
+    larger = sd_hand_frame(payload, 0x80_u8, window_size: 4096_u64,
+      content_size: (payload.size + 5).to_u64)
+    assert_raises(Zstd::CorruptionError) do
+      streaming_decode(larger, input_chunk: 7, output_size: 9)
+    end
+    larger_checked = sd_hand_frame(payload, 0x84_u8,
+      window_size: 4096_u64,
+      content_size: (payload.size + 5).to_u64)
+    assert_raises(Zstd::CorruptionError) do
+      decoder = Zstd::StreamingDecoder.new
+      sd_collect(decoder, larger_checked, 64)
+      streaming_finish(decoder)
+    end
+    # Declared smaller than decoded: rejected as soon as exceeded.
+    smaller = sd_hand_frame(payload, 0x80_u8, window_size: 4096_u64,
+      content_size: (payload.size - 1).to_u64)
+    assert_raises(Zstd::CorruptionError) do
+      streaming_decode(smaller)
+    end
+    # FCS mismatch is corruption even with checksum verification off.
+    assert_raises(Zstd::CorruptionError) do
+      streaming_decode(larger, verify_checksum: false)
+    end
+  end
+
+  it "validates FCS per frame across concatenated frames" do
+    first = bytes_of("fcs concatenated first frame payload")
+    second = ("fcs concatenated second frame " * 80).to_slice.dup
+    good = join_frames([
+      sd_hand_frame(first, 0x80_u8, window_size: 4096_u64,
+        content_size: first.size.to_u64),
+      sd_hand_frame(second, 0x84_u8, window_size: 4096_u64,
+        content_size: second.size.to_u64),
+    ])
+    assert_equal first + second, streaming_decode(good, input_chunk: 11,
+      output_size: 21), "per-frame FCS matched"
+    bad = join_frames([
+      sd_hand_frame(first, 0x80_u8, window_size: 4096_u64,
+        content_size: first.size.to_u64),
+      sd_hand_frame(second, 0x80_u8, window_size: 4096_u64,
+        content_size: (second.size + 1).to_u64),
+    ])
+    assert_raises(Zstd::CorruptionError) do
+      streaming_decode(bad, input_chunk: 11, output_size: 21)
+    end
+  end
+
+  it "does not require checksum or FCS equality for open-ended streams" do
+    payload = ("open ended verification payload " * 20).to_slice.dup
+    # Checksum flag set, declared FCS larger than flushed bytes, and
+    # no final block: end_input accepts, finish rejects (existing
+    # open-end contract, restated for issue #13).
+    open_frame = sd_hand_open_frame(payload, 0x84_u8,
+      content_size: (payload.size + 100).to_u64)
+    bytes, status = sd_decode_open(open_frame, output_size: 31)
+    assert_equal payload, bytes, "open frame bytes"
+    assert_equal Zstd::StreamingDecoder::Status::OpenEnded, status,
+      "open frame status"
+    decoder = Zstd::StreamingDecoder.new
+    sd_collect(decoder, open_frame, 64)
+    assert_raises(Zstd::CorruptionError) { decoder.finish(Bytes.new(64)) }
+    # The same bytes as a complete final frame (with valid checksum,
+    # wrong FCS) are rejected by end_input too.
+    complete_bad_fcs = sd_hand_frame(payload, 0x84_u8,
+      window_size: 4096_u64,
+      content_size: (payload.size + 100).to_u64)
+    assert_raises(Zstd::CorruptionError) { sd_decode_open(complete_bad_fcs) }
+    # StreamingEncoder open frame with checksum enabled ends open.
+    encoder_open = sd_encoder_open_frame([payload], checksum: true)
+    assert Zstd.frame_info(encoder_open).content_checksum?,
+      "encoder open fixture sets the checksum flag"
+    bytes2, status2 = sd_decode_open(encoder_open, output_size: 31)
+    assert_equal payload, bytes2, "encoder open frame bytes"
+    assert_equal Zstd::StreamingDecoder::Status::OpenEnded, status2,
+      "encoder open frame status"
+  end
+
+  it "emits StreamingEncoder incremental checksum matching one-shot digest" do
+    payloads = [
+      Bytes.empty,
+      bytes_of("a"),
+      ("encoder checksum payload " * 300).to_slice.dup,
+      random_bytes(10_000, 13003_u64),
+      Bytes.new(200_000) { |i| ((i * 13 + 5) % 256).to_u8 },
+      Bytes.new(300_000) { 0x5A_u8 },
+    ]
+    payloads.each_with_index do |data, index|
+      [1, 13, 4096, 70_000].each do |input_chunk|
+        frame = sd13_streaming_finish_frame(data, input_chunk)
+        assert Zstd.frame_info(frame).content_checksum?,
+          "encoder payload #{index} chunk #{input_chunk} flags checksum"
+        assert_equal sd13_low32(data),
+          sd13_le32(frame, frame.size - 4),
+          "encoder tail payload #{index} chunk #{input_chunk}"
+        assert_equal data, Zstd.decompress(frame),
+          "encoder roundtrip payload #{index} chunk #{input_chunk}"
+        assert_equal data, streaming_decode(frame, input_chunk: 17,
+          output_size: 19),
+          "decoder verifies encoder payload #{index} chunk #{input_chunk}"
+      end
+    end
+    no_checksum = Zstd.compress(bytes_of("no tail payload"),
+      checksum: false)
+    refute Zstd.frame_info(no_checksum).content_checksum?,
+      "one-shot no-checksum fixture"
+  end
+
+  it "resets StreamingEncoder checksum across reset frames" do
+    encoder = Zstd::StreamingEncoder.new(checksum: true)
+    first_data = ("encoder first frame data " * 100).to_slice.dup
+    second_data = bytes_of("encoder second frame")
+    first = sd13_encoder_finish(encoder, first_data)
+    assert_equal sd13_low32(first_data), sd13_le32(first, first.size - 4),
+      "first encoder frame tail"
+    encoder.reset
+    second = sd13_encoder_finish(encoder, second_data)
+    assert_equal second_data, Zstd.decompress(second),
+      "second encoder frame roundtrip"
+    assert_equal first_data + second_data,
+      streaming_decode(first + second, input_chunk: 3, output_size: 5),
+      "both encoder frames stream-decode"
+  end
+end
