@@ -446,10 +446,13 @@ module Zstd
       end
       hash_log = data.size <= 65_536 ? 16 : 17
       hash_shift = 64 - hash_log
-      chain_mask = (1 << hash_log) - 1
+      max_offset_u64 = effective_max_offset_for
+      max_offset = max_offset_u64 > Int32::MAX.to_u64 ? Int32::MAX : max_offset_u64.to_i32
+      ring_size = chain_ring_size(max_offset)
+      chain_mask = ring_size - 1
       key_mask = @key_mask
       match_start = @match_start
-      head_ptr, prev_ptr = match_buffers(hash_log)
+      head_ptr, prev_ptr = match_buffers(hash_log, ring_size)
       data_ptr = full.to_unsafe
       i = 0
       while i < bias
@@ -1025,7 +1028,20 @@ module Zstd
       tail > 0 ? dict[dict.size - tail, tail] : Bytes.empty
     end
 
-    private def match_buffers(hash_log : Int32) : {Pointer(Int32), Pointer(Int32)}
+    # Size the `prev` ring to the frame's effective window so no
+    # position within matching range aliases another position's link.
+    # `find_match` never follows a link at offset >= ring_size (see the
+    # offset limit there), so a power-of-two ring at least as large as
+    # the window is sufficient and keeps the table bounded.
+    private def chain_ring_size(max_offset : Int32) : Int32
+      size = 1
+      while size < max_offset
+        size <<= 1
+      end
+      size
+    end
+
+    private def match_buffers(hash_log : Int32, chain_size : Int32) : {Pointer(Int32), Pointer(Int32)}
       required = 1 << hash_log
       head = @match_head
       if head.nil? || head.size != required
@@ -1035,8 +1051,8 @@ module Zstd
         head.fill(0)
       end
       prev = @match_prev
-      if prev.nil? || prev.size != required
-        prev = Array(Int32).new(required, 0)
+      if prev.nil? || prev.size != chain_size
+        prev = Array(Int32).new(chain_size, 0)
         @match_prev = prev
       else
         prev.fill(0)
@@ -1123,6 +1139,11 @@ module Zstd
 
     INCOMPRESSIBLE_SAMPLES =  8192
     INCOMPRESSIBLE_STRIDE  = 16384
+    # Bound open-addressing displacement so adversarial keys that all
+    # hash to one slot cannot make the sample scan quadratic. Exceeding
+    # the cap conservatively abandons the fast-raw classification and
+    # falls back to the normal compression path.
+    INCOMPRESSIBLE_MAX_PROBES = 32
 
     # Cheap whole-input incompressibility check for large inputs: a
     # fixed-size sample must have near-maximal byte entropy and share no
@@ -1164,6 +1185,7 @@ module Zstd
         key = (ptr + i).as(UInt64*)[0]
         key |= 1_u64 if key == 0_u64
         slot = ((key &* 0x9E37_79B1_85EB_CA87_u64) >> 50).to_i32 & table_mask
+        probes = 0
         loop do
           existing = seen_ptr[slot]
           if existing == 0_u64
@@ -1171,6 +1193,8 @@ module Zstd
             break
           end
           return false if existing == key
+          probes += 1
+          return false if probes >= INCOMPRESSIBLE_MAX_PROBES
           slot = (slot + 1) & table_mask
         end
         i += step
@@ -1442,7 +1466,14 @@ module Zstd
       steps = 0
       pos_ptr = data + pos
       pos_best_byte = 0_u8
+      # `prev` is a ring sized to the window, so a slot for a candidate
+      # within range is never overwritten by a newer position. Links
+      # are therefore strictly older; once the offset leaves the window
+      # (or reaches the ring boundary when the window is an exact power
+      # of two) every older link is unusable, so stop early.
+      offset_limit = max_offset < chain_mask ? max_offset : chain_mask
       while candidate >= 0 && candidate < pos && steps < depth
+        break if pos &- candidate > offset_limit
         if candidate_viable?(data, candidate, pos, pos_key, max_offset, best_len, pos_best_byte, key_mask)
           len = extend_match(data, candidate, pos, match_start, max_len)
           if len > best_len
