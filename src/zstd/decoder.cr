@@ -87,6 +87,7 @@ module Zstd
 
       @[AlwaysInline]
       def read_bits_nz(count : Int32) : UInt32
+        return 0_u32 if count == 0
         cursor = @bits_remaining
         if count <= cursor
           start = cursor - count
@@ -1861,33 +1862,6 @@ module Zstd
         raise CorruptionError.new("repeat mode without previous #{kind} table")
       end
       previous
-    end
-
-    private def validate_table(table : FSE::DecodeTable, max_symbol : Int32,
-                               max_accuracy_log : Int32, kind : Symbol) : Nil
-      accuracy_log = table.accuracy_log
-      if accuracy_log < 0 || accuracy_log > max_accuracy_log
-        raise CorruptionError.new("invalid #{kind} FSE accuracy log #{accuracy_log}")
-      end
-      entries = table.entries
-      expected = 1 << accuracy_log
-      if entries.size != expected
-        raise CorruptionError.new("invalid #{kind} FSE table size")
-      end
-      entries.each do |entry|
-        if entry.symbol < 0 || entry.symbol > max_symbol
-          raise CorruptionError.new("invalid #{kind} FSE symbol #{entry.symbol}")
-        end
-        if entry.nb_bits < 0 || entry.nb_bits > accuracy_log
-          raise CorruptionError.new("invalid #{kind} FSE bit count")
-        end
-        if entry.baseline < 0 || entry.baseline >= expected
-          raise CorruptionError.new("invalid #{kind} FSE baseline")
-        end
-        if entry.baseline + (1 << entry.nb_bits) > expected
-          raise CorruptionError.new("invalid #{kind} FSE state range")
-        end
-      end
     end
 
     private def predefined_ll_table : FSE::DecodeTable
