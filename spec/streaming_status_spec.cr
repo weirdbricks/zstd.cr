@@ -52,7 +52,8 @@ describe "zstd streaming status model encoder transitions" do
     assert_equal(first.input_consumed, first.resume_input_offset, "resume equals consumed")
     assert_equal(first.input_consumed, first.bytes_consumed, "bytes_consumed alias")
     assert_equal(first.output_written, first.bytes_produced, "bytes_produced alias")
-    # While pending, feed consumes nothing and only drains.
+    # While the pending output still cannot drain, feed consumes
+    # nothing and only drains.
     second = encoder.feed(payload[first.input_consumed, 100], buffer)
     assert_equal(0, second.input_consumed, "no consumption while pending")
     assert_equal(0, second.resume_input_offset, "resume zero while draining")

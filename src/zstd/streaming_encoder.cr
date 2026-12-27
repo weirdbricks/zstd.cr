@@ -46,13 +46,17 @@ module Zstd
   # next_input = input[resume_at, input.size - resume_at] # Bytes.empty at EOF
   # ```
   #
-  # While `pending_output_size > 0` (i.e. the previous `feed` returned
-  # `NeedMoreOutput`), `feed` consumes no input at all: it only drains
-  # pending output into the new buffer and reports a consumed count of
-  # zero relative to the slice it was offered, so `next_input` must be
-  # re-offered unchanged until the pending output drains. `flush`,
-  # `finish`, and `close` never consume input, so their resume offset is
-  # always zero (see `Result#resume_input_offset`); their `Status` (plus
+  # While `pending_output_size > 0` at entry (i.e. the previous `feed`
+  # returned `NeedMoreOutput`), `feed` first drains pending output and
+  # consumes no input until that draining completes. If the new buffer
+  # still cannot hold all pending output, `feed` reports a consumed
+  # count of zero relative to the slice it was offered and `next_input`
+  # must be re-offered unchanged until the drain completes. If the
+  # pending output drains fully within the call, `feed` continues in
+  # the same call, consuming input (and possibly encoding and emitting
+  # new blocks) within the remaining output cap. `flush`, `finish`, and
+  # `close` never consume input, so their resume offset is always zero
+  # (see `Result#resume_input_offset`); their `Status` (plus
   # `pending_output_size`) tells the caller to call the same operation
   # again with a fresh buffer.
   #
@@ -85,9 +89,10 @@ module Zstd
   #   open-frame prefix for `StreamingDecoder`; a capped call that returns
   #   `NeedMoreOutput` has not finished delivering its flushed block yet.
   #   No `Last_Block = 1` block and no content checksum are ever written
-  #   by `close`; input still buffered at seal time is discarded. Use
-  #   `abandon` instead to cancel immediately, discarding buffered input
-  #   and any undrained pending output without emitting anything further.
+  #   by `close`; buffered input is flushed, never discarded (only
+  #   `abandon` discards it). Use `abandon` instead to cancel
+  #   immediately, discarding buffered input and any undrained pending
+  #   output without emitting anything further.
   #   `abandon` is not prefix-preserving: previously delivered bytes may
   #   end mid-header, mid-block, or mid-checksum and need not decode.
   #   If finalization has already started (a capped `finish` emitted the
@@ -147,8 +152,9 @@ module Zstd
       # The output reached its cap while encoded output is still pending
       # internally (`pending_output_size > 0`). Call the same operation
       # again with a fresh output buffer (and, for `feed`, the unconsumed
-      # input tail starting at `Result#resume_input_offset`; no input is
-      # consumed until the pending output has drained).
+      # input tail starting at `Result#resume_input_offset`). `feed`
+      # consumes no input until the pending output drains; if it drains
+      # within the call, input may be consumed later in that same call.
       NeedMoreOutput
       # `OutputFull` alias (the `StreamingDecoder::Status` name).
       # `OutputFull == NeedMoreOutput`.
@@ -182,8 +188,11 @@ module Zstd
       # How the call ended; see `Status`.
       getter status : Status
       # Bytes consumed from the input slice offered to this call. This is
-      # zero whenever output was pending at entry (the call only drained
-      # output) and for `flush`/`finish`/`close`, which take no input.
+      # zero whenever pending output remains undrained at return (the
+      # call only drained output) and for `flush`/`finish`/`close`, which
+      # take no input. If pending output present at entry drains fully
+      # during the call, `feed` then consumes input normally in the same
+      # call and reports it here.
       getter input_consumed : Int32
       # Bytes written into the output buffer supplied to this call; never
       # more than the call's output cap (the buffer's size, or the
@@ -247,8 +256,9 @@ module Zstd
 
     getter level : Int32
     getter? checksum : Bool
-    # Raw-content dictionary configured for this encoder, if any
-    # (copied at construction; never mutated, never emitted).
+    # Dictionary content bytes configured for this encoder, if any
+    # (raw content for formatted dictionaries; copied at construction;
+    # never mutated, never emitted).
     getter dictionary : Bytes?
     # Parsed form of `dictionary` (raw or formatted), or nil; see
     # `Encoder#parsed_dictionary` for the encoder policy.
@@ -272,14 +282,12 @@ module Zstd
     @sequences : Array(Sequence)
     @block_build_io : IO::Memory
 
-    HASH_LOG          = 16
-    HASH_SIZE         = 1 << HASH_LOG
-    WINDOW_SIZE       = 8 * 1024 * 1024
-    MAX_OFFSET        = WINDOW_SIZE
-    MAX_MATCH_LENGTH  = 131_074
-    WINDOW_DESCRIPTOR = 0x68_u8
-    IO_CHUNK_SIZE     =    8192
-    DEFAULT_IO_CHUNK  =   16384
+    HASH_LOG         = 16
+    HASH_SIZE        = 1 << HASH_LOG
+    WINDOW_SIZE      = 8 * 1024 * 1024
+    MAX_MATCH_LENGTH = 131_074
+    IO_CHUNK_SIZE    =    8192
+    DEFAULT_IO_CHUNK =   16384
     # Smallest window the RFC 8878 window descriptor can represent
     # (exponent 0, mantissa 0).
     MIN_WINDOW_SIZE = 1024_u64
@@ -372,12 +380,12 @@ module Zstd
     # match finder never emits offsets beyond the declared window:
     # its history is trimmed to the effective window size.
     #
-    # *dictionary* optionally seeds match history with raw bytes
-    # preceding the frame's input (copied at construction, never
-    # mutated or emitted; checksums/FCS cover input only). Only the
-    # last `window_size` bytes are usable. `reset` re-seeds it for
-    # the next frame; `close`/`abandon` clear the live history until
-    # `reset`.
+    # *dictionary* (raw or formatted) seeds match history with its
+    # content bytes preceding the frame's input (copied at
+    # construction, never mutated or emitted; checksums/FCS cover
+    # input only). Only the last `window_size` bytes are usable.
+    # `reset` re-seeds it for the next frame; `close`/`abandon` clear
+    # the live history until `reset`.
     def initialize(@level : Int32 = DEFAULT_LEVEL, @checksum : Bool = true,
                    window_size : UInt64? = nil, window_log : Int32? = nil,
                    dictionary : Bytes? = nil)
@@ -598,10 +606,12 @@ module Zstd
     end
 
     # Abandon any in-progress frame and start a fresh one with the same
-    # level/checksum options. Use after `finish` to reuse the encoder
-    # for multiple files/sessions; safe to call at any time. A
-    # configured dictionary re-seeds the match history for the new
-    # frame (the dictionary itself is retained for the encoder's life).
+    # level/checksum options and window configuration (`window_size`/
+    # `window_descriptor`, retained across reset). Use after `finish`
+    # to reuse the encoder for multiple files/sessions; safe to call at
+    # any time. A configured dictionary re-seeds the match history for
+    # the new frame (the dictionary itself is retained for the encoder's
+    # life).
     def reset : Nil
       @pending_input = IO::Memory.new
       @pending_output.clear
@@ -627,10 +637,12 @@ module Zstd
     # a `Result` reporting `input_consumed` and `output_written`. When
     # `needs_more_output?` is true the output cap filled; call `feed`
     # again with a fresh output buffer and the input tail starting at
-    # `result.resume_input_offset`. While output is pending the call
-    # consumes no input, so that tail must be re-offered unchanged until
-    # the drain completes (passing `Bytes.empty` to drain is equally
-    # correct). Once finalization has started (a capped `finish` emitted
+    # `result.resume_input_offset`. No input is consumed while pending
+    # output remains undrained; if the drain completes within this call,
+    # input is consumed later in the same call. An unconsumed tail must
+    # be re-offered unchanged until the drain completes (passing
+    # `Bytes.empty` to drain is equally correct). Once finalization has
+    # started (a capped `finish` emitted
     # the final block), `feed` raises `Error` without consuming input or
     # writing output; call `finish` to drain or `reset` to reuse.
     def feed(input : Bytes, output : Bytes) : Result

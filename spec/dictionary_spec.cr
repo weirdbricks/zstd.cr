@@ -1,11 +1,16 @@
 require "./spec_helper"
 
-# Raw-content dictionary specs (issue #23). Raw dictionaries are raw
-# history bytes preceding frame output: never emitted, checksummed,
-# counted in FCS/max_size, and only usable (per RFC 8878 section 5)
-# while decoded output has not surpassed the window. Formatted
-# dictionaries (nonzero dictionary id) remain issue #24 and still
-# raise UnsupportedError -- covered in decoder_spec.
+# Raw-content dictionary specs (issue #23), plus core coverage for
+# formatted dictionaries (issue #24; detailed formatted-dictionary
+# tests live in formatted_dictionary_spec.cr). Raw dictionaries are
+# raw history bytes preceding frame output: never emitted, never
+# counted in FCS/max_size/checksum, and only usable (per RFC 8878
+# section 5) while decoded output has not surpassed the window.
+# Formatted dictionaries are implemented: parsed into content,
+# entropy tables, repeat offsets, and dictionary ID; decoders seed
+# per-frame state from them and validate nonzero frame dictionary IDs
+# (no dictionary supplied -> UnsupportedError, supplied-but-wrong ->
+# CorruptionError).
 module DictionarySpecHelpers
   def dict_text : Bytes
     "The quick brown fox jumps over the lazy dog. ".to_slice.dup

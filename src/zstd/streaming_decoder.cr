@@ -25,7 +25,7 @@ module Zstd
   # result = decoder.feed(chunk, out)       # consume chunk, fill `out`
   # raise "bad" if result.status.output_full?
   # out = out[0, result.output_produced]
-  # result = decoder.finish(Bytes.new(64))  # nil at end-of-stream
+  # result = decoder.finish(Bytes.new(64))  # => Result (raises if truncated)
   # ```
   #
   # `feed` reports how many input bytes it consumed from the slice it was
@@ -68,9 +68,11 @@ module Zstd
   # raise the same errors as the complete-frame `Decoder`: reserved
   # descriptor bits, invalid magic, and reserved block type 3 raise
   # `CorruptionError` as soon as the offending field is complete;
-  # oversized window sizes raise `LimitError` and a nonzero
-  # dictionary id without the matching formatted dictionary raises
-  # `CorruptionError` when the frame header completes.
+  # oversized window sizes raise `LimitError`, and a nonzero
+  # dictionary id raises when the frame header completes:
+  # `UnsupportedError` when no dictionary was supplied, or
+  # `CorruptionError` when the supplied dictionary is raw or is a
+  # formatted dictionary with a different id.
   #
   # Memory is bounded: at most one compressed block payload (<= 128 KiB),
   # one decoded block of pending output (<= 128 KiB), the caller-supplied
@@ -127,8 +129,10 @@ module Zstd
   # initial Huffman/FSE state, and their repeat offsets seed the
   # repeat slots, re-initialized at every frame boundary. A frame
   # declaring a nonzero dictionary id requires a formatted
-  # dictionary with that id (else `CorruptionError`); absent/zero
-  # frame ids accept any supplied dictionary.
+  # dictionary with that id: no supplied dictionary raises
+  # `UnsupportedError`, while a supplied raw or wrong-id formatted
+  # dictionary raises `CorruptionError`; absent/zero frame ids
+  # accept any supplied dictionary.
   #
   # Checksum and frame-content-size verification (issue #13): when a
   # frame's header sets the checksum flag, a fresh `XXH64::State` is
@@ -925,8 +929,9 @@ module Zstd
     getter max_size : Int32?
     getter max_window_size : UInt64
     getter? verify_checksum : Bool
-    # Raw-content dictionary configured for this decoder, if any
-    # (copied at construction; the caller's slice is never mutated).
+    # Dictionary content bytes configured for this decoder, if any
+    # (raw content for formatted dictionaries; copied at construction;
+    # the caller's slice is never mutated).
     # Dictionary bytes are history preceding every frame's output and
     # are re-seeded at each frame boundary; they are not emitted,
     # counted in output sizes, checksummed, or counted against
@@ -980,8 +985,8 @@ module Zstd
     #   exceeding it raises `LimitError`.
     # * `verify_checksum` -- when true (default), the frame content
     #   checksum (low 32 bits of XXH64) is verified at frame end.
-    # * `dictionary` -- optional raw-content dictionary seeding match
-    #   history before every frame (see class docs).
+    # * `dictionary` -- optional raw or formatted dictionary seeding
+    #   match history before every frame (see class docs).
     def initialize(@max_size : Int32? = nil,
                    @max_window_size : UInt64 = DEFAULT_MAX_WINDOW_SIZE,
                    @verify_checksum : Bool = true,
@@ -1088,9 +1093,11 @@ module Zstd
 
     # Declared window size of the frame currently being decoded, or 0
     # when no standard frame is in progress. The retained history
-    # (`history_size`) is bounded by this value (plus at most one
-    # in-progress block transiently). For single-segment frames this
-    # equals the frame content size.
+    # (`history_size`) never exceeds this value; the current block's
+    # not-yet-complete output is buffered separately and appended to
+    # the circular history ring (with eviction) when the block
+    # completes. For single-segment frames this equals the frame
+    # content size.
     def current_window_size : UInt64
       frame = @frame
       return 0_u64 unless frame

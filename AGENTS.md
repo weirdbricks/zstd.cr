@@ -115,8 +115,10 @@ Hard constraints:
   else `ArgumentError` before anything is consumed/written; bytes past
   the cap are untouched). A call writes only a prefix of the
   unlimited-cap stream (verified byte-identical at caps 1 and 16,383 over
-  large incompressible input, no duplication/drop); while
-  `pending_output_size > 0`, `feed` consumes 0 input and only drains.
+  large incompressible input, no duplication/drop); while pending
+  output remains undrained, `feed` consumes no input, drains first,
+  and (if the drain completes in that call) consumes input later in
+  the same call.
   Resume cursor is `Result#resume_input_offset` (always ==
   `input_consumed` for `feed`; always 0 for `flush`/`finish`/`close`/
   `abandon`): re-offer `input[resume_input_offset, ...]` until drained.
@@ -355,8 +357,10 @@ Formatting is enforced separately with `just format-check`.
   unlimited-cap stream (verified identical at caps 1 and 16,383 over
   large incompressible input). Resume cursor is
   `Result#resume_input_offset` (== `input_consumed` for `feed`, 0 for
-  `flush`/`finish`/`close`/`abandon`); while `pending_output_size > 0`,
-  `feed` consumes no input and only drains. Per-frame state --
+  `flush`/`finish`/`close`/`abandon`); `feed` drains pending output
+  first and consumes no input until the drain completes (if it
+  completes within the call, input is consumed later in the same
+  call). Per-frame state --
   history (persistent circular ring logically trimmed to the declared
   window after each block), repeat
   offsets, previous-block FSE tables, incremental XXH64 -- persists
@@ -438,8 +442,9 @@ Formatting is enforced separately with `just format-check`.
   Huffman tree, offsets/match-length/literals FSE tables, three repeat
   offsets, content); decoders seed Huffman/FSE tables and repeat offsets
   per frame and validate frame dictionary IDs (absent/zero accepts any
-  dictionary; nonzero requires matching formatted ID else
-  `CorruptionError`; missing dictionary `UnsupportedError`). Encoders
+  dictionary; nonzero requires a matching formatted ID, with a
+  supplied-but-wrong dictionary raising `CorruptionError` and no
+  supplied dictionary raising `UnsupportedError`). Encoders
   accept raw/formatted dicts, seed content/repeats, and emit formatted
   dictionary IDs but do not reuse dictionary entropy tables. Decoders may
   address the whole dictionary while decoded output <= window, then only
