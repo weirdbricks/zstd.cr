@@ -282,6 +282,30 @@ module ZstdEncoderSpecHelpers
      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7,
      8, 9, 10, 11, 12, 13, 14, 15, 16][symbol]
   end
+
+  # Payload whose fused-fast-path literal-length distribution follows the
+  # predefined literals-length table closely enough that the cheapest
+  # table choice is the predefined one (rather than a custom table).
+  def zstd_fused_predefined_payload : Bytes
+    state = 0x1234_5678_9ABC_DEF0_u64
+    next_byte = -> do
+      state = state &* 6364136223846793005_u64 &+ 1442695040888963407_u64
+      (state >> 56).to_u8
+    end
+    counts = [4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1,
+              2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
+              -1, -1, -1, -1]
+    gaps = [] of Int32
+    counts.each_with_index { |count, symbol| (count == -1 ? 1 : count).times { gaps << symbol } }
+    seed = Bytes.new(4096) { next_byte.call }
+    io = IO::Memory.new
+    io.write(seed)
+    50.times do |i|
+      gaps[i % gaps.size].times { io.write_byte(next_byte.call) }
+      io.write(seed[0, 1300])
+    end
+    io.to_slice.dup
+  end
 end
 
 class Minitest::Spec
@@ -716,6 +740,19 @@ describe "Zstd::Encoder custom FSE sequence tables" do
     compressed = Zstd::Encoder.new(3, true).compress(data)
     assert_equal data, Zstd.decompress(compressed), "single-symbol roundtrip"
     assert_equal data, zstd_cli_decompress(compressed), "single-symbol CLI" if zstd_cli
+  end
+
+  it "selects predefined LL tables through the fused fast path" do
+    data = zstd_fused_predefined_payload
+    [1, 3].each do |level|
+      compressed = Zstd::Encoder.new(level, true).compress(data)
+      modes = zstd_sequence_modes(compressed)
+      refute modes.empty?, "level=#{level} modes present"
+      assert_equal 0_u8, modes.first[:ll],
+        "level=#{level} fused path selects predefined LL table: #{modes.inspect}"
+      assert_equal data, Zstd.decompress(compressed), "level=#{level} roundtrip"
+      assert_equal data, zstd_cli_decompress(compressed), "level=#{level} CLI" if zstd_cli
+    end
   end
 
   it "emits repeat sequence table mode for later blocks" do

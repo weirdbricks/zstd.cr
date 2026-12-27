@@ -2245,6 +2245,36 @@ describe "zstd streaming encoder custom FSE sequence tables" do
     assert_equal data, zstd_cli_decompress(frame_bytes), "CLI roundtrip" if zstd_cli
   end
 
+  it "emits predefined LL tables for predefined-favoring distributions" do
+    state = 0x1234_5678_9ABC_DEF0_u64
+    next_byte = -> do
+      state = state &* 6364136223846793005_u64 &+ 1442695040888963407_u64
+      (state >> 56).to_u8
+    end
+    counts = [4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1,
+              2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
+              -1, -1, -1, -1]
+    gaps = [] of Int32
+    counts.each_with_index { |count, symbol| (count == -1 ? 1 : count).times { gaps << symbol } }
+    seed = Bytes.new(4096) { next_byte.call }
+    io = IO::Memory.new
+    io.write(seed)
+    50.times do |i|
+      gaps[i % gaps.size].times { io.write_byte(next_byte.call) }
+      io.write(seed[0, 1300])
+    end
+    data = io.to_slice.dup
+    frame_bytes = streaming_compress(data, input_chunk: 4096)
+    modes = zstd_streaming_sequence_modes(frame_bytes)
+    refute modes.empty?, "streaming modes present"
+    assert_equal 0_u8, modes.first[:ll],
+      "streaming encoder selects predefined LL table: #{modes.inspect}"
+    assert_equal data, Zstd.decompress(frame_bytes), "streaming predefined roundtrip"
+    assert_equal data, streaming_decode_complete(frame_bytes, 333, 257),
+      "streaming decoder predefined roundtrip"
+    assert_equal data, zstd_cli_decompress(frame_bytes), "streaming predefined CLI" if zstd_cli
+  end
+
   it "roundtrips single-symbol sequence distributions" do
     data = ("abcdefgh" * 20_000).to_slice.dup
     frame_bytes = streaming_compress(data, input_chunk: 4096)
