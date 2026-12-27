@@ -945,7 +945,7 @@ FSE sequences, and frames concatenated with skippable frames).
 Run the CLI interoperability specs with:
 
 ```sh
-scripts/interop.sh
+scripts/interop.cr
 ```
 
 The script runs `crystal spec spec/interop_spec.cr`. If the `zstd` CLI is not
@@ -972,7 +972,8 @@ just lint          # ameba
 just format-check  # crystal tool format --check src spec bench
 just format        # crystal tool format src spec bench
 just bench         # crystal run bench/bench.cr --release
-scripts/interop.sh
+just bench-compare # crystal run bench/compare.cr --release (vs stock zstd CLI)
+just interop       # ./scripts/interop.cr (runs spec/interop_spec.cr)
 ```
 
 Enable the tracked pre-commit hook with:
@@ -982,8 +983,10 @@ git config core.hooksPath .githooks
 ```
 
 The hook checks for credential-shaped strings in staged lines, runs ameba, and
-typechecks the library plus every spec file and `bench/bench.cr` with
-`--warnings all --error-on-warnings`.
+typechecks the library plus every spec file, `bench/bench.cr`,
+`bench/compare.cr`, and `scripts/interop.cr` with
+`--warnings all --error-on-warnings`. All repo tooling (interop runner,
+benchmark comparison, pre-commit hook) is written in Crystal.
 
 ## Testing
 

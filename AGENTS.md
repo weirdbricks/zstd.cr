@@ -185,7 +185,7 @@ Hard constraints:
   level range, `version`, `SUPPORTS_*`); `spec/libzstd_compat_spec.cr`
   the `LibZstd` adapter specs (see that bullet above).
 - `bench/bench.cr` release benchmark (stdlib only, no minitest).
-- `scripts/interop.sh` runs the CLI interoperability specs
+- `scripts/interop.cr` runs the CLI interoperability specs
   (`crystal spec spec/interop_spec.cr`, warning + skips without the
   `zstd` CLI). Differential streaming verification beyond that lives
   in `spec/streaming_differential_spec.cr` (see above) -- CLI specs
@@ -202,7 +202,8 @@ just lint            # ameba
 just format          # crystal tool format src spec bench
 just format-check    # crystal tool format --check src spec bench
 just bench           # crystal run bench/bench.cr --release
-scripts/interop.sh   # crystal spec spec/interop_spec.cr
+just bench-compare   # crystal run bench/compare.cr --release (vs stock zstd CLI)
+just interop         # ./scripts/interop.cr (runs spec/interop_spec.cr)
 ```
 
 `crystal spec` also works directly. CI installs the `zstd` CLI on Alpine so

@@ -11,6 +11,16 @@ release workflow generates its GitHub release notes automatically from
 commits (`gh release create --generate-notes`); this file is the curated
 human-readable record and is not read by the workflow.
 
+## [Unreleased]
+
+### Added
+
+- Crystal tooling: `bench/compare.cr` benchmarks zstd.cr against the
+  stock `zstd` CLI (sizes, ratios, compress/decompress timings),
+  `scripts/interop.cr` replaces the shell interop runner, and
+  `.githooks/pre-commit` is now a stdlib-only Crystal script; no
+  bash/python helper scripts remain.
+
 ## [0.1.1] - 2026-12-27
 
 Adds a unified streaming status/result model and exhaustive

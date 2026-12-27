@@ -31,4 +31,10 @@ format-check:
 bench:
     crystal run bench/bench.cr --release
 
+bench-compare:
+    crystal run bench/compare.cr --release
+
+interop:
+    ./scripts/interop.cr
+
 ci: deps test lint format-check
