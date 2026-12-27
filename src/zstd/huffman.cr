@@ -1,6 +1,10 @@
 module Zstd::Huffman
   MAX_BITS = 11
 
+  def self.valid_entry_bits?(nb_bits : Int32, max_bits : Int32) : Bool
+    nb_bits > 0 && nb_bits <= max_bits
+  end
+
   struct DecodeEntry
     getter symbol : UInt8
     getter nb_bits : Int32
@@ -10,33 +14,119 @@ module Zstd::Huffman
   end
 
   class DecodeTable
+    LITTLE_ENDIAN = BitReader::LITTLE_ENDIAN
+
     getter max_bits : Int32
     getter entries : Array(DecodeEntry)
 
+    @packed : Array(UInt32)
+
     def initialize(@max_bits, @entries)
+      packed = Array(UInt32).new(@entries.size) do |i|
+        entry = @entries[i]
+        (entry.nb_bits.to_u32 << 8) | entry.symbol.to_u32
+      end
+      @packed = packed
     end
 
     def decode_stream(data : Bytes, expected_size : Int32) : Bytes
       raise CorruptionError.new("negative Huffman output size") if expected_size < 0
-      reader = BitReader.new(data)
       result = Bytes.new(expected_size)
-      entries = @entries
-      result_ptr = result.to_unsafe
+      decode_stream_into(data, result.to_unsafe, 0, expected_size)
+      result
+    end
+
+    def decode_stream_into(data : Bytes, dest : Pointer(UInt8), out_offset : Int32,
+                           expected_size : Int32) : Nil
+      raise CorruptionError.new("negative Huffman output size") if expected_size < 0
+      raise CorruptionError.new("empty bitstream") if data.empty?
+      data_size = data.size
+      last = data[data_size - 1]
+      raise CorruptionError.new("bitstream end marker missing") if last == 0_u8
+      cursor = (data_size - 1) * 8 + (last.bit_length - 1)
+      ptr = data.to_unsafe
+      packed_ptr = @packed.to_unsafe
       max_bits = @max_bits
+      mask = (1_u32 << max_bits) - 1_u32
+      overread = false
       i = 0
       while i < expected_size
-        index = reader.peek_bits_fast(max_bits).to_i32
-        raise CorruptionError.new("invalid Huffman table lookup") if index < 0 || index >= entries.size
-        entry = entries[index]
-        if entry.nb_bits <= 0 || entry.nb_bits > max_bits
-          raise CorruptionError.new("invalid Huffman table entry")
+        start = cursor - max_bits
+        if LITTLE_ENDIAN && start >= 0
+          byte_index = start >> 3
+          if byte_index + 8 <= data_size
+            word = (ptr + byte_index).as(UInt64*)[0]
+            index = ((word >> (start & 7)) & mask).to_u32
+            entry = packed_ptr[index]
+            nb_bits = (entry >> 8).to_i32
+            raise CorruptionError.new("invalid Huffman table entry") unless Zstd::Huffman.valid_entry_bits?(nb_bits, max_bits)
+            dest[out_offset + i] = (entry & 0xFF_u32).to_u8
+            cursor -= nb_bits
+            if cursor < 0
+              overread = true
+              cursor = 0
+            end
+            i += 1
+            next
+          end
         end
-        result_ptr[i] = entry.symbol
-        reader.skip_bits_fast(entry.nb_bits)
+        symbol, _, cursor, overread = decode_slow_step(ptr, data_size, cursor,
+          max_bits, mask, packed_ptr, overread)
+        dest[out_offset + i] = symbol
         i += 1
       end
-      raise CorruptionError.new("corrupt Huffman bitstream") unless reader.exhausted?
-      result
+      if cursor != 0 || overread
+        raise CorruptionError.new("corrupt Huffman bitstream")
+      end
+      nil
+    end
+
+    @[AlwaysInline]
+    private def decode_slow_step(ptr : Pointer(UInt8), data_size : Int32, cursor : Int32,
+                                 max_bits : Int32, mask : UInt32,
+                                 packed_ptr : Pointer(UInt32),
+                                 overread : Bool) : {UInt8, Int32, Int32, Bool}
+      index = peek_index_slow(ptr, data_size, cursor, max_bits, mask)
+      entry = packed_ptr[index]
+      nb_bits = (entry >> 8).to_i32
+      raise CorruptionError.new("invalid Huffman table entry") unless Zstd::Huffman.valid_entry_bits?(nb_bits, max_bits)
+      symbol = (entry & 0xFF_u32).to_u8
+      if nb_bits > cursor
+        overread = true
+        cursor = 0
+      else
+        cursor -= nb_bits
+      end
+      {symbol, nb_bits, cursor, overread}
+    end
+
+    @[AlwaysInline]
+    private def peek_index_slow(ptr : Pointer(UInt8), data_size : Int32, cursor : Int32,
+                                max_bits : Int32, mask : UInt32) : UInt32
+      if cursor >= max_bits
+        start = cursor - max_bits
+        byte_index = start >> 3
+        bit_offset = start & 7
+        word = 0_u64
+        k = 0
+        while k < 3 && byte_index + k < data_size
+          word |= ptr[byte_index + k].to_u64 << (8 * k)
+          k += 1
+        end
+        ((word >> bit_offset) & mask).to_u32
+      else
+        raw = 0_u64
+        if cursor > 0
+          bytes = (cursor + 7) >> 3
+          k = 0
+          while k < bytes && k < data_size
+            raw |= ptr[k].to_u64 << (8 * k)
+            k += 1
+          end
+          raw &= (1_u64 << cursor) - 1_u64
+        end
+        (raw << (max_bits - cursor)).to_u32
+      end
     end
   end
 
@@ -53,7 +143,7 @@ module Zstd::Huffman
     private def initialize(@max_bits, @lengths, @codes, @weights, @last_symbol, @tree_description_bytes, @fse_tree)
     end
 
-    def self.build(data : Bytes) : EncodeTable?
+    def self.build(data : Bytes, best_size : Int32? = nil) : EncodeTable?
       return if data.empty?
       freqs = Array(Int32).new(256, 0)
       data_ptr = data.to_unsafe
@@ -72,16 +162,63 @@ module Zstd::Huffman
         nonzero += 1
       end
       return if nonzero < 2
+      if limit = best_size
+        return if exceeds_size_limit_before_lengths?(freqs, last_symbol, size, limit)
+      end
       lengths = limited_lengths(freqs, last_symbol, MAX_BITS)
       lengths = lengths_with_uniform_perturbation(lengths, last_symbol)
       return unless lengths
       max_bits = lengths.max
-      return if max_bits <= 0 || max_bits > MAX_BITS
+      return unless Zstd::Huffman.valid_entry_bits?(max_bits, MAX_BITS)
+      if limit = best_size
+        return if exceeds_size_limit_after_lengths?(freqs, last_symbol, lengths, size, limit)
+      end
       weights = weights_for_lengths(lengths, max_bits)
       codes = assign_codes(weights, max_bits)
       tree, fse_tree = build_tree_description(weights, last_symbol)
       return unless tree
       new(max_bits, lengths, codes, weights, last_symbol, tree, fse_tree)
+    end
+
+    private def self.literal_section_overhead(size : Int32) : Int32
+      size <= 1023 ? 4 : 11
+    end
+
+    private def self.exceeds_size_limit_before_lengths?(freqs : Array(Int32),
+                                                        last_symbol : Int32, size : Int32,
+                                                        limit : Int32) : Bool
+      freqs_ptr = freqs.to_unsafe
+      total = size.to_f64
+      entropy_bits = 0.0
+      sym = 0
+      while sym < 256
+        f = freqs_ptr[sym]
+        if f > 0
+          entropy_bits -= f.to_f64 * Math.log2(f.to_f64 / total)
+        end
+        sym += 1
+      end
+      threshold_bits = (limit - literal_section_overhead(size)).to_f64 * 8.0
+      return true if entropy_bits >= threshold_bits + 1.0
+      return true if threshold_bits <= 0.0
+      unlimited_huffman_cost(freqs, last_symbol) >= threshold_bits.to_i64
+    end
+
+    private def self.exceeds_size_limit_after_lengths?(freqs : Array(Int32),
+                                                       last_symbol : Int32,
+                                                       lengths : Array(Int32),
+                                                       size : Int32, limit : Int32) : Bool
+      freqs_ptr = freqs.to_unsafe
+      lengths_ptr = lengths.to_unsafe
+      total_bits = 0_i64
+      sym = 0
+      while sym <= last_symbol
+        freq = freqs_ptr[sym]
+        total_bits += freq.to_i64 * lengths_ptr[sym] if freq > 0
+        sym += 1
+      end
+      stream_min = ((total_bits + 7) >> 3).to_i32
+      stream_min + literal_section_overhead(size) >= limit
     end
 
     # A listed-weight sequence with a single distinct value cannot be
@@ -116,6 +253,49 @@ module Zstd::Huffman
         i -= 1
       end
       writer.finish
+    end
+
+    private def self.unlimited_huffman_cost(freqs : Array(Int32), last_symbol : Int32) : Int64
+      leaves = Array(Int64).new
+      i = 0
+      while i <= last_symbol
+        freq = freqs[i]
+        leaves << freq.to_i64 if freq > 0
+        i += 1
+      end
+      return 0_i64 if leaves.size < 2
+      leaves.sort!
+      n = leaves.size
+      internal = Array(Int64).new(n - 1, 0_i64)
+      li = 0
+      pi = 0
+      internal_count = 0
+      cost = 0_i64
+      (n - 1).times do
+        a = if li < n && (pi >= internal_count || leaves[li] <= internal[pi])
+              value = leaves[li]
+              li += 1
+              value
+            else
+              value = internal[pi]
+              pi += 1
+              value
+            end
+        b = if li < n && (pi >= internal_count || leaves[li] <= internal[pi])
+              value = leaves[li]
+              li += 1
+              value
+            else
+              value = internal[pi]
+              pi += 1
+              value
+            end
+        merged = a + b
+        internal[internal_count] = merged
+        internal_count += 1
+        cost += merged
+      end
+      cost
     end
 
     private def self.limited_lengths(freqs : Array(Int32), last_symbol : Int32,

@@ -114,17 +114,19 @@ module Zstd
       byte_index = start >> 3
       bit_offset = start & 7
       mask = (1_u64 << count) - 1_u64
-      if byte_index + 8 <= @data.size
-        ptr = @data.to_unsafe + byte_index
-        word = if LITTLE_ENDIAN
-                 ptr.as(UInt64*)[0]
-               else
-                 ptr[0].to_u64 | (ptr[1].to_u64 << 8) | (ptr[2].to_u64 << 16) |
-                   (ptr[3].to_u64 << 24) | (ptr[4].to_u64 << 32) |
-                   (ptr[5].to_u64 << 40) | (ptr[6].to_u64 << 48) |
-                   (ptr[7].to_u64 << 56)
-               end
-        return ((word >> bit_offset) & mask).to_u32
+      size = @data.size
+      if LITTLE_ENDIAN
+        ptr = @data.to_unsafe
+        if byte_index + 8 <= size
+          word = (ptr + byte_index).as(UInt64*)[0]
+          return ((word >> bit_offset) & mask).to_u32
+        elsif size >= 8
+          word = (ptr + size - 8).as(UInt64*)[0]
+          shift = ((byte_index - (size - 8)) << 3) + bit_offset
+          if shift < 64
+            return ((word >> shift) & mask).to_u32
+          end
+        end
       end
       needed = bit_offset + count
       bytes_needed = (needed + 7) >> 3
@@ -132,7 +134,7 @@ module Zstd
       i = 0
       while i < bytes_needed
         idx = byte_index + i
-        if idx < @data.size
+        if idx < size
           word |= @data[idx].to_u64 << (8 * i)
         end
         i += 1

@@ -1063,17 +1063,21 @@ module Zstd
       head = Array(Int32).new(HASH_SIZE, -1)
       prev = Array(Int32).new(len, -1)
       depth = chain_depth
+      data_ptr = combined.to_unsafe
+      data_size = combined.size
+      head_ptr = head.to_unsafe
+      prev_ptr = prev.to_unsafe
 
       i = 0
       while i < history_size
-        insert_position(combined, i, head, prev)
+        insert_position(data_ptr, data_size, i, head_ptr, prev_ptr)
         i += 1
       end
 
       anchor = history_size
       pos = history_size
-      while pos + 2 < len
-        candidate, match_len = find_match(combined, pos, head, prev, depth)
+      while pos + 2 < data_size
+        candidate, match_len = find_match(data_ptr, data_size, pos, head_ptr, prev_ptr, depth)
         if candidate >= 0 && match_len >= 3
           lit_len = pos - anchor
           literals.write(combined[anchor, lit_len]) if lit_len > 0
@@ -1081,13 +1085,13 @@ module Zstd
           insert_end = pos + match_len
           j = pos
           while j < insert_end
-            insert_position(combined, j, head, prev)
+            insert_position(data_ptr, data_size, j, head_ptr, prev_ptr)
             j += 1
           end
           pos = insert_end
           anchor = pos
         else
-          insert_position(combined, pos, head, prev)
+          insert_position(data_ptr, data_size, pos, head_ptr, prev_ptr)
           pos += 1
         end
       end
@@ -1152,22 +1156,23 @@ module Zstd
       end
     end
 
-    private def insert_position(data : Bytes, pos : Int32,
-                                head : Array(Int32), prev : Array(Int32)) : Nil
-      return if pos + 2 >= data.size
+    private def insert_position(data : Pointer(UInt8), size : Int32, pos : Int32,
+                                head : Pointer(Int32), prev : Pointer(Int32)) : Nil
+      return if pos + 2 >= size
 
       h = hash3(data, pos)
       prev[pos] = head[h]
       head[h] = pos
     end
 
-    private def find_match(data : Bytes, pos : Int32, head : Array(Int32),
-                           prev : Array(Int32), depth : Int32) : {Int32, Int32}
+    private def find_match(data : Pointer(UInt8), size : Int32, pos : Int32,
+                           head : Pointer(Int32), prev : Pointer(Int32),
+                           depth : Int32) : {Int32, Int32}
       h = hash3(data, pos)
       candidate = head[h]
       best_pos = -1
       best_len = 2
-      max_len = Math.min(data.size - pos, MAX_MATCH_LENGTH)
+      max_len = Math.min(size - pos, MAX_MATCH_LENGTH)
       steps = 0
       while candidate >= 0 && steps < depth
         offset = pos - candidate
@@ -1175,10 +1180,7 @@ module Zstd
           if data[candidate] == data[pos] &&
              data[candidate + 1] == data[pos + 1] &&
              data[candidate + 2] == data[pos + 2]
-            len = 3
-            while len < max_len && data[candidate + len] == data[pos + len]
-              len += 1
-            end
+            len = extend_match(data, candidate, pos, max_len)
             if len > best_len
               best_len = len
               best_pos = candidate
@@ -1192,7 +1194,24 @@ module Zstd
       {best_pos, best_len}
     end
 
-    private def hash3(data : Bytes, pos : Int32) : Int32
+    @[AlwaysInline]
+    private def extend_match(data : Pointer(UInt8), candidate : Int32, pos : Int32,
+                             max_len : Int32) : Int32
+      len = 3
+      while len + 8 <= max_len
+        if (data + candidate + len).as(UInt64*)[0] == (data + pos + len).as(UInt64*)[0]
+          len += 8
+        else
+          break
+        end
+      end
+      while len < max_len && data[candidate + len] == data[pos + len]
+        len += 1
+      end
+      len
+    end
+
+    private def hash3(data : Pointer(UInt8), pos : Int32) : Int32
       key = data[pos].to_u32 | (data[pos + 1].to_u32 << 8) | (data[pos + 2].to_u32 << 16)
       ((key &* 0x9E3779B1_u32) >> (32 - HASH_LOG)).to_i32
     end
@@ -1321,7 +1340,7 @@ module Zstd
       if rle = rle_literals_section(literals)
         best = rle if rle.size < best.size
       end
-      if huffman = huffman_literals_section(literals)
+      if huffman = huffman_literals_section(literals, best.size)
         best = huffman if huffman.size < best.size
       end
       io.write(best)
@@ -1368,8 +1387,8 @@ module Zstd
       end
     end
 
-    private def huffman_literals_section(literals : Bytes) : Bytes?
-      table = Huffman::EncodeTable.build(literals)
+    private def huffman_literals_section(literals : Bytes, best_size : Int32) : Bytes?
+      table = Huffman::EncodeTable.build(literals, best_size)
       return unless table
 
       tree = table.tree_description
@@ -1377,7 +1396,7 @@ module Zstd
       if regen <= 1023
         stream = table.encode_stream(literals)
         comp = tree.size + stream.size
-        return if comp > 1023
+        return if comp > 1023 || 3 + comp >= best_size
 
         value = 2_u32 | (regen.to_u32 << 4) | (comp.to_u32 << 14)
         io = IO::Memory.new
@@ -1398,11 +1417,13 @@ module Zstd
 
         comp = tree.size + 6 + streams.sum(&.size)
         if regen <= 16383 && comp <= 16383
+          return if 4 + comp >= best_size
           value = 2_u32 | (2_u32 << 2) | (regen.to_u32 << 4) | (comp.to_u32 << 18)
           io = IO::Memory.new
           write_u32_le_value(io, value)
           write_four_stream_literals(io, tree, streams)
         elsif regen <= 262143 && comp <= 262143
+          return if 5 + comp >= best_size
           value = 2_u64 | (3_u64 << 2) | (regen.to_u64 << 4) | (comp.to_u64 << 22)
           io = IO::Memory.new
           write_u32_le_value(io, (value & 0xFFFF_FFFF_u64).to_u32)

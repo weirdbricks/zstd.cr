@@ -25,6 +25,68 @@ module Zstd
                4, 4, 5, 7, 8, 9, 10, 11,
                12, 13, 14, 15, 16]
 
+    private struct SequenceBitReader
+      getter bits_remaining : Int32
+      getter? overread : Bool
+
+      @buffer : Bytes
+      @data_size : Int32
+
+      def initialize(bitstream : Bytes)
+        raise CorruptionError.new("empty bitstream") if bitstream.empty?
+        last = bitstream[bitstream.size - 1]
+        raise CorruptionError.new("bitstream end marker missing") if last == 0_u8
+        @bits_remaining = (bitstream.size - 1) * 8 + (last.bit_length - 1)
+        @data_size = bitstream.size
+        padded = Bytes.new(bitstream.size + 8)
+        padded[0, bitstream.size].copy_from(bitstream)
+        @buffer = padded
+        @overread = false
+      end
+
+      @[AlwaysInline]
+      def read_bits_fast(count : Int32) : UInt32
+        return 0_u32 if count == 0
+        cursor = @bits_remaining
+        ptr = @buffer.to_unsafe
+        if count <= cursor
+          start = cursor - count
+          word = (ptr + (start >> 3)).as(UInt64*)[0]
+          value = ((word >> (start & 7)) & ((1_u64 << count) - 1_u64)).to_u32
+          @bits_remaining = cursor - count
+          value
+        else
+          available = cursor
+          raw = 0_u64
+          if available > 0
+            bytes = (available + 7) >> 3
+            k = 0
+            while k < bytes && k < @data_size
+              raw |= ptr[k].to_u64 << (8 * k)
+              k += 1
+            end
+            raw &= (1_u64 << available) - 1_u64
+          end
+          value = (raw << (count - available)).to_u32
+          @overread = true
+          @bits_remaining = 0
+          value
+        end
+      end
+
+      @[AlwaysInline]
+      def read_initial_states(ll_log : Int32, of_log : Int32,
+                              ml_log : Int32) : {Int32, Int32, Int32}
+        ll_state = read_bits_fast(ll_log).to_i32
+        raise CorruptionError.new("sequence bitstream overread") if overread?
+        of_state = read_bits_fast(of_log).to_i32
+        raise CorruptionError.new("sequence bitstream overread") if overread?
+        ml_state = read_bits_fast(ml_log).to_i32
+        raise CorruptionError.new("sequence bitstream overread") if overread?
+        {ll_state, of_state, ml_state}
+      end
+    end
+
     class FrameState
       getter dictionary : Bytes?
       getter block_max : UInt64
@@ -54,7 +116,7 @@ module Zstd
           reserve = fcs > 1_048_576_u64 ? 1_048_576 : fcs.to_i32
           initial += reserve
         end
-        @buffer = Bytes.new(initial)
+        @buffer = Bytes.new(initial + 8)
         @buffer[0, @seed_size].copy_from(seed) if @seed_size > 0
         @size = @seed_size
         @dictionary = dictionary ? dictionary.dup : nil
@@ -145,7 +207,7 @@ module Zstd
 
       @[AlwaysInline]
       private def ensure_capacity(additional : Int32) : Nil
-        needed = @size + additional
+        needed = @size + additional + 8
         return if needed <= @buffer.size
         new_size = @buffer.size
         new_size = 256 if new_size == 0
@@ -184,7 +246,14 @@ module Zstd
         if offset <= @size
           dest = @size
           src = dest - offset
-          if length <= 32
+          if offset >= 8
+            buf = @buffer.to_unsafe
+            i = 0
+            while i < length
+              (buf + dest + i).as(UInt64*)[0] = (buf + src + i).as(UInt64*)[0]
+              i += 8
+            end
+          elsif length <= 32
             copy_short_match(dest, src, offset, length)
           elsif offset >= length
             @buffer[dest, length].copy_from(@buffer[src, length])
@@ -294,9 +363,42 @@ module Zstd
     end
 
     def decompress(data : Bytes) : Bytes
-      io = IO::Memory.new
-      decompress_to_io(data, io)
-      io.to_slice.dup
+      if data.empty?
+        raise CorruptionError.new("empty zstd input")
+      end
+      pos = 0
+      total = 0_u64
+      data_size = data.size
+      combined : IO::Memory? = nil
+      while pos < data_size
+        if data_size - pos < 4
+          raise CorruptionError.new("truncated zstd frame magic")
+        end
+        magic = Zstd.read_u32_le(data, pos)
+        if magic == MAGIC
+          frame_output, next_pos = decode_frame(data, pos, total)
+          total += frame_output.size.to_u64
+          pos = next_pos
+          if io = combined
+            io.write(frame_output) unless frame_output.empty?
+          elsif pos >= data_size
+            return frame_output
+          else
+            io = IO::Memory.new
+            io.write(frame_output) unless frame_output.empty?
+            combined = io
+          end
+        elsif FrameHeader.skippable_magic?(magic)
+          pos = skip_skippable_frame(data, pos)
+        else
+          raise CorruptionError.new("invalid zstd frame magic 0x#{magic.to(16)}")
+        end
+      end
+      if io = combined
+        io.to_slice.dup
+      else
+        Bytes.empty
+      end
     end
 
     def decompress_to_io(data : Bytes, output : IO) : UInt64
@@ -656,12 +758,9 @@ module Zstd
 
     private def decode_huffman_slice(table : Huffman::DecodeTable, data : Bytes,
                                      offset : Int32, length : Int32,
-                                     expected : Int32) : Bytes
-      decoded = table.decode_stream(data[offset, length], expected)
-      if decoded.size != expected
-        raise CorruptionError.new("huffman stream size mismatch")
-      end
-      decoded
+                                     expected : Int32, dest : Pointer(UInt8),
+                                     out_offset : Int32) : Nil
+      table.decode_stream_into(data[offset, length], dest, out_offset, expected)
     end
 
     private def decode_four_huffman_streams(table : Huffman::DecodeTable,
@@ -672,24 +771,17 @@ module Zstd
       if last_size < 0
         raise CorruptionError.new("invalid huffman stream sizes")
       end
+      result = Bytes.new(regen)
+      out_ptr = result.to_unsafe
       pos = 6
-      stream1 = decode_huffman_slice(table, streams_data, pos, len1, segment_size)
+      decode_huffman_slice(table, streams_data, pos, len1, segment_size, out_ptr, 0)
       pos += len1
-      stream2 = decode_huffman_slice(table, streams_data, pos, len2, segment_size)
+      decode_huffman_slice(table, streams_data, pos, len2, segment_size, out_ptr, segment_size)
       pos += len2
-      stream3 = decode_huffman_slice(table, streams_data, pos, len3, segment_size)
+      decode_huffman_slice(table, streams_data, pos, len3, segment_size, out_ptr, 2 * segment_size)
       pos += len3
-      stream4 = decode_huffman_slice(table, streams_data, pos, len4, last_size)
-      io = IO::Memory.new(regen)
-      io.write(stream1)
-      io.write(stream2)
-      io.write(stream3)
-      io.write(stream4)
-      result = io.to_slice
-      if result.size != regen
-        raise CorruptionError.new("huffman stream size mismatch")
-      end
-      result.dup
+      decode_huffman_slice(table, streams_data, pos, len4, last_size, out_ptr, 3 * segment_size)
+      result
     end
 
     private def parse_sequence_count(seq_data : Bytes) : {Int32, Int32}
@@ -760,16 +852,90 @@ module Zstd
       state.of_table = of_table
       state.ml_table = ml_table
       bitstream = sequence_bitstream(seq_data, cursor)
-      reader = BitReader.new(bitstream)
-      ll_state = read_bits_checked(reader, ll_table.accuracy_log).to_i32
-      of_state = read_bits_checked(reader, of_table.accuracy_log).to_i32
-      ml_state = read_bits_checked(reader, ml_table.accuracy_log).to_i32
-      context = SequenceContext.new(reader, ll_table, of_table, ml_table,
-        literals, state, ll_state, of_state, ml_state)
-      nb_seq.times do |seq_index|
-        decode_one_sequence(context, seq_index == nb_seq - 1)
+      reader = SequenceBitReader.new(bitstream)
+      ll_state, of_state, ml_state = reader.read_initial_states(ll_table.accuracy_log, of_table.accuracy_log, ml_table.accuracy_log)
+      ll_entries = ll_table.entries.to_unsafe
+      of_entries = of_table.entries.to_unsafe
+      ml_entries = ml_table.entries.to_unsafe
+      ll_base = LL_BASE.to_unsafe
+      ml_base = ML_BASE.to_unsafe
+      ll_bits = LL_BITS.to_unsafe
+      ml_bits = ML_BITS.to_unsafe
+      r1 = state.r1
+      r2 = state.r2
+      r3 = state.r3
+      has_dict = state.dictionary?
+      window_size = state.window_size
+      lit_cursor = 0
+      literals_size = literals.size
+      last_index = nb_seq - 1
+      i = 0
+      while i < nb_seq
+        ll_entry = ll_entries[ll_state]
+        of_entry = of_entries[of_state]
+        ml_entry = ml_entries[ml_state]
+        of_symbol = of_entry.symbol
+        offset_value = (1_u64 << of_symbol) + reader.read_bits_fast(of_symbol).to_u64
+        ml_symbol = ml_entry.symbol
+        ml_len = (ml_base[ml_symbol] + reader.read_bits_fast(ml_bits[ml_symbol]).to_i64).to_i32
+        ll_symbol = ll_entry.symbol
+        ll_len = (ll_base[ll_symbol] + reader.read_bits_fast(ll_bits[ll_symbol]).to_i64).to_i32
+        if reader.overread?
+          raise CorruptionError.new("sequence bitstream overread")
+        end
+        offset, r1, r2, r3 = resolve_offset(offset_value, ll_len == 0, r1, r2, r3)
+        if ll_len < 0 || lit_cursor + ll_len > literals_size
+          raise CorruptionError.new("literals length exceeds literals buffer")
+        end
+        ll_count = ll_len
+        if ll_count > 0
+          state.append_slice(literals[lit_cursor, ll_count])
+          lit_cursor += ll_count
+        end
+        check_sequence_offset(offset, state, has_dict, window_size)
+        state.append_match(offset.to_i32, ml_len)
+        unless i == last_index
+          ll_state = ll_entry.baseline + reader.read_bits_fast(ll_entry.nb_bits).to_i32
+          ml_state = ml_entry.baseline + reader.read_bits_fast(ml_entry.nb_bits).to_i32
+          of_state = of_entry.baseline + reader.read_bits_fast(of_entry.nb_bits).to_i32
+          if reader.overread?
+            raise CorruptionError.new("sequence bitstream overread")
+          end
+        end
+        i += 1
       end
-      finish_sequences(context)
+      unless sequence_bitstream_consumed?(reader)
+        raise CorruptionError.new("sequence bitstream not fully consumed")
+      end
+      remaining = literals_size - lit_cursor
+      if remaining > 0
+        state.append_slice(literals[lit_cursor, remaining])
+      end
+      state.r1 = r1
+      state.r2 = r2
+      state.r3 = r3
+    end
+
+    @[AlwaysInline]
+    private def sequence_bitstream_consumed?(reader : SequenceBitReader) : Bool
+      reader.bits_remaining == 0 && !reader.overread?
+    end
+
+    @[AlwaysInline]
+    private def check_sequence_offset(offset : UInt64, state : FrameState,
+                                      has_dict : Bool, window_size : UInt64) : Nil
+      if has_dict
+        validate_offset(offset, state)
+        available = state.available_history_size
+        if offset > available
+          raise CorruptionError.new(
+            "match offset #{offset} exceeds dictionary and decoded data " \
+            "(#{available} bytes available); " \
+            "missing or wrong dictionary")
+        end
+      else
+        check_plain_offset(offset, state, window_size)
+      end
     end
 
     @[AlwaysInline]
@@ -878,6 +1044,20 @@ module Zstd
         end
       end
       context.frame_state.append_match(offset.to_i32, ml_len.to_i32)
+    end
+
+    @[AlwaysInline]
+    private def check_plain_offset(offset : UInt64, state : FrameState, window_size : UInt64) : Nil
+      if offset == 0 || offset > Int32::MAX.to_u64 || offset > window_size
+        raise CorruptionError.new("invalid match offset #{offset}")
+      end
+      available = state.decoded_in_frame
+      if offset > available
+        raise CorruptionError.new(
+          "match offset #{offset} exceeds decoded data " \
+          "(#{available} bytes available); " \
+          "missing dictionary")
+      end
     end
 
     @[AlwaysInline]
@@ -1041,6 +1221,9 @@ module Zstd
         end
         if entry.baseline < 0 || entry.baseline >= expected
           raise CorruptionError.new("invalid #{kind} FSE baseline")
+        end
+        if entry.baseline + (1 << entry.nb_bits) > expected
+          raise CorruptionError.new("invalid #{kind} FSE state range")
         end
       end
     end
