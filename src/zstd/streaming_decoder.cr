@@ -397,10 +397,8 @@ module Zstd
         cursor = @bits_remaining
         if count <= cursor
           start = cursor - count
-          word = (((@ptr + (start >> 3)).as(UInt64*)[0] >> (start & 7)) & 0xFFFF_FFFF_u64).to_u32
-          value = word & ((1_u32 << count) - 1_u32)
           @bits_remaining = start
-          value
+          Zstd.extract_bits32_le(@ptr, start, count)
         else
           read_bits_overrun(count)
         end
