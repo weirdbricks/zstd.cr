@@ -2073,6 +2073,75 @@ describe "zstd streaming encoder lz77 history across boundaries" do
     closed.reset
     assert_equal 0, closed.history_size, "history still empty after reset following close"
   end
+
+  it "rolls over small windows across long streams with bounded history" do
+    io = IO::Memory.new
+    io.write(compressible_pattern(4096))
+    io.write(random_bytes(4096, 6161_u64))
+    io.write(compressible_pattern(4096))
+    io.write(random_bytes(4096, 6162_u64))
+    io.write(compressible_pattern(4096))
+    io.write(random_bytes(4096, 6163_u64))
+    io.write(compressible_pattern(4096))
+    payload = io.to_slice.dup
+
+    [1024_u64, 4096_u64].each do |window|
+      frame = streaming_compress(payload, input_chunk: 333, window_size: window)
+      assert_equal window, Zstd.frame_info(frame).window_size, "rollover window header #{window}"
+      assert_equal payload, Zstd.decompress(frame), "rollover one-shot window #{window}"
+      assert_equal payload, streaming_decode_complete(frame, 257, 333),
+        "rollover streaming window #{window}"
+    end
+
+    encoder = Zstd::StreamingEncoder.new(window_size: 1024_u64)
+    buffer = Bytes.new(4096)
+    offset = 0
+    while offset < payload.size
+      result = encoder.feed(payload[offset, Math.min(333, payload.size - offset)], buffer)
+      offset += result.input_consumed
+      assert encoder.history_size <= 1024, "history bounded during rollover at #{offset}"
+    end
+    loop do
+      result = encoder.finish(buffer)
+      break if result.frame_complete?
+    end
+    assert encoder.history_size <= 1024, "history bounded after rollover finish"
+  end
+
+  it "matches an incompressible pattern across a large block boundary" do
+    pattern = random_bytes(65_536, 5151_u64)
+    filler = random_bytes(65_536, 5152_u64)
+    joined = IO::Memory.new
+    joined.write(pattern)
+    joined.write(filler)
+    joined.write(pattern)
+    data = joined.to_slice.dup
+
+    frame_bytes = streaming_compress(data, input_chunk: 16_384)
+    assert_equal data, Zstd.decompress(frame_bytes), "large incompressible boundary roundtrip"
+    assert block_headers(frame_bytes).size >= 2, "multiple blocks emitted"
+
+    baseline_io = IO::Memory.new
+    baseline_io.write(pattern)
+    baseline_io.write(filler)
+    baseline_io.write(random_bytes(65_536, 5153_u64))
+    baseline = streaming_compress(baseline_io.to_slice.dup, input_chunk: 16_384)
+    assert baseline.size - frame_bytes.size >= 49_152,
+      "incompressible repeat matched across block boundary (compressed=#{frame_bytes.size} baseline=#{baseline.size})"
+  end
+
+  it "emits incompressible blocks as raw without per-block blowup" do
+    data = random_bytes(400_000, 6060_u64)
+    frame_bytes = streaming_compress(data, input_chunk: 16_384)
+    assert_equal data, Zstd.decompress(frame_bytes), "incompressible gate roundtrip"
+    headers = block_headers(frame_bytes)
+    assert headers.size >= 3, "multiple blocks emitted"
+    assert headers.all? { |header| header[1] == 0_u8 || header[1] == 1_u8 },
+      "incompressible blocks are raw/rle only: #{headers.inspect}"
+    assert frame_bytes.size <= data.size + 64, "raw fallback overhead bounded"
+    assert_equal data, streaming_decode_complete(frame_bytes, 4096, 4096),
+      "incompressible gate streaming decode"
+  end
 end
 
 describe "zstd streaming encoder repeat offsets" do
