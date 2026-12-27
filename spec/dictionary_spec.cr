@@ -1,0 +1,432 @@
+require "./spec_helper"
+
+# Raw-content dictionary specs (issue #23). Raw dictionaries are raw
+# history bytes preceding frame output: never emitted, checksummed,
+# counted in FCS/max_size, and only usable (per RFC 8878 section 5)
+# while decoded output has not surpassed the window. Formatted
+# dictionaries (nonzero dictionary id) remain issue #24 and still
+# raise UnsupportedError -- covered in decoder_spec.
+module DictionarySpecHelpers
+  def dict_text : Bytes
+    "The quick brown fox jumps over the lazy dog. ".to_slice.dup
+  end
+
+  def dict_payload : Bytes
+    ("The quick brown fox jumps over the lazy dog. " \
+     "Hello dictionary world! " \
+     "The quick brown fox jumps over the lazy dog.").to_slice.dup
+  end
+
+  # Feeds `compressed` through a fresh StreamingDecoder configured
+  # with `dictionary`, in fixed input chunks into fixed output
+  # buffers, and returns the reassembled output. Raises on no-progress.
+  def dict_streaming_decode(compressed : Bytes, dictionary : Bytes?,
+                            input_chunk : Int32 = 7,
+                            output_size : Int32 = 16) : Bytes
+    decoder = Zstd::StreamingDecoder.new(dictionary: dictionary)
+    collected = IO::Memory.new
+    offset = 0
+    while offset < compressed.size
+      end_pos = Math.min(offset + input_chunk, compressed.size)
+      chunk = compressed[offset, end_pos - offset]
+      in_chunk = 0
+      while in_chunk < chunk.size
+        buffer = Bytes.new(output_size)
+        result = decoder.feed(chunk[in_chunk, chunk.size - in_chunk], buffer)
+        collected.write(buffer[0, result.output_produced]) if result.output_produced > 0
+        in_chunk += result.input_consumed
+        if result.input_consumed == 0 && result.output_produced == 0
+          flunk "streaming decoder made no progress"
+        end
+      end
+      offset = end_pos
+    end
+    loop do
+      buffer = Bytes.new(output_size)
+      result = decoder.finish(buffer)
+      collected.write(buffer[0, result.output_produced]) if result.output_produced > 0
+      break if decoder.finished?
+      if result.output_produced == 0 && decoder.pending_output_size == 0
+        flunk "streaming decoder did not finish"
+      end
+    end
+    collected.to_slice.dup
+  end
+
+  # Runs the zstd CLI with `-D dictfile` plus `args`, feeding `input`
+  # on stdin and returning stdout. Raises on CLI failure.
+  def dict_cli_run(dict : Bytes, input : Bytes, args : Array(String)) : Bytes
+    exe = zstd_cli || raise "zstd CLI is not installed"
+    dict_path = File.tempname("zstd_dict", ".bin")
+    begin
+      File.write(dict_path, String.new(dict))
+      output = IO::Memory.new
+      error = IO::Memory.new
+      status = Process.run(exe, ["-q", "-c", "-D", dict_path] + args,
+        input: IO::Memory.new(input), output: output, error: error)
+      raise "zstd CLI failed (#{status.exit_code}): #{error}" unless status.success?
+      output.to_slice.dup
+    ensure
+      File.delete(dict_path) if File.exists?(dict_path)
+    end
+  end
+end
+
+class Minitest::Spec
+  include DictionarySpecHelpers
+end
+
+describe "zstd raw dictionary complete roundtrip" do
+  it "roundtrips with a dictionary shorter than the window" do
+    dict = dict_text
+    data = dict_payload
+    frame = Zstd.compress(data, dictionary: dict)
+    assert_equal(data, Zstd.decompress(frame, dictionary: dict),
+      "complete dictionary roundtrip")
+    assert_equal(frame, Zstd.compress(data, dictionary: dict),
+      "dictionary compression is deterministic")
+  end
+
+  it "compresses smaller with a dictionary than without" do
+    dict = dict_text
+    data = dict_payload
+    with_dict = Zstd.compress(data, dictionary: dict)
+    without = Zstd.compress(data)
+    assert(with_dict.size < without.size,
+      "dictionary frame smaller: #{with_dict.size} < #{without.size}")
+    assert_equal(data, Zstd.decompress(with_dict, dictionary: dict),
+      "ratio frame still decodes to the input")
+  end
+
+  it "roundtrips across checksum and FCS combinations" do
+    dict = dict_text
+    data = dict_payload
+    [
+      {true, "checksum on, FCS present (single-segment)"},
+      {false, "checksum off, FCS present (single-segment)"},
+    ].each do |checksum, label|
+      frame = Zstd.compress(data, checksum: checksum, dictionary: dict)
+      header = Zstd.frame_info(frame)
+      assert(header.single_segment?, "#{label}: single-segment")
+      assert_equal(data.size.to_u64, header.frame_content_size,
+        "#{label}: FCS covers input only")
+      assert_equal(checksum, header.content_checksum?, "#{label}: checksum flag")
+      assert_equal(data, Zstd.decompress(frame, dictionary: dict),
+        "#{label}: decodes with dictionary")
+    end
+
+    big = bytes_of("zstd dictionary streaming payload. " * 4000)
+    [
+      {true, "checksum on, unknown FCS via streaming"},
+      {false, "checksum off, unknown FCS via streaming"},
+    ].each do |checksum, label|
+      encoder = Zstd::StreamingEncoder.new(checksum: checksum, dictionary: dict)
+      output = IO::Memory.new
+      encoder.compress_to_io(IO::Memory.new(big), output)
+      frame = output.to_slice.dup
+      header = Zstd.frame_info(frame)
+      assert_nil(header.frame_content_size, "#{label}: no FCS field")
+      assert_equal(big, Zstd.decompress(frame, dictionary: dict),
+        "#{label}: decodes with dictionary")
+    end
+  end
+
+  it "roundtrips large inputs spanning multiple blocks" do
+    dict = dict_text
+    data = bytes_of("The quick brown fox jumps over the lazy dog. " * 5000)
+    frame = Zstd.compress(data, dictionary: dict)
+    assert_equal(data, Zstd.decompress(frame, dictionary: dict),
+      "multi-block dictionary roundtrip")
+  end
+
+  it "emits no dictionary id flag for raw dictionaries" do
+    frame = Zstd.compress(dict_payload, dictionary: dict_text)
+    header = Zstd.frame_info(frame)
+    assert_equal(0_u8, header.dictionary_id_flag & 0x03_u8,
+      "dictionary id flag absent")
+    assert_nil(header.dictionary_id, "no dictionary id field")
+  end
+
+  it "treats an empty dictionary exactly like no dictionary" do
+    data = dict_payload
+    plain = Zstd.compress(data)
+    empty = Zstd.compress(data, dictionary: Bytes.empty)
+    assert_equal(plain, empty, "empty dictionary emits the plain frame")
+    assert_equal(data, Zstd.decompress(empty), "empty-dict frame needs no dict")
+    assert_equal(data, Zstd.decompress(empty, dictionary: Bytes.empty),
+      "empty dictionary accepted on decode")
+  end
+
+  it "copies dictionary bytes so caller mutation cannot affect codecs" do
+    caller_dict = dict_text
+    data = dict_payload
+    encoder = Zstd::Encoder.new(dictionary: caller_dict)
+    decoder = Zstd::Decoder.new(dictionary: caller_dict)
+    frame64 = Zstd.compress(data, dictionary: dict_text)
+    caller_dict[0] = 0x58_u8
+    assert_equal(data, decoder.decompress(frame64),
+      "decoder unaffected by caller mutation")
+    assert_equal(data, Zstd.decompress(encoder.compress(data),
+      dictionary: dict_text), "encoder unaffected by caller mutation")
+  end
+
+  it "does not count dictionary bytes in max_size output" do
+    dict = dict_text
+    data = dict_payload
+    frame = Zstd.compress(data, dictionary: dict)
+    assert_equal(data, Zstd.decompress(frame, dictionary: dict,
+      max_size: data.size), "max_size bounds frame output only")
+    assert_raises(Zstd::LimitError) do
+      Zstd.decompress(frame, dictionary: dict, max_size: data.size - 1)
+    end
+  end
+end
+
+describe "zstd raw dictionary missing and wrong dictionary errors" do
+  it "raises a clear CorruptionError when the dictionary is missing" do
+    frame = Zstd.compress(dict_payload, dictionary: dict_text)
+    error = assert_raises(Zstd::CorruptionError) { Zstd.decompress(frame) }
+    assert(error.message.to_s.includes?("dictionary"),
+      "missing-dictionary message names the dictionary: #{error.message}")
+    error2 = assert_raises(Zstd::CorruptionError) do
+      Zstd.decompress(frame, dictionary: Bytes.empty)
+    end
+    assert(error2.message.to_s.includes?("dictionary"),
+      "empty-dictionary message names the dictionary: #{error2.message}")
+  end
+
+  it "raises CorruptionError for a too-short wrong dictionary" do
+    frame = Zstd.compress(dict_payload, dictionary: dict_text)
+    assert_raises(Zstd::CorruptionError) do
+      Zstd.decompress(frame, dictionary: bytes_of("short"))
+    end
+  end
+
+  it "fails checksum verification with a same-length wrong dictionary" do
+    dict = dict_text
+    wrong = dict.dup
+    wrong[0] = 'x'.ord.to_u8
+    frame = Zstd.compress(dict_payload, dictionary: dict)
+    error = assert_raises(Zstd::CorruptionError) do
+      Zstd.decompress(frame, dictionary: wrong)
+    end
+    assert(error.message.to_s.includes?("checksum") ||
+           error.message.to_s.includes?("dictionary"),
+      "wrong-dictionary error is clear: #{error.message}")
+  end
+
+  it "still rejects nonzero dictionary ids with a raw dictionary configured" do
+    # Single-segment frame with dictionary-id flag 1 and id 0xAB,
+    # then one raw last block (mirrors decoder_spec's nonzero-id case).
+    io = IO::Memory.new
+    io.write_bytes(Zstd::MAGIC, IO::ByteFormat::LittleEndian)
+    io.write_byte(0x21_u8) # FCS flag 0 + single-segment + did flag 1
+    io.write_byte(0xAB_u8) # dictionary id
+    io.write_byte(5_u8)    # frame content size
+    io.write_byte(0x29_u8) # last raw block header, size 5
+    io.write("hello".to_slice)
+    assert_raises(Zstd::UnsupportedError) do
+      Zstd.decompress(io.to_slice.dup, dictionary: dict_text)
+    end
+  end
+end
+
+describe "zstd raw dictionary larger than window" do
+  it "bounded tail: streaming roundtrip with window_size 1024 and a larger dictionary" do
+    dict = bytes_of("zstd-window-tail-seed " * 200)
+    data = bytes_of("zstd-window-tail-seed " * 40 + "tail-user " * 30)
+    encoder = Zstd::StreamingEncoder.new(window_size: 1024_u64, dictionary: dict)
+    output = IO::Memory.new
+    encoder.compress_to_io(IO::Memory.new(data), output)
+    frame = output.to_slice.dup
+    header = Zstd.frame_info(frame)
+    assert_equal(1024_u64, header.window_size, "declared window is 1 KiB")
+    assert_equal(data, Zstd.decompress(frame, dictionary: dict),
+      "dict larger than window roundtrips (tail usable)")
+    assert_equal(data, dict_streaming_decode(frame, dict),
+      "streaming dict larger than window roundtrips")
+  end
+
+  it "decodes a frame whose offset exceeds the window via early dictionary addressing" do
+    # CLI-produced single-segment frame (window == FCS == 40) whose
+    # first match refers 10033 bytes back into a 10033-byte raw
+    # dictionary: legal per RFC 8878 section 5 while decoded output
+    # (40) has not surpassed the window, and the CLI decodes it too.
+    frame = Bytes[0x28_u8, 0xb5_u8, 0x2f_u8, 0xfd_u8, 0x24_u8, 0x28_u8,
+      0x75_u8, 0x00_u8, 0x00_u8, 0x38_u8, 0x20_u8, 0x73_u8,
+      0x75_u8, 0x66_u8, 0x66_u8, 0x69_u8, 0x78_u8, 0x01_u8,
+      0x00_u8, 0x35_u8, 0x67_u8, 0xac_u8, 0x40_u8, 0x23_u8,
+      0xbf_u8, 0x01_u8, 0x2b_u8]
+    dict = bytes_of("UNIQUE_PHRASE_START_OF_DICT_12345" + "-" + "A" * 10_000)
+    data = bytes_of("UNIQUE_PHRASE_START_OF_DICT_12345 suffix")
+    header = Zstd.frame_info(frame)
+    assert(header.single_segment?, "frame is single-segment")
+    assert_equal(40_u64, header.window_size, "window equals FCS (40)")
+    assert(dict.size.to_u64 > header.window_size, "dictionary exceeds window")
+    assert_equal(data, Zstd.decompress(frame, dictionary: dict),
+      "offset beyond window decodes while output <= window (RFC 8878 s5)")
+    assert_equal(data, dict_streaming_decode(frame, dict),
+      "streaming early dictionary addressing")
+  end
+end
+
+describe "zstd raw dictionary streaming" do
+  it "roundtrips complete streaming encode and decode with a dictionary" do
+    dict = dict_text
+    data = dict_payload
+    encoder = Zstd::StreamingEncoder.new(dictionary: dict)
+    output = IO::Memory.new
+    encoder.compress_to_io(IO::Memory.new(data), output, chunk_size: 4096)
+    frame = output.to_slice.dup
+    assert(frame.size < Zstd.compress(data).size,
+      "streaming dictionary frame beats no-dictionary size")
+    assert_equal(data, dict_streaming_decode(frame, dict),
+      "streaming dictionary roundtrip")
+    assert_equal(data, Zstd.decompress(frame, dictionary: dict),
+      "streaming frame also decodes one-shot")
+  end
+
+  it "decodes dictionary matches with arbitrary chunk splits and tiny outputs" do
+    dict = dict_text
+    data = dict_payload
+    frame = Zstd.compress(data, dictionary: dict)
+    [1, 3, 7, 64].each do |chunk|
+      [1, 5, 16].each do |out_size|
+        decoded = dict_streaming_decode(frame, dict, input_chunk: chunk,
+          output_size: out_size)
+        assert_equal(data, decoded,
+          "chunk=#{chunk} out=#{out_size} dictionary decode")
+      end
+    end
+  end
+
+  it "raises CorruptionError on streaming decode without the dictionary" do
+    frame = Zstd.compress(dict_payload, dictionary: dict_text)
+    error = assert_raises(Zstd::CorruptionError) do
+      dict_streaming_decode(frame, nil)
+    end
+    assert(error.message.to_s.includes?("dictionary"),
+      "streaming missing-dictionary message: #{error.message}")
+  end
+
+  it "reset re-seeds the streaming encoder dictionary for the next frame" do
+    dict = dict_text
+    data = dict_payload
+    encoder = Zstd::StreamingEncoder.new(dictionary: dict)
+    first = IO::Memory.new
+    encoder.compress_to_io(IO::Memory.new(data), first)
+    encoder.reset
+    assert_equal(dict.size.to_i32, encoder.history_size,
+      "reset restores the dictionary seed")
+    second = IO::Memory.new
+    encoder.compress_to_io(IO::Memory.new(data), second)
+    assert_equal(first.to_slice.dup, second.to_slice.dup,
+      "second frame after reset matches the first")
+    assert_equal(data, Zstd.decompress(second.to_slice.dup, dictionary: dict),
+      "post-reset frame decodes with the dictionary")
+  end
+
+  it "decodes concatenated dictionary frames in one stream" do
+    dict = dict_text
+    data = dict_payload
+    frame = Zstd.compress(data, dictionary: dict)
+    joined = Bytes.new(frame.size * 2)
+    joined[0, frame.size].copy_from(frame)
+    joined[frame.size, frame.size].copy_from(frame)
+    expected = Bytes.new(data.size * 2)
+    expected[0, data.size].copy_from(data)
+    expected[data.size, data.size].copy_from(data)
+    assert_equal(expected, Zstd.decompress(joined, dictionary: dict),
+      "concatenated frames each re-seed the dictionary")
+    assert_equal(expected, dict_streaming_decode(joined, dict),
+      "streaming concatenated dictionary frames")
+  end
+
+  it "seeds streaming decoder history_size from the dictionary tail" do
+    dict = dict_text
+    frame = Zstd.compress(dict_payload, dictionary: dict)
+    decoder = Zstd::StreamingDecoder.new(dictionary: dict)
+    buffer = Bytes.new(4)
+    decoder.feed(frame[0, 6], buffer)
+    assert(decoder.history_size <= decoder.current_window_size.to_i32,
+      "retained history never exceeds the window")
+    assert(decoder.history_size > 0, "dictionary seed retained in history")
+  end
+end
+
+describe "zstd raw dictionary CLI interop" do
+  it "decodes a CLI dictionary frame and CLI decodes our dictionary frame" do
+    skip "zstd CLI not installed" unless zstd_cli
+    dict = dict_text
+    data = dict_payload
+    cli_frame = dict_cli_run(dict, data, [] of String)
+    assert_equal(data, Zstd.decompress(cli_frame, dictionary: dict),
+      "ours decodes CLI -D frame")
+    ours = Zstd.compress(data, dictionary: dict)
+    cli_out = dict_cli_run(dict, ours, ["-d"])
+    assert_equal(data, cli_out, "CLI -D decodes our dictionary frame")
+  end
+
+  it "handles checksum off and single-segment CLI dictionary frames" do
+    skip "zstd CLI not installed" unless zstd_cli
+    dict = dict_text
+    data = dict_payload
+    [
+      {["--no-check"], false, "CLI no-check"},
+      {[] of String, true, "CLI checksum"},
+    ].each do |args, checksum, label|
+      frame = dict_cli_run(dict, data, args)
+      header = Zstd.frame_info(frame)
+      assert_equal(checksum, header.content_checksum?, "#{label}: checksum flag")
+      assert_equal(data, Zstd.decompress(frame, dictionary: dict),
+        "#{label}: decodes with dictionary")
+    end
+  end
+end
+
+describe "zstd raw dictionary LibZstd compat" do
+  it "roundtrips through CCtx and Dctx with a dictionary" do
+    dict = dict_text
+    data = dict_payload
+    cctx = Zstd::LibZstd.create_cctx(dictionary: dict)
+    assert_equal(dict, cctx.dictionary, "CCtx retains the dictionary")
+    out_data = Bytes.new(8192)
+    out_buf = Zstd::LibZstd::OutBuffer.new(out_data)
+    inn = Zstd::LibZstd::InBuffer.new(data)
+    remaining = 1
+    guard = 0
+    while remaining != 0
+      out_buf.reset
+      remaining = cctx.compress_stream2(out_buf, inn,
+        Zstd::LibZstd::EndDirective::End)
+      guard += 1
+      flunk "CCtx end loop did not terminate" if guard > 10_000
+    end
+    frame = out_data[0, out_buf.pos].dup
+    cctx.free
+    assert_equal(data, Zstd.decompress(frame, dictionary: dict),
+      "CCtx dictionary frame decodes one-shot")
+    dctx = Zstd::LibZstd.create_dctx(dictionary: dict)
+    assert_equal(dict, dctx.dictionary, "Dctx retains the dictionary")
+    dout_data = Bytes.new(8192)
+    dout_buf = Zstd::LibZstd::OutBuffer.new(dout_data)
+    dinn = Zstd::LibZstd::InBuffer.new(frame)
+    result = dctx.decompress_stream(dout_buf, dinn)
+    assert(result.frame_complete?, "Dctx frame complete with dictionary")
+    assert_equal(data, dout_data[0, dout_buf.pos], "Dctx dictionary decode")
+    refute(Zstd::LibZstd.is_error(dctx.last_error), "no Dctx error recorded")
+    dctx.free
+  end
+
+  it "records a clear error on Dctx decode without the dictionary" do
+    frame = Zstd.compress(dict_payload, dictionary: dict_text)
+    dctx = Zstd::LibZstd.create_dctx
+    out_buf = Zstd::LibZstd::OutBuffer.new(Bytes.new(8192))
+    inn = Zstd::LibZstd::InBuffer.new(frame)
+    assert_raises(Zstd::CorruptionError) do
+      dctx.decompress_stream(out_buf, inn)
+    end
+    assert(Zstd::LibZstd.is_error(dctx.last_error), "Dctx recorded the error")
+    dctx.free
+  end
+end

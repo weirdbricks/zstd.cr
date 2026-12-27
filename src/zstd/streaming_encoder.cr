@@ -194,6 +194,9 @@ module Zstd
 
     getter level : Int32
     getter? checksum : Bool
+    # Raw-content dictionary configured for this encoder, if any
+    # (copied at construction; never mutated, never emitted).
+    getter dictionary : Bytes?
     # Effective window size advertised in the frame header (UInt64
     # bytes), after rounding any requested `window_size`/`window_log`
     # up to the nearest representable window descriptor value.
@@ -298,8 +301,17 @@ module Zstd
     # lies in `MIN_WINDOW_SIZE..MAX_WINDOW_SIZE` (1 KiB..8 MiB). The
     # match finder never emits offsets beyond the declared window:
     # its history is trimmed to the effective window size.
+    #
+    # *dictionary* optionally seeds match history with raw bytes
+    # preceding the frame's input (copied at construction, never
+    # mutated or emitted; checksums/FCS cover input only). Only the
+    # last `window_size` bytes are usable. `reset` re-seeds it for
+    # the next frame; `close`/`abandon` clear the live history until
+    # `reset`.
     def initialize(@level : Int32 = DEFAULT_LEVEL, @checksum : Bool = true,
-                   window_size : UInt64? = nil, window_log : Int32? = nil)
+                   window_size : UInt64? = nil, window_log : Int32? = nil,
+                   dictionary : Bytes? = nil)
+      @dictionary = dictionary ? dictionary.dup : nil
       if @level < MIN_LEVEL || @level > MAX_LEVEL
         raise ArgumentError.new("invalid zstd compression level #{@level}")
       end
@@ -319,7 +331,7 @@ module Zstd
       @pending_input = IO::Memory.new
       @pending_output = IO::Memory.new
       @pending_output_pos = 0
-      @history = Bytes.empty
+      @history = seeded_dictionary_history
       @repeat_offsets = {1, 4, 8}
       @sequence_tables = SequencesState.new
       @header_emitted = false
@@ -329,6 +341,22 @@ module Zstd
       @total_input_size = 0_u64
       @total_output_size = 0_u64
       @xxh = XXH64::State.new
+    end
+
+    # Tail of the configured dictionary usable as initial match
+    # history: the last `window_size` bytes (all of it when shorter).
+    # Used to seed both the initial frame and every `reset` frame.
+    private def seeded_dictionary_history : Bytes
+      dict = @dictionary
+      return Bytes.empty unless dict
+      return Bytes.empty if dict.empty?
+      cap = effective_max_offset
+      return Bytes.empty if cap <= 0
+      if dict.size <= cap
+        dict.dup
+      else
+        dict[dict.size - cap, cap].dup
+      end
     end
 
     # Rounds *requested* (bytes) up to the smallest window size
@@ -422,7 +450,12 @@ module Zstd
     # the history is trimmed to the most recent `window_size` bytes, so
     # matches may reach back across `feed` calls and block boundaries
     # but never further than the window advertised in the frame header.
-    # Zero at the start of a frame and after `reset`/`abandon`/`close`.
+    # Zero at the start of a frame and after `reset`/`abandon`/`close`
+    # when no dictionary is configured; with a dictionary the seed
+    # (tail bounded by the window) is retained at frame start and
+    # re-seeded by `reset`, while `close`/`abandon` sealing clears it
+    # until `reset`. The dictionary is not emitted and is not counted
+    # in `total_input_size` or the checksum.
     def history_size : Int32
       @history.size
     end
@@ -442,12 +475,14 @@ module Zstd
 
     # Abandon any in-progress frame and start a fresh one with the same
     # level/checksum options. Use after `finish` to reuse the encoder
-    # for multiple files/sessions; safe to call at any time.
+    # for multiple files/sessions; safe to call at any time. A
+    # configured dictionary re-seeds the match history for the new
+    # frame (the dictionary itself is retained for the encoder's life).
     def reset : Nil
       @pending_input = IO::Memory.new
       @pending_output = IO::Memory.new
       @pending_output_pos = 0
-      @history = Bytes.empty
+      @history = seeded_dictionary_history
       @repeat_offsets = {1, 4, 8}
       @sequence_tables = SequencesState.new
       @header_emitted = false

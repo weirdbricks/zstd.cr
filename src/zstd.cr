@@ -69,35 +69,48 @@ module Zstd
   # engine (there is no feature flag that could exclude it).
   SUPPORTS_LIBZSTD_COMPAT = true
 
+  # *dictionary* (optional raw-content dictionary) seeds match
+  # history with bytes preceding the input; it is never emitted and
+  # the checksum/FCS cover only `data`. See `Encoder`.
   def self.compress(data : Bytes, level : Int32 = DEFAULT_LEVEL,
-                    checksum : Bool = true) : Bytes
-    Encoder.new(level: level, checksum: checksum).compress(data)
+                    checksum : Bool = true, dictionary : Bytes? = nil) : Bytes
+    Encoder.new(level: level, checksum: checksum,
+      dictionary: dictionary).compress(data)
   end
 
   def self.compress(data : String, level : Int32 = DEFAULT_LEVEL,
-                    checksum : Bool = true) : Bytes
-    compress(data.to_slice, level: level, checksum: checksum)
+                    checksum : Bool = true, dictionary : Bytes? = nil) : Bytes
+    compress(data.to_slice, level: level, checksum: checksum,
+      dictionary: dictionary)
   end
 
+  # *dictionary* (optional raw-content dictionary) seeds match
+  # history preceding every frame's output; dictionary bytes are not
+  # counted in the output, `max_size`, FCS, or checksum. See
+  # `Decoder`/`StreamingDecoder` for window semantics and errors.
   def self.decompress(data : Bytes, max_size : Int32? = nil,
                       max_window_size : UInt64 = DEFAULT_MAX_WINDOW_SIZE,
-                      verify_checksum : Bool = true) : Bytes
+                      verify_checksum : Bool = true,
+                      dictionary : Bytes? = nil) : Bytes
     Decoder.new(max_size: max_size, max_window_size: max_window_size,
-      verify_checksum: verify_checksum).decompress(data)
+      verify_checksum: verify_checksum, dictionary: dictionary).decompress(data)
   end
 
   def self.decompress(data : String, max_size : Int32? = nil,
                       max_window_size : UInt64 = DEFAULT_MAX_WINDOW_SIZE,
-                      verify_checksum : Bool = true) : Bytes
+                      verify_checksum : Bool = true,
+                      dictionary : Bytes? = nil) : Bytes
     decompress(data.to_slice, max_size: max_size,
-      max_window_size: max_window_size, verify_checksum: verify_checksum)
+      max_window_size: max_window_size, verify_checksum: verify_checksum,
+      dictionary: dictionary)
   end
 
   def self.decompress_to_io(data : Bytes, output : IO, max_size : Int32? = nil,
                             max_window_size : UInt64 = DEFAULT_MAX_WINDOW_SIZE,
-                            verify_checksum : Bool = true) : UInt64
+                            verify_checksum : Bool = true,
+                            dictionary : Bytes? = nil) : UInt64
     Decoder.new(max_size: max_size, max_window_size: max_window_size,
-      verify_checksum: verify_checksum).decompress_to_io(data, output)
+      verify_checksum: verify_checksum, dictionary: dictionary).decompress_to_io(data, output)
   end
 
   def self.frame_info(data : Bytes) : FrameHeader

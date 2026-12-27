@@ -237,8 +237,9 @@ module Zstd
     # differs from libzstd's default-off — pass `checksum: false` to
     # mirror libzstd defaults).
     def self.create_cctx(level : Int32 = DEFAULT_LEVEL,
-                         checksum : Bool = true) : CCtx
-      CCtx.new(level: level, checksum: checksum)
+                         checksum : Bool = true,
+                         dictionary : Bytes? = nil) : CCtx
+      CCtx.new(level: level, checksum: checksum, dictionary: dictionary)
     end
 
     # Creates a decompression context, mirroring `ZSTD_createDCtx`.
@@ -246,9 +247,10 @@ module Zstd
     # to `StreamingDecoder` unchanged.
     def self.create_dctx(max_size : Int32? = nil,
                          max_window_size : UInt64 = DEFAULT_MAX_WINDOW_SIZE,
-                         verify_checksum : Bool = true) : Dctx
+                         verify_checksum : Bool = true,
+                         dictionary : Bytes? = nil) : Dctx
       Dctx.new(max_size: max_size, max_window_size: max_window_size,
-        verify_checksum: verify_checksum)
+        verify_checksum: verify_checksum, dictionary: dictionary)
     end
 
     # Compression context adapter over `StreamingEncoder`, mirroring
@@ -267,17 +269,23 @@ module Zstd
     class CCtx
       getter level : Int32
       getter? checksum_enabled : Bool
+      # Raw-content dictionary configured for this context, if any
+      # (copied; re-seeded by `reset`, retained across `set_level`).
+      getter dictionary : Bytes?
       # The last streaming error recorded by this context, or `nil`
       # when the last call(s) succeeded. Mirrors the C error-code
       # return: check `LibZstd.is_error(ctx.last_error)` /
       # `LibZstd.get_error_name(ctx.last_error)` after a call.
       getter last_error : Exception?
 
-      def initialize(level : Int32 = DEFAULT_LEVEL, checksum : Bool = true)
+      def initialize(level : Int32 = DEFAULT_LEVEL, checksum : Bool = true,
+                     dictionary : Bytes? = nil)
         validate_level!(level)
         @level = level
         @checksum_enabled = checksum
-        @encoder = StreamingEncoder.new(level: level, checksum: checksum)
+        @dictionary = dictionary ? dictionary.dup : nil
+        @encoder = StreamingEncoder.new(level: level, checksum: checksum,
+          dictionary: dictionary)
         @freed = false
         @last_error = nil
       end
@@ -308,7 +316,7 @@ module Zstd
         end
         @level = level
         @encoder = StreamingEncoder.new(level: level,
-          checksum: @checksum_enabled)
+          checksum: @checksum_enabled, dictionary: @dictionary)
         nil
       end
 
@@ -569,15 +577,20 @@ module Zstd
       FRAME_INPUT_HINT = 131_075
 
       getter last_error : Exception?
+      # Raw-content dictionary configured for this context, if any
+      # (copied; retained across `reset`).
+      getter dictionary : Bytes?
       getter last_input_consumed : Int32 = 0
       getter last_output_written : Int32 = 0
 
       def initialize(max_size : Int32? = nil,
                      max_window_size : UInt64 = DEFAULT_MAX_WINDOW_SIZE,
-                     verify_checksum : Bool = true)
+                     verify_checksum : Bool = true,
+                     dictionary : Bytes? = nil)
+        @dictionary = dictionary ? dictionary.dup : nil
         @decoder = StreamingDecoder.new(max_size: max_size,
           max_window_size: max_window_size,
-          verify_checksum: verify_checksum)
+          verify_checksum: verify_checksum, dictionary: dictionary)
         @freed = false
         @last_error = nil
         @fed_any_input = false

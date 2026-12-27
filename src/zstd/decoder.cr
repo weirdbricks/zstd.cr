@@ -27,6 +27,8 @@ module Zstd
 
     class FrameState
       getter output : Array(UInt8)
+      getter history : Array(UInt8)
+      getter dictionary : Bytes?
       getter block_max : UInt64
       getter budget : UInt64?
       getter fcs : UInt64?
@@ -39,9 +41,16 @@ module Zstd
       property r2 : UInt64
       property r3 : UInt64
 
+      @history_seed : Bytes
+
       def initialize(@block_max : UInt64, @budget : UInt64?,
-                     @fcs : UInt64?, @window_size : UInt64)
+                     @fcs : UInt64?, @window_size : UInt64,
+                     dictionary : Bytes? = nil)
         @output = Array(UInt8).new
+        @history_seed = self.class.bounded_dictionary_tail(dictionary, @window_size)
+        @dictionary = dictionary ? dictionary.dup : nil
+        @history = Array(UInt8).new
+        @history.concat(@history_seed) unless @history_seed.empty?
         @huffman = nil
         @ll_table = nil
         @of_table = nil
@@ -50,6 +59,46 @@ module Zstd
         @r2 = 4_u64
         @r3 = 8_u64
         @block_start = 0
+      end
+
+      def self.bounded_dictionary_tail(dictionary : Bytes?, window_size : UInt64) : Bytes
+        return Bytes.empty unless dictionary
+        return Bytes.empty if dictionary.empty?
+        tail_size = window_size >= dictionary.size.to_u64 ? dictionary.size : window_size.to_i32
+        return Bytes.empty if tail_size <= 0
+        dictionary[dictionary.size - tail_size, tail_size]
+      end
+
+      def dictionary? : Bool
+        dict = @dictionary
+        !dict.nil? && !dict.empty?
+      end
+
+      def dictionary_size : UInt64
+        dict = @dictionary
+        dict ? dict.size.to_u64 : 0_u64
+      end
+
+      def decoded_in_frame : UInt64
+        @output.size.to_u64
+      end
+
+      # Bytes a match at the current position may reference: dictionary
+      # bytes precede frame output on the same virtual timeline.
+      def available_history_size : UInt64
+        dictionary_size + decoded_in_frame
+      end
+
+      def history_byte_at(offset : Int32) : UInt8?
+        return @history[@history.size - offset] if offset <= @history.size
+        dict = @dictionary
+        computed : UInt8? = nil
+        return computed unless dict
+        virtual_size = dict.size.to_u64 + decoded_in_frame
+        return computed if offset.to_u64 > virtual_size
+        dict_index = virtual_size - offset.to_u64
+        return computed if dict_index >= dict.size.to_u64
+        dict[dict_index.to_i32]
       end
 
       def start_block : Nil
@@ -76,17 +125,27 @@ module Zstd
       def append_slice(bytes : Bytes) : Nil
         check_additional(bytes.size.to_i64)
         @output.concat(bytes)
+        @history.concat(bytes)
       end
 
       def append_fill(byte : UInt8, count : Int32) : Nil
         check_additional(count.to_i64)
-        count.times { @output << byte }
+        count.times do
+          @output << byte
+          @history << byte
+        end
       end
 
       def append_match(offset : Int32, length : Int32) : Nil
         check_additional(length.to_i64)
         length.times do
-          @output << @output[@output.size - offset]
+          byte = history_byte_at(offset)
+          unless byte
+            raise CorruptionError.new(
+              "match offset #{offset} is outside the retained window and dictionary")
+          end
+          @output << byte
+          @history << byte
         end
       end
     end
@@ -120,6 +179,13 @@ module Zstd
     getter max_size : Int32?
     getter max_window_size : UInt64
     getter? verify_checksum : Bool
+    # Raw-content dictionary configured for this decoder, if any
+    # (copied at construction; the caller's slice is never mutated).
+    # Dictionary bytes are history preceding every frame's output:
+    # they are not emitted, counted in output sizes, checksummed, or
+    # counted against `max_size`. See `StreamingDecoder` docs for the
+    # full window semantics (RFC 8878 section 5).
+    getter dictionary : Bytes?
 
     @predefined_ll : FSE::DecodeTable?
     @predefined_of : FSE::DecodeTable?
@@ -127,7 +193,9 @@ module Zstd
 
     def initialize(@max_size : Int32? = nil,
                    @max_window_size : UInt64 = DEFAULT_MAX_WINDOW_SIZE,
-                   @verify_checksum : Bool = true)
+                   @verify_checksum : Bool = true,
+                   dictionary : Bytes? = nil)
+      @dictionary = dictionary ? dictionary.dup : nil
       @predefined_ll = nil
       @predefined_of = nil
       @predefined_ml = nil
@@ -224,7 +292,7 @@ module Zstd
       window_size = header.window_size
       max_block = MAX_BLOCK_SIZE.to_u64
       block_max = window_size < max_block ? window_size : max_block
-      state = FrameState.new(block_max, budget, fcs, window_size)
+      state = FrameState.new(block_max, budget, fcs, window_size, @dictionary)
       pos = decode_frame_blocks(data, pos, state)
       pos = decode_frame_checksum(data, pos, state, header)
       validate_frame_size(state, fcs)
@@ -695,7 +763,8 @@ module Zstd
 
     private def execute_sequence(context : SequenceContext, ll_len : Int64,
                                  ml_len : Int64, offset : UInt64) : Nil
-      validate_offset(offset, context.frame_state)
+      # Offset bounds are checked after literals are appended (the
+      # offset is relative to the position after the literal copy).
       if ll_len < 0 || context.lit_cursor.to_i64 + ll_len > context.literals.size.to_i64
         raise CorruptionError.new("literals length exceeds literals buffer")
       end
@@ -704,14 +773,45 @@ module Zstd
         context.frame_state.append_slice(context.literals[context.lit_cursor, ll_count])
         context.lit_cursor += ll_count
       end
-      if offset > context.frame_state.output.size.to_u64
-        raise CorruptionError.new("match offset exceeds decoded data")
+      validate_offset(offset, context.frame_state)
+      if offset > context.frame_state.available_history_size
+        if context.frame_state.dictionary?
+          raise CorruptionError.new(
+            "match offset #{offset} exceeds dictionary and decoded data " \
+            "(#{context.frame_state.available_history_size} bytes available); " \
+            "missing or wrong dictionary")
+        else
+          raise CorruptionError.new(
+            "match offset #{offset} exceeds decoded data " \
+            "(#{context.frame_state.available_history_size} bytes available); " \
+            "missing dictionary")
+        end
       end
       context.frame_state.append_match(offset.to_i32, ml_len.to_i32)
     end
 
     private def validate_offset(offset : UInt64, state : FrameState) : Nil
-      if offset == 0 || offset > Int32::MAX.to_u64 || offset > state.window_size
+      if offset == 0 || offset > Int32::MAX.to_u64
+        raise CorruptionError.new("invalid match offset #{offset}")
+      end
+      # Offsets into dictionary bytes are allowed beyond `window_size`
+      # only while decoded output has not surpassed the window
+      # (RFC 8878 section 5); see module docs. Without a dictionary
+      # the classic `offset <= window_size` bound applies unchanged.
+      if state.dictionary?
+        if state.decoded_in_frame > state.window_size
+          raise CorruptionError.new(
+            "match offset #{offset} references dictionary bytes after " \
+            "decoded output surpassed window size #{state.window_size}")
+        end
+        if offset > state.window_size &&
+           offset > state.available_history_size
+          raise CorruptionError.new(
+            "match offset #{offset} exceeds dictionary and decoded data " \
+            "(#{state.available_history_size} bytes available); " \
+            "missing or wrong dictionary")
+        end
+      elsif offset > state.window_size
         raise CorruptionError.new("invalid match offset #{offset}")
       end
     end

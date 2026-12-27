@@ -140,8 +140,31 @@ Hard constraints:
   `random_bytes`, `zstd_cli`, `zstd_cli_compress`, `zstd_cli_decompress`).
 - `spec/interop_spec.cr`, `spec/roundtrip_spec.cr`, `spec/error_spec.cr`
   integration, roundtrip/fuzz, and error specs.
+- `spec/streaming_encoder_spec.cr` / `spec/streaming_decoder_spec.cr`
+  streaming state-machine specs (bounded caps incl. 16,383 and 1 byte,
+  resume cursors, arbitrary chunking, IO overloads, history/repeat/
+  FSE-table carry-over, incremental checksum/FCS, header/history
+  getters, open-ended ends). `spec/streaming_differential_spec.cr`
+  differentially tests streaming (incl. flush/open-frame bytes)
+  against the `zstd` CLI; it skips without the CLI and honors
+  `ZSTD_SKIP_CLI=1` to disable all CLI use in the file.
+- `spec/openrsync_wire_spec.cr` openrsync wire contract (issue #16):
+  one persistent context across files, `MAX_DATA_COUNT` (16,383-byte)
+  chunking, `flush` after each file, never-finalized open frames,
+  arbitrary wire re-chunking, tiny-cap backpressure, native *and*
+  `LibZstd` adapter forms, reset reuse between transfers. Needs no
+  CLI. Documented in README's "openrsync-compatible wire contract";
+  keep both in sync when the streaming contract changes.
+- `spec/capabilities_spec.cr` capability helpers (`available?`,
+  level range, `version`, `SUPPORTS_*`); `spec/libzstd_compat_spec.cr`
+  the `LibZstd` adapter specs (see that bullet above).
 - `bench/bench.cr` release benchmark (stdlib only, no minitest).
-- `scripts/interop.sh` runs the CLI interoperability specs.
+- `scripts/interop.sh` runs the CLI interoperability specs
+  (`crystal spec spec/interop_spec.cr`, warning + skips without the
+  `zstd` CLI). Differential streaming verification beyond that lives
+  in `spec/streaming_differential_spec.cr` (see above) -- CLI specs
+  must `skip "zstd CLI not installed" unless zstd_cli` and honor
+  `ZSTD_SKIP_CLI=1` where the file already does.
 
 ## Build, test, lint
 
@@ -219,12 +242,103 @@ Formatting is enforced separately with `just format-check`.
   must skip verification only when `verify_checksum: false`.
 - Skippable frames (`0x184D2A50`..`0x184D2A5F`) carry a 4-byte little-endian
   payload size and are skipped; concatenated standard frames decode in order.
-- Nonzero dictionary ids are unsupported and must raise `UnsupportedError`;
-  trailing garbage after a frame and truncated input raise
-  `CorruptionError`.
+- Streaming state machines (README "Frame lifecycle" is the consumer
+  contract; keep it and the specs in sync): encoder
+  `feed`/`flush`/`finish`/`close`/`abandon` map to continue / flush
+  (`Last_Block = 0`) / finish (`Last_Block = 1` + optional checksum) /
+  open-seal (flush + seal, no final block/checksum) / immediate seal
+  (discard buffered + undrained). Only `finish` writes a final block
+  and checksum. Each call's output cap is its slice size (or the
+  explicit `max_output` of the `*_into` overloads, validated before
+  anything is consumed/written); output is always a prefix of the
+  unlimited-cap stream (verified identical at caps 1 and 16,383 over
+  large incompressible input). Resume cursor is
+  `Result#resume_input_offset` (== `input_consumed` for `feed`, 0 for
+  `flush`/`finish`/`close`/`abandon`); while `pending_output_size > 0`,
+  `feed` consumes no input and only drains. Per-frame state --
+  history (trimmed to the declared window after each block), repeat
+  offsets, previous-block FSE tables, incremental XXH64 -- persists
+  across `feed`/`flush` boundaries within a frame and resets on
+  `reset`/`close`/`abandon`; FSE tables and repeat offsets advance
+  only when a compressed block is actually emitted (raw/RLE fallbacks
+  leave decoder-visible state untouched). Streaming frame headers are
+  always unknown-content-size, non-single-segment, with a window
+  descriptor (default 8 MiB `0x68`; `window_size:`/`window_log:`
+  1 KiB..8 MiB, mutually exclusive, rounded up to a representable
+  value; emitted offsets never exceed the declared window).
+- Streaming decoder lifecycle: `feed`/`next_output` return
+  `NeedsInput`/`OutputFull`/`FrameComplete` only; `OpenEnded` is
+  returned solely by `end_input`/`close` (alias) when input ends
+  exactly at a flushed (`Last_Block = 0`) block boundary -- including
+  header-only open frames -- with all output drained. An open end
+  requires neither checksum nor FCS equality (over-declared FCS still
+  raises incrementally), but still rejects empty streams, partial
+  magic/header/skippable frames, partial block headers, truncated
+  block payloads/bitstreams, and partial checksums. Strict `finish`
+  requires complete frames and rejects open frames as truncated.
+  After any successful end, `feed`/`next_output` raise `Error` until
+  `reset`. Resumable parsing covers every field (magic, header
+  fields at most 18 buffered bytes, 3-byte block headers, payloads,
+  4-byte checksum, skippable size/payload); memory is bounded by one
+  block/payload + one decoded block + history capped at the frame
+  window (`history_size`/`buffered_history_size` alias,
+  `current_window_size`, `current_frame_decoded`; transiently
+  window + one block inside a single append, sampled between calls
+  it is <= window). `frame_header`/`frame_info` are non-nil only
+  while a standard frame is in progress. `decompress_chunk` loops
+  `feed` internally over bounded buffers (default 4096).
+- openrsync wire contract (the reason open frames exist): one
+  persistent context per transfer, input in <= `MAX_DATA_COUNT`
+  (16,383-byte) chunks, `flush` after each file, never `ZSTD_e_end` /
+  `finish`, no reset between files; the receiver ends input with
+  `end_input`/`close` expecting `OpenEnded`. Pinned by
+  `spec/openrsync_wire_spec.cr` (native and `LibZstd` forms) and
+  documented in README. When changing streaming semantics, update
+  that spec, the README lifecycle/contract sections, and the
+  `Zstd::LibZstd` adapter (`Continue`/`Flush`/`End` ->
+  `feed`/`flush`/`finish`; `Dctx#end_input`/`close` -> decoder
+  `end_input`) together.
+- `Zstd::LibZstd` adapter gotchas: buffers are reference types whose
+  `pos` is honored from a nonzero start; `compress_stream2` returns
+  bytes remaining to flush (0 = drained/frame complete) and `End`
+  absorbs remaining `src` input first under backpressure, while
+  `Flush` ignores `src` (re-offer it after). `Dctx#decompress_stream`
+  returns a `Result` (`Hint`/`OutputFull`/`FrameComplete`/`OpenEnded`,
+  `suggested_input_size` 0 at frame completion, `FRAME_INPUT_HINT`
+  = 131,075 before input) instead of the C return value. Errors
+  *raise* and are recorded in `ctx.last_error` (query via
+  `LibZstd.is_error`/`get_error_name`); `reset` is required after
+  `End`/`finish`/errors before reuse, `set_level` refuses mid-frame,
+  and levels are never clamped (`ArgumentError` outside
+  `min_clevel..max_clevel`). Checksum defaults **on** here vs
+  libzstd's default-off -- pass `checksum: false` to mirror libzstd.
+  The adapter stays pure Crystal: no C symbols, pointers, or dlopen.
+- Huffman/FSE encoder gotchas: Huffman literals cover the full
+  0-255 range in both encoders (direct tree headers for alphabets
+  ending at/below symbol 128; FSE-compressed weight headers, accuracy
+  log 6, above that up to 256 symbols; 1- or 4-stream selection by
+  actual section size against raw/RLE, raw is the fallback). Sequence
+  FSE mode is chosen per symbol type per block by encoded cost among
+  repeat/RLE/predefined/custom (LL/ML accuracy <= 9, OF <= 8); repeat
+  mode needs a previous block's table within the same frame and is
+  invalid for the first block. Keep `encoder.cr` and
+  `streaming_encoder.cr` emission in lockstep (they are deliberately
+  duplicated, self-contained implementations).
+- Raw content dictionaries are supported via `dictionary : Bytes? = nil`
+  on module APIs, `Encoder`/`Decoder`, `StreamingEncoder`/`StreamingDecoder`,
+  and `LibZstd` contexts. Dictionary bytes are history before frame output:
+  never emitted, never counted in output/FCS/checksum/`max_size`, copied at
+  construction (caller slice immutable), re-seeded per frame (`reset`).
+  Decoders may address the whole dictionary while decoded output <= window,
+  then only the last `window_size` bytes of dictionary/history; missing/wrong
+  dictionary raises clear `CorruptionError`. Encoders emit only offsets
+  within the declared window. Nonzero dictionary ids (formatted dictionaries)
+  are unsupported and must raise `UnsupportedError`; trailing garbage after a
+  frame and truncated input raise `CorruptionError`.
 - Encoder output must be standard frames decodable by the `zstd` CLI; keep
-  raw, RLE, and compressed block support, raw/RLE/Huffman literals, and
-  predefined FSE tables.
+  raw, RLE, and compressed block support, raw/RLE/Huffman literals (including
+  FSE-compressed weight headers), and predefined/RLE/custom/repeat FSE
+  sequence tables.
 
 ## Release process
 

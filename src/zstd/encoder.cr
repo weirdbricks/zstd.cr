@@ -2,6 +2,16 @@ module Zstd
   class Encoder
     getter level : Int32
     getter? checksum : Bool
+    # Raw-content dictionary configured for this encoder, if any
+    # (copied at construction; never mutated, never emitted).
+    # Match history on the first block is seeded with the dictionary
+    # tail bounded by the frame window (single-segment frames:
+    # content size; otherwise the declared 8 MiB window), so
+    # offsets may reference dictionary bytes; checksum and FCS
+    # cover the input only. The dictionary is not emitted and no
+    # dictionary id is written (raw dictionaries only; formatted
+    # dictionaries are issue #24).
+    getter dictionary : Bytes?
 
     HASH_LOG             = 16
     HASH_SIZE            = 1 << HASH_LOG
@@ -54,10 +64,13 @@ module Zstd
       end
     end
 
-    def initialize(@level : Int32 = DEFAULT_LEVEL, @checksum : Bool = true)
+    def initialize(@level : Int32 = DEFAULT_LEVEL, @checksum : Bool = true,
+                   dictionary : Bytes? = nil)
       if @level < MIN_LEVEL || @level > MAX_LEVEL
         raise ArgumentError.new("invalid zstd compression level #{@level}")
       end
+      @dictionary = dictionary ? dictionary.dup : nil
+      @frame_total_input = nil
     end
 
     def compress(data : String) : Bytes
@@ -66,12 +79,15 @@ module Zstd
 
     def compress(data : Bytes) : Bytes
       io = IO::Memory.new
+      @frame_total_input = data.size.to_u64
       write_frame_header(io, data.size)
       write_blocks(io, data)
       if @checksum
         write_u32_le_value(io, (XXH64.digest(data) & 0xFFFF_FFFF_u64).to_u32)
       end
       io.to_slice.dup
+    ensure
+      @frame_total_input = nil
     end
 
     private def write_frame_header(io : IO, length : Int32) : Nil
@@ -125,7 +141,7 @@ module Zstd
       while offset < data.size
         chunk_size = Math.min(MAX_BLOCK_SIZE, data.size - offset)
         chunk = data[offset, chunk_size]
-        repeats, tables = write_chunk(io, chunk, offset + chunk_size >= data.size, repeats, tables)
+        repeats, tables = write_chunk(io, chunk, offset + chunk_size >= data.size, repeats, tables, offset == 0)
         offset += chunk_size
       end
     end
@@ -174,13 +190,13 @@ module Zstd
 
     private def write_chunk(io : IO, chunk : Bytes, last : Bool,
                             repeats : {Int32, Int32, Int32},
-                            tables : SequencesState) : { {Int32, Int32, Int32}, SequencesState }
+                            tables : SequencesState, first_block : Bool = false) : { {Int32, Int32, Int32}, SequencesState }
       if all_same_byte?(chunk)
         write_block_header(io, last, BlockType::RLE, chunk.size)
         io.write_byte(chunk[0])
         return {repeats, tables}
       end
-      compressed, new_repeats, new_tables = encode_compressed_block(chunk, repeats, tables)
+      compressed, new_repeats, new_tables = encode_compressed_block(chunk, repeats, tables, first_block)
       if compressed
         if compressed.size < chunk.size
           write_block_header(io, last, BlockType::COMPRESSED, compressed.size)
@@ -222,39 +238,79 @@ module Zstd
       end
     end
 
+    # Dictionary tail prepended as match-only history, bounded by
+    # the effective frame window. Empty unless `first_block`.
+    private def dictionary_history(first_block : Bool) : Bytes
+      dict = first_block ? @dictionary : nil
+      return Bytes.empty unless dict
+      return Bytes.empty if dict.empty?
+      window = effective_max_offset_for(Bytes.empty)
+      tail = window >= dict.size.to_u64 ? dict.size : window.to_i32
+      tail > 0 ? dict[dict.size - tail, tail] : Bytes.empty
+    end
+
     private def encode_compressed_block(chunk : Bytes,
                                         repeats : {Int32, Int32, Int32},
-                                        tables : SequencesState) : {Bytes?, {Int32, Int32, Int32}, SequencesState}
+                                        tables : SequencesState,
+                                        first_block : Bool = false) : {Bytes?, {Int32, Int32, Int32}, SequencesState}
+      # Prepend the dictionary tail as match-only history on the
+      # first block only (later-block offsets are relative to the
+      # decoder's dictionary+preceding-output timeline, which this
+      # per-block matcher does not model -- matching existing
+      # behavior, which also keeps no cross-block history). The
+      # decompressor's window is the effective window here:
+      # single-segment frames use the content size, otherwise the
+      # declared 8 MiB window (descriptor `0x68`).
+      history = dictionary_history(first_block)
+      combined = if history.empty?
+                   chunk
+                 else
+                   joined = Bytes.new(history.size + chunk.size)
+                   joined[0, history.size].copy_from(history)
+                   joined[history.size, chunk.size].copy_from(chunk)
+                   joined
+                 end
       len = chunk.size
       literals = IO::Memory.new
       sequences = [] of Sequence
       head = Array(Int32).new(HASH_SIZE, -1)
-      prev = Array(Int32).new(len, -1)
+      prev = Array(Int32).new(combined.size, -1)
       depth = chain_depth
-      anchor = 0
-      pos = 0
-      while pos + 2 < len
-        candidate, match_len = find_match(chunk, pos, head, prev, depth)
+      hist = combined.size - len
+      max_offset = effective_max_offset_for(chunk)
+      # Pre-insert dictionary history positions so matches can seed
+      # from the dictionary (offsets are `pos - candidate` in the
+      # combined buffer, so dictionary-crossing copies are plain
+      # overlapping matches exactly as the decoder resolves them).
+      i = 0
+      while i < hist
+        insert_position(combined, i, head, prev)
+        i += 1
+      end
+      anchor = hist
+      pos = hist
+      while pos < combined.size - 2
+        candidate, match_len = find_match(combined, pos, head, prev, depth, max_offset)
         if candidate >= 0 && match_len >= 3
           lit_len = pos - anchor
-          literals.write(chunk[anchor, lit_len]) if lit_len > 0
+          literals.write(combined[anchor, lit_len]) if lit_len > 0
           sequences << Sequence.new(lit_len, pos - candidate, match_len)
           insert_end = pos + match_len
           i = pos
           while i < insert_end
-            insert_position(chunk, i, head, prev)
+            insert_position(combined, i, head, prev)
             i += 1
           end
           pos = insert_end
           anchor = pos
         else
-          insert_position(chunk, pos, head, prev)
+          insert_position(combined, pos, head, prev)
           pos += 1
         end
       end
       return {nil, repeats, tables} if sequences.empty?
-      if anchor < len
-        literals.write(chunk[anchor, len - anchor])
+      if anchor < combined.size
+        literals.write(combined[anchor, combined.size - anchor])
       end
       build_compressed_block(literals.to_slice, sequences, repeats, tables)
     end
@@ -267,8 +323,23 @@ module Zstd
       head[h] = pos
     end
 
+    private def effective_max_offset_for(_chunk : Bytes) : UInt64
+      # `chunk` is one block of a frame whose total size is tracked
+      # via `@frame_total_input` (set in `compress` before writing
+      # blocks). Falls back to the declared window when unset.
+      total = @frame_total_input
+      if total.nil?
+        MAX_OFFSET.to_u64
+      elsif total <= SINGLE_SEGMENT_LIMIT
+        total
+      else
+        MAX_OFFSET.to_u64
+      end
+    end
+
     private def find_match(chunk : Bytes, pos : Int32, head : Array(Int32),
-                           prev : Array(Int32), depth : Int32) : {Int32, Int32}
+                           prev : Array(Int32), depth : Int32,
+                           max_offset : UInt64 = MAX_OFFSET.to_u64) : {Int32, Int32}
       h = hash3(chunk, pos)
       candidate = head[h]
       best_pos = -1
@@ -277,7 +348,7 @@ module Zstd
       steps = 0
       while candidate >= 0 && steps < depth
         offset = pos - candidate
-        if offset > 0 && offset <= MAX_OFFSET
+        if offset > 0 && offset.to_u64 <= max_offset
           if chunk[candidate] == chunk[pos] &&
              chunk[candidate + 1] == chunk[pos + 1] &&
              chunk[candidate + 2] == chunk[pos + 2]
