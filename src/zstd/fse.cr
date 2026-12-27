@@ -13,8 +13,10 @@ module Zstd::FSE
     getter entries : Array(Entry)
     getter max_symbol : Int32
     getter normalized_counts : Array(Int32)?
+    property encode_codec : EncodeCodec?
 
     def initialize(@accuracy_log, @entries, @max_symbol, @normalized_counts = nil)
+      @encode_codec = nil
     end
 
     # True when *other* describes exactly the same decoding table:
@@ -189,119 +191,179 @@ module Zstd::FSE
     getter table : DecodeTable
     getter accuracy_log : Int32
 
+    @states_by_symbol : Array(Array(Int32))
+    @table_size : Int32
+    @direct : Array(UInt32)?
+
+    EMPTY             = 0xFFFF_FFFF_u32
+    UPDATE_BITS_SHIFT =              16
+
     def initialize(@table)
       @accuracy_log = @table.accuracy_log
+      entries = @table.entries
       max_symbol = 0
-      @table.entries.each do |entry|
+      entries.each do |entry|
         max_symbol = entry.symbol if entry.symbol > max_symbol
       end
-      @states_by_symbol = Array(Array(Int32)).new(max_symbol + 1) { |_| [] of Int32 }
-      @table.entries.each_with_index do |entry, index|
-        @states_by_symbol[entry.symbol] << index
+      states_by_symbol = Array(Array(Int32)).new(max_symbol + 1) { |_| [] of Int32 }
+      entries.each_with_index do |entry, index|
+        states_by_symbol[entry.symbol] << index
       end
-      @state_maps = Array(Array(UInt32)?).new(max_symbol + 1, nil)
+      @states_by_symbol = states_by_symbol
+      @table_size = entries.size
+      @direct = @accuracy_log <= 10 ? build_direct(states_by_symbol, entries) : nil
+    end
+
+    def self.for(table : DecodeTable) : EncodeCodec
+      existing = table.encode_codec
+      return existing if existing
+      codec = new(table)
+      table.encode_codec = codec
+      codec
     end
 
     def encode(codes : Array(Int32)) : {Int32, Array({Int32, Int32})}
+      initial_state, packed, _ = encode_with_cost(codes)
+      updates = Array({Int32, Int32}).new(packed.size) do |i|
+        value = packed[i]
+        {(value & 0xFFFF).to_i32, ((value >> UPDATE_BITS_SHIFT) & 0xF).to_i32}
+      end
+      {initial_state, updates}
+    end
+
+    def encode_with_cost(codes : Array(Int32)) : {Int32, Array(UInt32), Int32}
       n = codes.size
       raise ArgumentError.new("cannot encode empty symbol stream") if n == 0
-      states = states_for(codes[n - 1])
-      s_next = states[0]
-      updates = Array({Int32, Int32}).new(n - 1, {0, 0})
-      entries = @table.entries
-      states_by_symbol = @states_by_symbol
-      state_maps = @state_maps
+      codes_ptr = codes.to_unsafe
+      s_next = initial_state(codes_ptr[n - 1])
+      updates = Array(UInt32).new(n - 1, 0_u32)
+      updates_ptr = updates.to_unsafe
+      if direct = @direct
+        s_next, total_bits = encode_direct(codes_ptr, n, s_next, updates_ptr, direct)
+      else
+        s_next, total_bits = encode_fallback(codes_ptr, n, s_next, updates_ptr)
+      end
+      {s_next, updates, total_bits}
+    end
+
+    private def encode_direct(codes_ptr : Pointer(Int32), n : Int32, s_next : Int32,
+                              updates_ptr : Pointer(UInt32),
+                              direct : Array(UInt32)) : {Int32, Int32}
+      symbol_count = @states_by_symbol.size
+      table_size = @table_size
+      direct_ptr = direct.to_unsafe
+      total_bits = 0
       i = n - 2
       while i >= 0
-        found_state, found_value, found_bits = transition_for(codes[i], s_next,
-          states_by_symbol, state_maps, entries)
-        updates[i] = {found_value, found_bits}
-        s_next = found_state
+        symbol = codes_ptr[i]
+        if symbol < 0 || symbol >= symbol_count
+          raise ArgumentError.new("symbol #{symbol} outside FSE table")
+        end
+        packed = direct_ptr[symbol * table_size + s_next]
+        transition_error(symbol) if packed == EMPTY
+        value = (packed >> 14).to_u32
+        bits = ((packed >> 10) & 0xF).to_u32
+        updates_ptr[i] = value | (bits << UPDATE_BITS_SHIFT)
+        total_bits += bits.to_i32
+        s_next = (packed & 0x3FF).to_i32
         i -= 1
       end
-      {s_next, updates}
+      {s_next, total_bits}
     end
 
-    private def transition_for(symbol : Int32, s_next : Int32,
-                               states_by_symbol : Array(Array(Int32)),
-                               state_maps : Array(Array(UInt32)?),
-                               entries : Array(Entry)) : {Int32, Int32, Int32}
-      if symbol < 0 || symbol >= states_by_symbol.size
-        raise ArgumentError.new("symbol #{symbol} outside FSE table")
-      end
-      candidate_states = states_by_symbol[symbol]
-      if candidate_states.empty?
-        raise ArgumentError.new("symbol #{symbol} absent from FSE table")
-      end
-      if candidate_states.size > 4
-        transition_from_map(symbol, candidate_states, s_next, state_maps, entries)
-      else
-        transition_from_states(candidate_states, s_next, entries)
-      end
-    end
-
-    private def transition_from_map(symbol : Int32, candidate_states : Array(Int32),
-                                    s_next : Int32, state_maps : Array(Array(UInt32)?),
-                                    entries : Array(Entry)) : {Int32, Int32, Int32}
-      map = state_maps[symbol]
-      if map.nil?
-        map = build_state_map(candidate_states, entries)
-        state_maps[symbol] = map
-      end
-      if s_next < map.size
-        mapped = map[s_next]
-        if mapped != 0xFFFF_FFFF_u32
-          found_state = (mapped & 0x3FF).to_i32
-          found_bits = ((mapped >> 10) & 0xF).to_i32
-          found_value = (mapped >> 14).to_i32
-          return {found_state, found_value, found_bits}
+    private def encode_fallback(codes_ptr : Pointer(Int32), n : Int32, s_next : Int32,
+                                updates_ptr : Pointer(UInt32)) : {Int32, Int32}
+      symbol_count = @states_by_symbol.size
+      entries = @table.entries.to_unsafe
+      total_bits = 0
+      i = n - 2
+      while i >= 0
+        symbol = codes_ptr[i]
+        if symbol < 0 || symbol >= symbol_count
+          raise ArgumentError.new("symbol #{symbol} outside FSE table")
         end
-      end
-      raise ArgumentError.new("failed to find FSE predecessor state")
-    end
-
-    private def build_state_map(candidate_states : Array(Int32),
-                                entries : Array(Entry)) : Array(UInt32)
-      table_size = entries.size
-      map = Array(UInt32).new(table_size, 0xFFFF_FFFF_u32)
-      candidate_states.each do |state|
+        states = @states_by_symbol.to_unsafe[symbol]
+        if states.empty?
+          raise ArgumentError.new("symbol #{symbol} absent from FSE table")
+        end
+        state = find_predecessor(states, s_next, entries)
         entry = entries[state]
         bits = entry.nb_bits
-        baseline = entry.baseline
-        finish = baseline + (1 << bits)
-        finish = table_size if finish > table_size
-        state_bits = state.to_u32 | (bits.to_u32 << 10)
-        j = baseline
-        while j < finish
-          map[j] = state_bits | ((j - baseline).to_u32 << 14) if map[j] == 0xFFFF_FFFF_u32
-          j += 1
-        end
+        value = s_next - entry.baseline
+        updates_ptr[i] = value.to_u32 | (bits.to_u32 << UPDATE_BITS_SHIFT)
+        total_bits += bits
+        s_next = state
+        i -= 1
       end
-      map
+      {s_next, total_bits}
     end
 
-    private def transition_from_states(candidate_states : Array(Int32), s_next : Int32,
-                                       entries : Array(Entry)) : {Int32, Int32, Int32}
-      candidate_states.each do |state|
+    private def find_predecessor(states : Array(Int32), s_next : Int32,
+                                 entries : Pointer(Entry)) : Int32
+      states_ptr = states.to_unsafe
+      i = 0
+      count = states.size
+      while i < count
+        state = states_ptr[i]
         entry = entries[state]
         bits = entry.nb_bits
         baseline = entry.baseline
         if s_next >= baseline && s_next < baseline + (1 << bits)
-          return {state, s_next - baseline, bits}
+          return state
         end
+        i += 1
       end
       raise ArgumentError.new("failed to find FSE predecessor state")
     end
 
-    private def states_for(symbol : Int32) : Array(Int32)
+    private def initial_state(symbol : Int32) : Int32
       if symbol < 0 || symbol >= @states_by_symbol.size
         raise ArgumentError.new("symbol #{symbol} outside FSE table")
       end
-      states = @states_by_symbol[symbol]
+      states = @states_by_symbol.to_unsafe[symbol]
       if states.empty?
         raise ArgumentError.new("symbol #{symbol} absent from FSE table")
       end
-      states
+      states[0]
+    end
+
+    private def transition_error(symbol : Int32) : NoReturn
+      states = @states_by_symbol.to_unsafe[symbol]
+      if states.empty?
+        raise ArgumentError.new("symbol #{symbol} absent from FSE table")
+      end
+      raise ArgumentError.new("failed to find FSE predecessor state")
+    end
+
+    private def build_direct(states_by_symbol : Array(Array(Int32)),
+                             entries : Array(Entry)) : Array(UInt32)
+      table_size = entries.size
+      direct = Array(UInt32).new(states_by_symbol.size * table_size, EMPTY)
+      direct_ptr = direct.to_unsafe
+      entries_ptr = entries.to_unsafe
+      states_by_symbol.each_with_index do |states, symbol|
+        next if states.empty?
+        base = symbol * table_size
+        states_ptr = states.to_unsafe
+        i = 0
+        count = states.size
+        while i < count
+          state = states_ptr[i]
+          entry = entries_ptr[state]
+          bits = entry.nb_bits
+          baseline = entry.baseline
+          finish = Math.min(baseline + (1 << bits), table_size)
+          state_bits = state.to_u32 | (bits.to_u32 << 10)
+          j = baseline
+          while j < finish
+            idx = base + j
+            direct_ptr[idx] = state_bits | ((j - baseline).to_u32 << 14) if direct_ptr[idx] == EMPTY
+            j += 1
+          end
+          i += 1
+        end
+      end
+      direct
     end
   end
 
@@ -316,11 +378,18 @@ module Zstd::FSE
     getter description : Bytes?
     getter rle_symbol : Int32?
     getter initial_state : Int32
-    getter updates : Array({Int32, Int32})
+    getter packed_updates : Array(UInt32)
     getter cost_bits : Int32
 
     def initialize(@mode, @table, @description, @rle_symbol,
-                   @initial_state, @updates, @cost_bits)
+                   @initial_state, @packed_updates, @cost_bits)
+    end
+
+    def updates : Array({Int32, Int32})
+      Array({Int32, Int32}).new(@packed_updates.size) do |i|
+        value = @packed_updates[i]
+        {(value & 0xFFFF).to_i32, ((value >> 16) & 0xF).to_i32}
+      end
     end
   end
 
@@ -375,10 +444,9 @@ module Zstd::FSE
   private def self.try_plan(codes : Array(Int32), mode : Int32, table : DecodeTable,
                             header_bits : Int32, description : Bytes?,
                             rle_symbol : Int32?) : EncodePlan?
-    codec = EncodeCodec.new(table)
-    initial_state, updates = codec.encode(codes)
-    cost = header_bits + table.accuracy_log
-    updates.each { |_, bits| cost += bits }
+    codec = EncodeCodec.for(table)
+    initial_state, updates, update_bits = codec.encode_with_cost(codes)
+    cost = header_bits + table.accuracy_log + update_bits
     EncodePlan.new(mode, table, description, rle_symbol, initial_state, updates, cost)
   rescue ArgumentError
     nil

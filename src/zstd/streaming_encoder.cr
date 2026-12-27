@@ -1251,9 +1251,9 @@ module Zstd
         FSE::DecodeTable.predefined_offset, tables.of_table)
       ml_plan = FSE.plan_encoding(ml_codes, 52, 9,
         FSE::DecodeTable.predefined_match_length, tables.ml_table)
-      ll_updates = ll_plan.updates
-      of_updates = of_plan.updates
-      ml_updates = ml_plan.updates
+      ll_updates = ll_plan.packed_updates
+      of_updates = of_plan.packed_updates
+      ml_updates = ml_plan.packed_updates
       ops = [] of {UInt64, Int32}
       ops << {ll_plan.initial_state.to_u64, ll_plan.table.accuracy_log}
       ops << {of_plan.initial_state.to_u64, of_plan.table.accuracy_log}
@@ -1267,12 +1267,15 @@ module Zstd
         ops << {ml_extra.to_u64, ml_bits} if ml_bits > 0
         ops << {ll_extra.to_u64, ll_bits} if ll_bits > 0
         if i < n - 1
-          ll_value, ll_update_bits = ll_updates[i]
-          ml_value, ml_update_bits = ml_updates[i]
-          of_value, of_update_bits = of_updates[i]
-          ops << {ll_value.to_u64, ll_update_bits} if ll_update_bits > 0
-          ops << {ml_value.to_u64, ml_update_bits} if ml_update_bits > 0
-          ops << {of_value.to_u64, of_update_bits} if of_update_bits > 0
+          ll_packed = ll_updates[i]
+          ml_packed = ml_updates[i]
+          of_packed = of_updates[i]
+          ll_update_bits = ((ll_packed >> 16) & 0xF).to_i32
+          ml_update_bits = ((ml_packed >> 16) & 0xF).to_i32
+          of_update_bits = ((of_packed >> 16) & 0xF).to_i32
+          ops << {(ll_packed & 0xFFFF).to_u64, ll_update_bits} if ll_update_bits > 0
+          ops << {(ml_packed & 0xFFFF).to_u64, ml_update_bits} if ml_update_bits > 0
+          ops << {(of_packed & 0xFFFF).to_u64, of_update_bits} if of_update_bits > 0
         end
         i += 1
       end

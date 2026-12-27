@@ -85,22 +85,26 @@ module Zstd
         dictionary[dictionary.size - tail_size, tail_size]
       end
 
+      @[AlwaysInline]
       def dictionary? : Bool
         dict = @dictionary
         !dict.nil? && !dict.empty?
       end
 
+      @[AlwaysInline]
       def dictionary_size : UInt64
         dict = @dictionary
         dict ? dict.size.to_u64 : 0_u64
       end
 
+      @[AlwaysInline]
       def decoded_in_frame : UInt64
         (@size - @seed_size).to_u64
       end
 
       # Bytes a match at the current position may reference: dictionary
       # bytes precede frame output on the same virtual timeline.
+      @[AlwaysInline]
       def available_history_size : UInt64
         dictionary_size + decoded_in_frame
       end
@@ -121,6 +125,7 @@ module Zstd
         @block_start = @size - @seed_size
       end
 
+      @[AlwaysInline]
       def check_additional(additional : Int64) : Nil
         new_frame_size = decoded_in_frame.to_i64 + additional
         if frame_size = @fcs
@@ -138,6 +143,7 @@ module Zstd
         end
       end
 
+      @[AlwaysInline]
       private def ensure_capacity(additional : Int32) : Nil
         needed = @size + additional
         return if needed <= @buffer.size
@@ -151,6 +157,7 @@ module Zstd
         @buffer = resized
       end
 
+      @[AlwaysInline]
       def append_slice(bytes : Bytes) : Nil
         n = bytes.size
         return if n == 0
@@ -160,6 +167,7 @@ module Zstd
         @size += n
       end
 
+      @[AlwaysInline]
       def append_fill(byte : UInt8, count : Int32) : Nil
         return if count <= 0
         check_additional(count.to_i64)
@@ -168,6 +176,7 @@ module Zstd
         @size += count
       end
 
+      @[AlwaysInline]
       def append_match(offset : Int32, length : Int32) : Nil
         return if length <= 0
         check_additional(length.to_i64)
@@ -175,7 +184,9 @@ module Zstd
         if offset <= @size
           dest = @size
           src = dest - offset
-          if offset >= length
+          if length <= 32
+            copy_short_match(dest, src, offset, length)
+          elsif offset >= length
             @buffer[dest, length].copy_from(@buffer[src, length])
           else
             @buffer[dest, offset].copy_from(@buffer[src, offset])
@@ -197,6 +208,25 @@ module Zstd
           end
           @buffer[@size] = byte
           @size += 1
+        end
+      end
+
+      @[AlwaysInline]
+      private def copy_short_match(dest : Int32, src : Int32, offset : Int32,
+                                   length : Int32) : Nil
+        buf = @buffer.to_unsafe
+        src_ptr = buf + src
+        dst_ptr = buf + dest
+        i = 0
+        if offset >= length
+          while i + 8 <= length
+            (dst_ptr + i).as(UInt64*)[0] = (src_ptr + i).as(UInt64*)[0]
+            i += 8
+          end
+        end
+        while i < length
+          dst_ptr[i] = src_ptr[i]
+          i += 1
         end
       end
     end
@@ -742,6 +772,7 @@ module Zstd
       finish_sequences(context)
     end
 
+    @[AlwaysInline]
     private def decode_one_sequence(context : SequenceContext, last : Bool) : Nil
       ll_entry, of_entry, ml_entry = read_sequence_entries(context)
       ll_len, ml_len, offset_value = read_sequence_lengths(context.reader, ll_entry, of_entry, ml_entry)
@@ -757,6 +788,7 @@ module Zstd
       end
     end
 
+    @[AlwaysInline]
     private def read_sequence_entries(context : SequenceContext) : {FSE::Entry, FSE::Entry, FSE::Entry}
       ll_entry = lookup_entry(context.ll_table, context.ll_state, "literals length")
       of_entry = lookup_entry(context.of_table, context.of_state, "offset")
@@ -776,6 +808,7 @@ module Zstd
       {ll_entry, of_entry, ml_entry}
     end
 
+    @[AlwaysInline]
     private def read_sequence_lengths(reader : BitReader, ll_entry : FSE::Entry,
                                       of_entry : FSE::Entry,
                                       ml_entry : FSE::Entry) : {Int64, Int64, UInt64}
@@ -791,6 +824,7 @@ module Zstd
       {ll_len, ml_len, offset_value}
     end
 
+    @[AlwaysInline]
     private def resolve_offset(offset_value : UInt64, ll_zero : Bool,
                                r1 : UInt64, r2 : UInt64,
                                r3 : UInt64) : {UInt64, UInt64, UInt64, UInt64}
@@ -816,6 +850,7 @@ module Zstd
       end
     end
 
+    @[AlwaysInline]
     private def execute_sequence(context : SequenceContext, ll_len : Int64,
                                  ml_len : Int64, offset : UInt64) : Nil
       # Offset bounds are checked after literals are appended (the
@@ -845,6 +880,7 @@ module Zstd
       context.frame_state.append_match(offset.to_i32, ml_len.to_i32)
     end
 
+    @[AlwaysInline]
     private def validate_offset(offset : UInt64, state : FrameState) : Nil
       if offset == 0 || offset > Int32::MAX.to_u64
         raise CorruptionError.new("invalid match offset #{offset}")
@@ -871,6 +907,7 @@ module Zstd
       end
     end
 
+    @[AlwaysInline]
     private def next_state(table : FSE::DecodeTable, entry : FSE::Entry,
                            reader : BitReader, kind : String) : Int32
       updated = entry.baseline + read_bits_checked(reader, entry.nb_bits).to_i32
@@ -880,6 +917,7 @@ module Zstd
       updated
     end
 
+    @[AlwaysInline]
     private def finish_sequences(context : SequenceContext) : Nil
       reader = context.reader
       if reader.bits_remaining != 0 || reader.overread?
@@ -894,13 +932,16 @@ module Zstd
       context.frame_state.r3 = context.r3
     end
 
+    @[AlwaysInline]
     private def lookup_entry(table : FSE::DecodeTable, state : Int32, kind : String) : FSE::Entry
-      if state < 0 || state >= table.entries.size
+      entries = table.entries
+      if state < 0 || state >= entries.size
         raise CorruptionError.new("invalid #{kind} FSE state")
       end
-      table[state]
+      entries.to_unsafe[state]
     end
 
+    @[AlwaysInline]
     private def read_bits_checked(reader : BitReader, count : Int32) : UInt32
       return 0_u32 if count == 0
       if count < 0 || count > 31
