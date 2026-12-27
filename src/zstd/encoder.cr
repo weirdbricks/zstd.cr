@@ -204,7 +204,8 @@ module Zstd
     PARALLEL_MIN_SIZE = MAX_BLOCK_SIZE * 2
 
     def initialize(@level : Int32 = DEFAULT_LEVEL, @checksum : Bool = true,
-                   dictionary : Bytes? = nil, @workers : Int32 = 1)
+                   dictionary : Bytes? = nil, @workers : Int32 = 1,
+                   parsed_dictionary : Dictionary? = nil)
       if @level < MIN_LEVEL || @level > MAX_LEVEL
         raise ArgumentError.new("invalid zstd compression level #{@level}")
       end
@@ -212,7 +213,7 @@ module Zstd
         raise ArgumentError.new("invalid worker count #{@workers}: must be >= 1")
       end
       @standalone_blocks = false
-      @parsed_dictionary = Dictionary.parse(dictionary)
+      @parsed_dictionary = parsed_dictionary || Dictionary.parse(dictionary)
       @dictionary = @parsed_dictionary.try(&.content)
       @frame_total_input = nil
       @match_head = nil
@@ -246,7 +247,9 @@ module Zstd
       end
       blocks = data.size // MAX_BLOCK_SIZE
       blocks += 1 if data.size % MAX_BLOCK_SIZE != 0
-      io = IO::Memory.new(data.size + 64 + blocks * 3)
+      # Start small and let IO::Memory grow geometrically so compressible
+      # inputs do not reserve an input-sized output buffer up front.
+      io = IO::Memory.new(Math.min(data.size + 64 + blocks * 3, 1024))
       if data.size >= LONG_KEY_THRESHOLD
         if @level <= 3
           @key_mask = LONG_KEY_MASK
@@ -292,7 +295,11 @@ module Zstd
         raise ex if ex
       end
 
-      io = IO::Memory.new(data.size + 64 + ((data.size + MAX_BLOCK_SIZE - 1) // MAX_BLOCK_SIZE) * 3)
+      payload_size = 0
+      results.each do |chunk_blocks|
+        payload_size += chunk_blocks.size if chunk_blocks
+      end
+      io = IO::Memory.new(payload_size + 64)
       @frame_total_input = data.size.to_u64
       write_frame_header(io, data.size)
       results.each do |chunk_blocks|
@@ -338,9 +345,9 @@ module Zstd
                                    results : Array(Bytes?),
                                    errors : Array(Exception?)) : Thread
       Thread.new do
-        dict = idx == 0 ? @parsed_dictionary.try(&.bytes) : nil
+        parsed = idx == 0 ? @parsed_dictionary : nil
         enc = Encoder.new(level: @level, checksum: false,
-          dictionary: dict, workers: 1)
+          workers: 1, parsed_dictionary: parsed)
         results[idx] = enc.encode_blocks_only(data[start, length], is_last)
       rescue ex
         errors[idx] = ex
@@ -355,7 +362,7 @@ module Zstd
     protected def encode_blocks_only(data : Bytes, final_block : Bool) : Bytes
       blocks = data.size // MAX_BLOCK_SIZE
       blocks += 1 if data.size % MAX_BLOCK_SIZE != 0
-      io = IO::Memory.new(data.size + 64 + blocks * 3)
+      io = IO::Memory.new(Math.min(data.size + 64 + blocks * 3, 1024))
       @standalone_blocks = true
       if data.size >= LONG_KEY_THRESHOLD
         if @level <= 3
@@ -446,14 +453,10 @@ module Zstd
       tables = SequencesState.new
       history = dictionary_history
       bias = history.size
-      full = if history.empty?
-               data
-             else
-               joined = Bytes.new(bias + data.size)
-               joined[0, bias].copy_from(history)
-               joined[bias, data.size].copy_from(data)
-               joined
-             end
+      # Dictionary history is addressed virtually before the caller's
+      # input instead of joining it with the whole input into a new
+      # buffer; `MatchSource` reads the two ranges transparently.
+      source = MatchSource.new(data.to_unsafe, history.to_unsafe, bias, data.size)
       if history.empty? && write_special_paths(io, data, repeats, tables, final_block)
         return
       end
@@ -466,10 +469,9 @@ module Zstd
       key_mask = @key_mask
       match_start = @match_start
       head_ptr, prev_ptr = match_buffers(hash_log, ring_size)
-      data_ptr = full.to_unsafe
       i = 0
       while i < bias
-        insert_position(data_ptr, full.size, i, head_ptr, prev_ptr, hash_shift, chain_mask, key_mask)
+        insert_position(source, i, head_ptr, prev_ptr, hash_shift, chain_mask, key_mask)
         i += 1
       end
       offset = 0
@@ -478,7 +480,7 @@ module Zstd
         chunk = data[offset, chunk_size]
         last = final_block && offset + chunk_size >= data.size
         repeats, tables = write_chunk(io, chunk, last, repeats, tables,
-          full, bias + offset, head_ptr, prev_ptr, hash_shift, chain_mask, key_mask, match_start)
+          source, bias + offset, head_ptr, prev_ptr, hash_shift, chain_mask, key_mask, match_start)
         offset += chunk_size
       end
     end
@@ -640,6 +642,55 @@ module Zstd
       def with_tables(ll : FSE::DecodeTable, of : FSE::DecodeTable,
                       ml : FSE::DecodeTable) : SequencesState
         SequencesState.new(ll, of, ml)
+      end
+    end
+
+    # Virtual view over optional dictionary history immediately followed
+    # by the caller's input bytes. Positions are indexed on the combined
+    # logical timeline (`0...prefix_size` is the dictionary tail,
+    # `prefix_size...size` is the input) without materializing a joined
+    # whole-input copy. Matches crossing the prefix/input boundary read
+    # exactly the bytes a joined buffer would have contained.
+    private struct MatchSource
+      getter input : Pointer(UInt8)
+      getter prefix : Pointer(UInt8)
+      getter prefix_size : Int32
+      getter size : Int32
+
+      def initialize(@input : Pointer(UInt8), @prefix : Pointer(UInt8),
+                     @prefix_size : Int32, data_size : Int32)
+        @size = @prefix_size + data_size
+      end
+
+      @[AlwaysInline]
+      def byte_at(pos : Int32) : UInt8
+        if pos < @prefix_size
+          @prefix[pos]
+        else
+          @input[pos - @prefix_size]
+        end
+      end
+
+      @[AlwaysInline]
+      def load_u64(pos : Int32) : UInt64
+        if pos >= @prefix_size
+          Zstd.load_u64_le(@input + (pos - @prefix_size))
+        elsif pos + 8 <= @prefix_size
+          Zstd.load_u64_le(@prefix + pos)
+        else
+          raw = 0_u64
+          k = 0
+          while k < 8
+            raw |= byte_at(pos + k).to_u64 << (8 * k)
+            k += 1
+          end
+          raw
+        end
+      end
+
+      @[AlwaysInline]
+      def input_ptr(pos : Int32) : Pointer(UInt8)
+        @input + (pos - @prefix_size)
       end
     end
 
@@ -958,7 +1009,7 @@ module Zstd
 
     private def write_chunk(io : IO, chunk : Bytes, last : Bool,
                             repeats : {Int32, Int32, Int32},
-                            tables : SequencesState, full : Bytes, block_pos : Int32,
+                            tables : SequencesState, source : MatchSource, block_pos : Int32,
                             head_ptr : Pointer(Int32), prev_ptr : Pointer(Int32),
                             hash_shift : Int32, chain_mask : Int32,
                             key_mask : UInt64, match_start : Int32) : { {Int32, Int32, Int32}, SequencesState }
@@ -967,7 +1018,7 @@ module Zstd
         io.write_byte(chunk[0])
         return {repeats, tables}
       end
-      compressed, new_repeats, new_tables = encode_compressed_block(chunk, full, block_pos,
+      compressed, new_repeats, new_tables = encode_compressed_block(chunk, source, block_pos,
         repeats, tables, head_ptr, prev_ptr, hash_shift, chain_mask, key_mask, match_start)
       if compressed
         if compressed.size < chunk.size
@@ -1073,7 +1124,7 @@ module Zstd
       {head.to_unsafe, prev.to_unsafe}
     end
 
-    private def encode_compressed_block(chunk : Bytes, full : Bytes, block_pos : Int32,
+    private def encode_compressed_block(chunk : Bytes, source : MatchSource, block_pos : Int32,
                                         repeats : {Int32, Int32, Int32},
                                         tables : SequencesState,
                                         head_ptr : Pointer(Int32), prev_ptr : Pointer(Int32),
@@ -1083,7 +1134,6 @@ module Zstd
       @lit_size = 0
       @seq_count = 0
       flat = len >= 1024 && high_entropy?(chunk)
-      data_ptr = full.to_unsafe
       depth = chain_depth
       accept = match_accept_length
       max_offset_u64 = effective_max_offset_for
@@ -1091,17 +1141,17 @@ module Zstd
       fast_limit = block_pos + len - 8
       anchor = block_pos
       if flat
-        _, anchor = scan_fast_flat(data_ptr, fast_limit, anchor, block_pos,
+        _, anchor = scan_fast_flat(source, fast_limit, anchor, block_pos,
           head_ptr, hash_shift, max_offset, key_mask, match_start)
       else
-        _, anchor = scan_fast_matches(data_ptr, fast_limit, anchor, block_pos,
+        _, anchor = scan_fast_matches(source, fast_limit, anchor, block_pos,
           head_ptr, prev_ptr, hash_shift, chain_mask, depth, max_offset, accept,
           key_mask, match_start)
       end
       block_end = block_pos + len
       return {nil, repeats, tables} if @seq_count == 0
       if anchor < block_end
-        append_literals(data_ptr + anchor, block_end - anchor)
+        append_literals(source.input_ptr(anchor), block_end - anchor)
       end
       build_compressed_block(Slice.new(@lit_buf.to_unsafe, @lit_size),
         Slice.new(@seq_ptr, @seq_count), repeats, tables, len, flat)
@@ -1215,7 +1265,7 @@ module Zstd
       true
     end
 
-    private def scan_fast_flat(data_ptr : Pointer(UInt8),
+    private def scan_fast_flat(source : MatchSource,
                                fast_limit : Int32, anchor : Int32, pos : Int32,
                                head_ptr : Pointer(Int32),
                                hash_shift : Int32, max_offset : Int32,
@@ -1233,16 +1283,16 @@ module Zstd
           pos = tail_start if tail_start > pos
           next
         end
-        key = Zstd.load_u64_le(data_ptr + pos) & key_mask
+        key = source.load_u64(pos) & key_mask
         h = hash_key(key, hash_shift)
         head_value = head_ptr[h]
         head_ptr[h] = pos &+ 1
         if head_value > 0
-          match_len = flat_match_len(data_ptr, pos, key, head_value &- 1,
+          match_len = flat_match_len(source, pos, key, head_value &- 1,
             max_offset, size8, key_mask, match_start)
           if match_len >= 5
             lit_len = pos &- anchor
-            append_literals(data_ptr + anchor, lit_len) if lit_len > 0
+            append_literals(source.input_ptr(anchor), lit_len) if lit_len > 0
             push_seq(lit_len, pos &- (head_value &- 1), match_len)
             pos &+= match_len
             anchor = pos
@@ -1255,14 +1305,14 @@ module Zstd
       {pos, anchor}
     end
 
-    private def flat_match_len(data_ptr : Pointer(UInt8), pos : Int32, key : UInt64,
+    private def flat_match_len(source : MatchSource, pos : Int32, key : UInt64,
                                candidate : Int32, max_offset : Int32,
                                size : Int32, key_mask : UInt64, match_start : Int32) : Int32
       return 0 if candidate >= pos || pos &- candidate > max_offset
-      return 0 unless (Zstd.load_u64_le(data_ptr + candidate) & key_mask) == key
+      return 0 unless (source.load_u64(candidate) & key_mask) == key
       remaining = size &- pos
       max_len = remaining < MAX_MATCH_LENGTH ? remaining : MAX_MATCH_LENGTH
-      extend_match(data_ptr, candidate, pos, match_start, max_len)
+      extend_match(source, candidate, pos, match_start, max_len)
     end
 
     SEARCH_STRENGTH    =                         6
@@ -1272,7 +1322,7 @@ module Zstd
     LONG_KEY_THRESHOLD =                    65_536
     FLAT_PROBE_BYTES   =                      8192
 
-    private def scan_fast_matches(data_ptr : Pointer(UInt8),
+    private def scan_fast_matches(source : MatchSource,
                                   fast_limit : Int32, anchor : Int32, pos : Int32,
                                   head_ptr : Pointer(Int32), prev_ptr : Pointer(Int32),
                                   hash_shift : Int32, chain_mask : Int32,
@@ -1281,16 +1331,16 @@ module Zstd
       rep = 0
       size8 = fast_limit &+ 8
       while pos < fast_limit
-        key = Zstd.load_u64_le(data_ptr + pos) & key_mask
+        key = source.load_u64(pos) & key_mask
         if rep > 0 && rep <= pos
           cand = pos &- rep
-          if (Zstd.load_u64_le(data_ptr + cand) & key_mask) == key
+          if (source.load_u64(cand) & key_mask) == key
             remaining = size8 &- pos
             max_len = remaining < MAX_MATCH_LENGTH ? remaining : MAX_MATCH_LENGTH
-            rep_len = extend_match(data_ptr, cand, pos, match_start, max_len)
+            rep_len = extend_match(source, cand, pos, match_start, max_len)
             if rep_len >= 5
               lit_len = pos &- anchor
-              append_literals(data_ptr + anchor, lit_len) if lit_len > 0
+              append_literals(source.input_ptr(anchor), lit_len) if lit_len > 0
               push_seq(lit_len, rep, rep_len)
               pos &+= rep_len
               anchor = pos
@@ -1304,17 +1354,17 @@ module Zstd
         prev_ptr[pos & chain_mask] = candidate &+ 1
         head_ptr[h] = pos &+ 1
         if candidate >= 0
-          match_pos, match_len = find_match(data_ptr, pos, key, candidate, prev_ptr, chain_mask,
+          match_pos, match_len = find_match(source, pos, key, candidate, prev_ptr, chain_mask,
             depth, max_offset, accept, size8, key_mask, match_start)
           if match_pos >= 0
-            pos, rep = store_found_match(data_ptr, fast_limit &+ 1, anchor, pos, match_pos,
+            pos, rep = store_found_match(source, fast_limit &+ 1, anchor, pos, match_pos,
               match_len, head_ptr, prev_ptr, hash_shift, chain_mask, key_mask)
             anchor = pos
             next
           end
         end
         skip_end = skip_limit(pos, anchor, fast_limit)
-        insert_range(data_ptr, pos &+ 1, skip_end, head_ptr, prev_ptr, hash_shift, chain_mask, key_mask)
+        insert_range(source, pos &+ 1, skip_end, head_ptr, prev_ptr, hash_shift, chain_mask, key_mask)
         pos = skip_end
       end
       {pos, anchor}
@@ -1331,7 +1381,7 @@ module Zstd
       skip_end > fast_limit || skip_end < pos ? fast_limit : skip_end
     end
 
-    private def store_found_match(data_ptr : Pointer(UInt8), safe_end : Int32,
+    private def store_found_match(source : MatchSource, safe_end : Int32,
                                   anchor : Int32, pos : Int32,
                                   match_pos : Int32, match_len : Int32,
                                   head_ptr : Pointer(Int32), prev_ptr : Pointer(Int32),
@@ -1345,8 +1395,8 @@ module Zstd
       limit = pos &- anchor
       limit = match_pos if match_pos < limit
       while limit >= 8
-        w1 = Zstd.load_u64_le(data_ptr + (pos &- 8))
-        w2 = Zstd.load_u64_le(data_ptr + (match_pos &- 8))
+        w1 = source.load_u64(pos &- 8)
+        w2 = source.load_u64(match_pos &- 8)
         if w1 == w2
           pos &-= 8
           match_pos &-= 8
@@ -1360,29 +1410,29 @@ module Zstd
           limit = 0
         end
       end
-      while limit > 0 && data_ptr[match_pos &- 1] == data_ptr[pos &- 1]
+      while limit > 0 && source.byte_at(match_pos &- 1) == source.byte_at(pos &- 1)
         match_pos &-= 1
         pos &-= 1
         match_len &+= 1
         limit &-= 1
       end
       lit_len = pos &- anchor
-      append_literals(data_ptr + anchor, lit_len) if lit_len > 0
+      append_literals(source.input_ptr(anchor), lit_len) if lit_len > 0
       offset = pos &- match_pos
       push_seq(lit_len, offset, match_len)
       insert_end = pos &+ match_len
-      insert_range(data_ptr, pos &+ 1, insert_end < safe_end ? insert_end : safe_end,
+      insert_range(source, pos &+ 1, insert_end < safe_end ? insert_end : safe_end,
         head_ptr, prev_ptr, hash_shift, chain_mask, key_mask)
       {insert_end, offset}
     end
 
-    private def insert_range(data_ptr : Pointer(UInt8), first : Int32, limit : Int32,
+    private def insert_range(source : MatchSource, first : Int32, limit : Int32,
                              head_ptr : Pointer(Int32), prev_ptr : Pointer(Int32),
                              hash_shift : Int32, chain_mask : Int32,
                              key_mask : UInt64) : Nil
       i = first
       while i < limit
-        key = Zstd.load_u64_le(data_ptr + i) & key_mask
+        key = source.load_u64(i) & key_mask
         hash = hash_key(key, hash_shift)
         head_value = head_ptr[hash]
         prev_ptr[i & chain_mask] = head_value
@@ -1441,12 +1491,12 @@ module Zstd
     end
 
     @[AlwaysInline]
-    private def insert_position(data : Pointer(UInt8), size : Int32, pos : Int32,
+    private def insert_position(source : MatchSource, pos : Int32,
                                 head : Pointer(Int32), prev : Pointer(Int32),
                                 hash_shift : Int32, chain_mask : Int32,
                                 key_mask : UInt64) : Nil
-      return if pos > size &- 8
-      key = Zstd.load_u64_le(data + pos) & key_mask
+      return if pos > source.size &- 8
+      key = source.load_u64(pos) & key_mask
       h = hash_key(key, hash_shift)
       prev[pos & chain_mask] = head[h]
       head[h] = pos &+ 1
@@ -1467,7 +1517,7 @@ module Zstd
     end
 
     @[AlwaysInline]
-    private def find_match(data : Pointer(UInt8), pos : Int32, pos_key : UInt64,
+    private def find_match(source : MatchSource, pos : Int32, pos_key : UInt64,
                            candidate : Int32, prev : Pointer(Int32), chain_mask : Int32,
                            depth : Int32, max_offset : Int32, accept : Int32,
                            size : Int32, key_mask : UInt64, match_start : Int32) : {Int32, Int32}
@@ -1477,7 +1527,6 @@ module Zstd
       max_len = remaining < MAX_MATCH_LENGTH ? remaining : MAX_MATCH_LENGTH
       accept_limit = max_len < accept ? max_len : accept
       steps = 0
-      pos_ptr = data + pos
       pos_best_byte = 0_u8
       # `prev` is a ring sized to the window, so a slot for a candidate
       # within range is never overwritten by a newer position. Links
@@ -1487,13 +1536,13 @@ module Zstd
       offset_limit = max_offset < chain_mask ? max_offset : chain_mask
       while candidate >= 0 && candidate < pos && steps < depth
         break if pos &- candidate > offset_limit
-        if candidate_viable?(data, candidate, pos, pos_key, max_offset, best_len, pos_best_byte, key_mask)
-          len = extend_match(data, candidate, pos, match_start, max_len)
+        if candidate_viable?(source, candidate, pos, pos_key, max_offset, best_len, pos_best_byte, key_mask)
+          len = extend_match(source, candidate, pos, match_start, max_len)
           if len > best_len
             best_len = len
             best_pos = candidate
             break if best_len >= accept_limit
-            pos_best_byte = pos_ptr[best_len]
+            pos_best_byte = source.byte_at(pos + best_len)
           end
         end
         link = prev[candidate & chain_mask]
@@ -1504,14 +1553,13 @@ module Zstd
     end
 
     @[AlwaysInline]
-    private def candidate_viable?(data : Pointer(UInt8), candidate : Int32, pos : Int32,
+    private def candidate_viable?(source : MatchSource, candidate : Int32, pos : Int32,
                                   pos_key : UInt64, max_offset : Int32,
                                   best_len : Int32, pos_best_byte : UInt8,
                                   key_mask : UInt64) : Bool
       return false if pos &- candidate > max_offset
-      cand_ptr = data + candidate
-      (Zstd.load_u64_le(cand_ptr) & key_mask) == pos_key &&
-        (best_len < 5 || cand_ptr[best_len] == pos_best_byte)
+      (source.load_u64(candidate) & key_mask) == pos_key &&
+        (best_len < 5 || source.byte_at(candidate + best_len) == pos_best_byte)
     end
 
     @[AlwaysInline]
@@ -1524,6 +1572,21 @@ module Zstd
         len += 8
       end
       while len < max_len && data[candidate + len] == data[pos + len]
+        len += 1
+      end
+      len
+    end
+
+    @[AlwaysInline]
+    private def extend_match(source : MatchSource, candidate : Int32, pos : Int32,
+                             start : Int32, max_len : Int32) : Int32
+      len = start
+      while len + 8 <= max_len
+        diff = source.load_u64(candidate + len) ^ source.load_u64(pos + len)
+        return len + (diff.trailing_zeros_count >> 3) if diff != 0
+        len += 8
+      end
+      while len < max_len && source.byte_at(candidate + len) == source.byte_at(pos + len)
         len += 1
       end
       len

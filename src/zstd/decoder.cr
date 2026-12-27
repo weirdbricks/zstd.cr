@@ -174,7 +174,10 @@ module Zstd
         @buffer = self.class.allocate_output_buffer(initial + 32)
         @buffer[0, @seed_size].copy_from(seed) if @seed_size > 0
         @size = @seed_size
-        @dictionary = dictionary ? dictionary.dup : nil
+        # `dictionary` is owned by the Decoder (parsed once at
+        # construction) and never mutated, so frame states share it
+        # instead of copying it per frame.
+        @dictionary = dictionary
         # Formatted dictionaries seed the initial entropy/repeat
         # state (RFC 8878 section 5): repeat-mode sequence tables
         # and treeless Huffman literals may reference these tables
@@ -579,7 +582,7 @@ module Zstd
           elsif pos >= data_size
             return frame_output
           else
-            io = IO::Memory.new
+            io = IO::Memory.new(Math.max(frame_output.size, 64))
             io.write(frame_output) unless frame_output.empty?
             combined = io
           end
@@ -590,7 +593,7 @@ module Zstd
         end
       end
       if io = combined
-        io.to_slice.dup
+        io.to_slice
       else
         Bytes.empty
       end
