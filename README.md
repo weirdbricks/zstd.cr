@@ -130,9 +130,11 @@ encoder/decoder and `LibZstd` adapter stay single-threaded. Inputs smaller
 than two 128 KiB blocks (`262,144` bytes) always take the single-threaded
 path, so their output is byte-identical regardless of `workers`. Larger
 inputs are split deterministically for a given input and worker count:
-whole 128 KiB blocks are grouped into `min(workers, total_blocks)`
-contiguous chunks of `ceil(total_blocks / workers)` blocks, assigned in
-input order. Each chunk is compressed as standalone zstd blocks (raw
+whole 128 KiB blocks are distributed across exactly
+`min(workers, total_blocks)` contiguous chunks in input order. Each chunk
+gets `total_blocks / jobs` blocks and the first `total_blocks % jobs`
+chunks get one extra block, so chunk sizes differ by at most one block.
+Each chunk is compressed as standalone zstd blocks (raw
 offset encodings, predefined/custom/RLE FSE tables, fresh LZ77 history;
 the first chunk may also seed matches from a configured dictionary), and
 the block payloads are concatenated under one standard frame header with
