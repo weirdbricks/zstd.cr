@@ -319,8 +319,10 @@ module Zstd
       end
 
       private def prune_history : Nil
-        window = @window_size.to_i
-        return if @history.size <= window
+        # Compare in UInt64 so a window larger than Int32::MAX (accepted
+        # when the caller raises `max_window_size`) cannot overflow.
+        return if @history.size.to_u64 <= @window_size
+        window = @window_size.to_i32
         excess = @history.size - window
         kept = @history[excess, @history.size - excess]
         @history.clear

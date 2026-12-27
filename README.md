@@ -127,6 +127,13 @@ encoder.finish(out)
 encoder.reset
 ```
 
+```crystal
+encoder = Zstd::StreamingEncoder.new(level: 3, checksum: true)
+encoder.window_size # => 8388608_u64 by default
+# Smaller declared window (history/offsets bounded by it):
+# Zstd::StreamingEncoder.new(window_size: 65_536_u64) # or window_log: 16
+```
+
 End a session *without* finalizing the frame — no `Last_Block = 1`
 block and no checksum are written — with `close`/`abandon`:
 
@@ -149,8 +156,14 @@ The encoder keeps LZ77 history (a window spanning blocks), repeat-offset,
 checksum, and frame-header state across calls, so feeding one byte at a
 time produces byte-identical output to feeding large chunks. Frame
 headers use an unknown content size (non-single-segment with a window
-descriptor). IO overloads (`feed(input, io)`, `flush(io)`,
-`finish(io)`, `close(io)`) and `compress_to_io(input, output, chunk_size:)` stream
+descriptor; FCS flag 0 and no Frame_Content_Size field). By default the
+window descriptor declares an 8 MiB (8388608-byte) window, the largest
+this encoder supports; `window_size:` (bytes) or `window_log:`
+(base-2 exponent) configure a smaller declared window (1 KiB to 8 MiB;
+exactly one may be given), rounded up to the nearest representable
+window-descriptor value and exposed as `encoder.window_size`. Match
+emission never exceeds the declared window. IO overloads (`feed(input, io)`,
+`flush(io)`, `finish(io)`, `close(io)`) and `compress_to_io(input, output, chunk_size:)` stream
 without holding either side in memory.
 
 Errors derive from `Zstd::Error`:

@@ -49,6 +49,158 @@ module StreamingDecoderSpecHelpers
     collected.to_slice.dup
   end
 
+  # Entropy-rich deterministic payloads exercising Huffman literals,
+  # long literal runs, and overlapping matches. `kind` selects the
+  # shape; the CLI tests pick levels that emit custom FSE tables.
+  def sd_entropy_payload(kind : String, size : Int32) : Bytes
+    io = IO::Memory.new
+    case kind
+    when "skewed-words"
+      words = ["the", "quick", "brown", "fox", "jumps", "over", "lazy",
+               "dog", "zstd", "huffman", "fse", "stream", "block",
+               "literal", "sequence", "offset", "match", "window",
+               "entropy", "a", "ab", "abc", "hello", "world", "crystal",
+               "programming", "language", "data", "compression", "format"]
+      rng = Random.new(4242_u64)
+      while io.size < size
+        u = rng.rand
+        idx = (u * u * words.size).to_i
+        io.write(words[idx].to_slice)
+        io.write_byte(32_u8)
+      end
+    when "small-alphabet"
+      rng = Random.new(777_u64)
+      while io.size < size
+        io.write_byte("abcdefghij".byte_at(rng.rand(10)).to_u8)
+      end
+    when "overlap"
+      io.write(Bytes.new(512) { |i| (i % 7).to_u8 })
+      while io.size < size
+        io.write(("abcababcab" * 40).to_slice)
+      end
+    else
+      rng = Random.new(1234_u64)
+      while io.size < size
+        io.write_byte(rng.rand(256).to_u8)
+      end
+    end
+    io.to_slice[0, size].dup
+  end
+
+  # Length (bytes) of the literals section of a compressed block
+  # starting at `content`, or raise on a malformed header.
+  def sd_literals_section_length(content : Bytes) : Int32
+    fb = content[0]
+    sf = (fb >> 2) & 3_u8
+    if (fb & 3_u8) <= 1_u8
+      sd_raw_literals_length(content, fb, sf)
+    else
+      sd_huffman_literals_length(content, sf)
+    end
+  end
+
+  def sd_raw_literals_length(content : Bytes, fb : UInt8, sf : UInt8) : Int32
+    lh, regen = case sf
+                when 0_u8, 2_u8 then {1, (fb >> 3).to_i32}
+                when 1_u8
+                  {2, (Zstd.read_u16_le(content, 0).to_u32 >> 4).to_i32}
+                else
+                  {3, (Zstd.read_u24_le(content, 0) >> 4).to_i32}
+                end
+    (fb & 3_u8) == 0_u8 ? lh + regen : lh + 1
+  end
+
+  def sd_huffman_literals_length(content : Bytes, sf : UInt8) : Int32
+    lh, comp = case sf
+               when 0_u8, 1_u8
+                 v = Zstd.read_u24_le(content, 0)
+                 {3, ((v >> 14) & 0x3FF_u32).to_i32}
+               when 2_u8
+                 v = Zstd.read_u32_le(content, 0)
+                 {4, ((v >> 18) & 0x3FFF_u32).to_i32}
+               else
+                 v = Zstd.read_u32_le(content, 0).to_u64 |
+                     (content[4].to_u64 << 32)
+                 {5, ((v >> 22) & 0x3FFFF_u64).to_i32}
+               end
+    lh + comp
+  end
+
+  # Offset in `seq` just past the sequence count, modes byte, and any
+  # FSE/RLE table descriptions (0-prefixed) for a nonempty section.
+  def sd_seq_header_length(seq : Bytes) : Int32
+    s0 = seq[0].to_i32
+    cur = 1
+    count = s0
+    if s0 >= 255
+      count = seq[cur].to_i32 + (seq[cur + 1].to_i32 << 8) + 0x7F00
+      cur += 2
+    elsif s0 >= 128
+      count = ((s0 - 128) << 8) + seq[cur].to_i32
+      cur += 1
+    end
+    return cur if count == 0
+    m = seq[cur]
+    cur += 1
+    {(m >> 6) & 3_u8, (m >> 4) & 3_u8, (m >> 2) & 3_u8}.each_with_index do |mode, i|
+      cur += sd_seq_table_length(mode, i, seq, cur)
+    end
+    cur
+  end
+
+  def sd_seq_table_length(mode : UInt8, index : Int32, seq : Bytes,
+                          cur : Int32) : Int32
+    return 1 if mode == 1_u8
+    return 0 unless mode == 2_u8
+    kind = index == 0 ? :ll : index == 1 ? :of : :ml
+    maxsym = kind == :ll ? 35 : kind == :of ? 31 : 52
+    maxal = kind == :of ? 8 : 9
+    _t, consumed = Zstd::FSE.read_table_description(
+      seq[cur, seq.size - cur], maxsym, maxal)
+    consumed
+  end
+
+  # Absolute frame offsets delimiting a compressed block's sections:
+  # literals-section end and sequence-table-descriptions end
+  # (exclusive), so specs can assert splits land inside Huffman
+  # streams and FSE table descriptions.
+  def sd_compressed_section_bounds(frame : Bytes, block_index : Int32 = 0) : NamedTuple(lit_end: Int32, seq_tables_end: Int32, block_start: Int32, block_end: Int32)
+    pos = Zstd.frame_info(frame).header_size
+    blk = 0
+    loop do
+      value = Zstd.read_u24_le(frame, pos)
+      last = (value & 1_u32) != 0
+      block_type = ((value >> 1) & 3_u32).to_u8
+      block_size = (value >> 3).to_i32
+      payload_len = block_type == 1_u8 ? 1 : block_size
+      if blk == block_index
+        raise "block #{block_index} is not compressed" unless block_type == 2_u8
+        content = frame[pos + 3, block_size]
+        lit_len = sd_literals_section_length(content)
+        lit_end = pos + 3 + lit_len
+        seq = content[lit_len, content.size - lit_len]
+        return {lit_end: lit_end,
+                seq_tables_end: lit_end + sd_seq_header_length(seq),
+                block_start: pos, block_end: pos + 3 + block_size}
+      end
+      blk += 1
+      pos += 3 + payload_len
+      raise "no block #{block_index}" if last
+    end
+  end
+
+  # Decodes `frame` with a two-chunk split at `split`, with tiny output
+  # drains (size 2) in both phases.
+  def sd_decode_at_split(frame : Bytes, split : Int32, expected : Bytes) : Nil
+    decoder = Zstd::StreamingDecoder.new
+    collected = IO::Memory.new
+    collected.write(sd_collect(decoder, frame[0, split], 2))
+    collected.write(sd_collect(decoder, frame[split, frame.size - split], 2))
+    collected.write(streaming_finish(decoder))
+    assert_equal expected, collected.to_slice, "split #{split}"
+    nil
+  end
+
   def drain_or_finish(decoder : Zstd::StreamingDecoder, buffer : Bytes) \
      : Zstd::StreamingDecoder::Result
       if decoder.pending_output_size > 0
@@ -1454,5 +1606,209 @@ describe "zstd streaming decoder resumable block payloads" do
     collected = IO::Memory.new
     collected.write(streaming_finish(decoder))
     assert_nil decoder.frame_header, "header cleared after finish"
+  end
+end
+
+describe "zstd streaming decoder resumable compressed blocks" do
+  it "splits every offset of a pure compressed block with Huffman literals" do
+    data = sd_entropy_payload("small-alphabet", 6000)
+    frame = Zstd.compress(data, level: 19)
+    bounds = sd_compressed_section_bounds(frame, 0)
+    lit_type = frame[bounds[:block_start] + 3] & 3_u8
+    assert lit_type >= 2_u8, "fixture needs Huffman literals, got #{lit_type}"
+    assert_equal data, Zstd.decompress(frame), "fixture decodes in Decoder"
+    start = Zstd.frame_info(frame).header_size
+    (start..frame.size).each do |split|
+      sd_decode_at_split(frame, split, data)
+    end
+  end
+
+  it "splits every offset inside Huffman streams and FSE table descriptions" do
+    data = sd_entropy_payload("skewed-words", 9000)
+    frame = Zstd.compress(data, level: 9)
+    bounds = sd_compressed_section_bounds(frame, 0)
+    assert bounds[:seq_tables_end] > bounds[:lit_end],
+      "fixture needs FSE table descriptions"
+    assert bounds[:lit_end] - bounds[:block_start] > 20,
+      "fixture needs a multi-byte Huffman stream"
+    # Every split inside the literals (Huffman) stream, the sequence
+    # header/table descriptions, and the sequence bitstream.
+    (bounds[:block_start]..bounds[:block_end]).each do |split|
+      sd_decode_at_split(frame, split, data)
+    end
+    # Byte-at-a-time input with 1-byte output drains identically.
+    assert_equal data, streaming_decode(frame, input_chunk: 1,
+      output_size: 1), "byte-at-a-time with 1-byte output"
+  end
+
+  it "resumes mid-literal copy and mid-overlapping-match with tiny outputs" do
+    data = sd_entropy_payload("overlap", 30_000)
+    frame = Zstd.compress(data, level: 19)
+    [1, 2, 7].each do |out_size|
+      assert_equal data, streaming_decode(frame, input_chunk: 4096,
+        output_size: out_size), "output size #{out_size}"
+      assert_equal data, streaming_decode(frame, input_chunk: 1,
+        output_size: out_size), "byte input, output size #{out_size}"
+    end
+    # Decompress_chunk with max_output 1 reassembles without loss.
+    decoder = Zstd::StreamingDecoder.new
+    collected = IO::Memory.new
+    offset = 0
+    while offset < frame.size
+      piece = frame[offset, Math.min(997, frame.size - offset)]
+      collected.write(decoder.decompress_chunk(piece, max_output: 1))
+      offset += piece.size
+    end
+    collected.write(streaming_finish(decoder))
+    assert_equal data, collected.to_slice, "decompress_chunk max_output 1"
+    # Empty output buffers interleaved with draining lose nothing.
+    decoder2 = Zstd::StreamingDecoder.new
+    result = decoder2.feed(frame, Bytes.empty)
+    assert_equal 0, result.output_produced, "empty output produces nothing"
+    collected2 = IO::Memory.new
+    loop do
+      buffer = Bytes.new(7)
+      step = decoder2.pending_output_size > 0 ? decoder2.next_output(buffer) : decoder2.finish(buffer)
+      collected2.write(buffer[0, step.output_produced]) \
+        if step.output_produced > 0
+      break if decoder2.finished?
+    end
+    assert_equal data, collected2.to_slice, "empty-output then drain by 7"
+  end
+
+  it "decodes huge-window frames without overflow when max window raised" do
+    io = IO::Memory.new
+    io.write_bytes(Zstd::MAGIC, IO::ByteFormat::LittleEndian)
+    io.write_byte(0x00_u8)
+    io.write_byte(0xF8_u8) # window 2^41, above Int32::MAX
+    payload = Bytes.new(100) { 0x61_u8 }
+    block_header = 1_u32 | (100_u32 << 3)
+    io.write(sd_le_bytes(block_header, 3))
+    io.write(payload)
+    frame = io.to_slice.dup
+    assert Zstd.frame_info(frame).window_size > Int32::MAX.to_u64,
+      "fixture window exceeds Int32::MAX"
+    decoder = Zstd::StreamingDecoder.new(max_window_size: 1_u64 << 42)
+    collected = IO::Memory.new
+    collected.write(sd_collect(decoder, frame[0, 7], 2))
+    collected.write(sd_collect(decoder, frame[7, frame.size - 7], 2))
+    collected.write(streaming_finish(decoder))
+    assert_equal payload, collected.to_slice, "huge window raw payload"
+  end
+end
+
+describe "zstd streaming decoder CLI compressed block boundaries" do
+  it "splits every offset of a CLI minus19 Huffman and FSE frame" do
+    skip "zstd CLI not installed" unless zstd_cli
+    data = sd_entropy_payload("skewed-words", 24_000)
+    frame = zstd_cli_compress(data, ["-19"])
+    bounds = sd_compressed_section_bounds(frame, 0)
+    lit_type = frame[bounds[:block_start] + 3] & 3_u8
+    assert_equal 2_u8, lit_type, "fixture has expanded Huffman table"
+    assert bounds[:seq_tables_end] > bounds[:lit_end],
+      "fixture has FSE table descriptions"
+    assert_equal data, Zstd.decompress(frame), "fixture decodes in Decoder"
+    assert_equal data, zstd_cli_decompress(frame), "fixture decodes in CLI"
+    (bounds[:block_start]..bounds[:block_end]).each do |split|
+      sd_decode_at_split(frame, split, data)
+    end
+  end
+
+  it "splits every offset of a CLI frame with a long Huffman literal run" do
+    skip "zstd CLI not installed" unless zstd_cli
+    data = sd_entropy_payload("small-alphabet", 6000)
+    frame = zstd_cli_compress(data, ["-19"])
+    bounds = sd_compressed_section_bounds(frame, 0)
+    lit_type = frame[bounds[:block_start] + 3] & 3_u8
+    assert lit_type >= 2_u8, "fixture needs Huffman literals, got #{lit_type}"
+    assert bounds[:lit_end] - bounds[:block_start] > 1000,
+      "fixture needs a long Huffman literal section"
+    assert_equal data, Zstd.decompress(frame), "fixture decodes in Decoder"
+    # Every split inside the first block, draining with 7-byte output.
+    (bounds[:block_start]..bounds[:block_end]).each do |split|
+      decoder = Zstd::StreamingDecoder.new
+      collected = IO::Memory.new
+      collected.write(sd_collect(decoder, frame[0, split], 7))
+      collected.write(sd_collect(decoder,
+        frame[split, frame.size - split], 7))
+      collected.write(streaming_finish(decoder))
+      assert_equal data, collected.to_slice, "split #{split}"
+    end
+    [1, 2, 7].each do |out_size|
+      assert_equal data, streaming_decode(frame, input_chunk: 8192,
+        output_size: out_size), "output size #{out_size}"
+    end
+  end
+
+  it "preserves repeat FSE modes and treeless literals across blocks from CLI" do
+    skip "zstd CLI not installed" unless zstd_cli
+    # 400 KiB over a 10-symbol alphabet: CLI -19 emits repeat FSE
+    # modes (mode 3) in the last block; CLI -3 emits treeless Huffman
+    # literals (lit_type 3) after the first block. Both reuse tables
+    # built in earlier blocks of the same frame.
+    data = sd_entropy_payload("small-alphabet", 400_000)
+    frame19 = zstd_cli_compress(data, ["-19"])
+    assert_equal 4, sd_block_header_offsets(frame19).size,
+      "minus19 fixture is multi-block"
+    last_bounds = sd_compressed_section_bounds(frame19, 3)
+    assert_equal data, Zstd.decompress(frame19), "minus19 decodes in Decoder"
+    assert_equal data, streaming_decode(frame19, input_chunk: 8192,
+      output_size: 511), "minus19 repeat modes chunked"
+    assert_equal data, streaming_decode(frame19, input_chunk: 1,
+      output_size: 4099), "minus19 repeat modes byte-at-a-time"
+    # Sampled splits inside the repeat-mode block (block 3); every
+    # split here would re-decode 400 KiB per offset.
+    sampled = [] of Int32
+    s = last_bounds[:block_start]
+    while s <= last_bounds[:block_end]
+      sampled << s
+      s += 997
+    end
+    sampled << last_bounds[:block_end]
+    sampled.each do |split|
+      sd_decode_at_split(frame19, split, data)
+    end
+    frame3 = zstd_cli_compress(data, ["-3"])
+    blocks3 = sd_block_header_offsets(frame3)
+    assert blocks3.size >= 2, "minus3 fixture is multi-block"
+    second_pos = blocks3[1]
+    assert_equal 3_u8, frame3[second_pos + 3] & 3_u8,
+      "minus3 second block uses treeless literals"
+    assert_equal data, Zstd.decompress(frame3), "minus3 decodes in Decoder"
+    assert_equal data, streaming_decode(frame3, input_chunk: 1,
+      output_size: 4099), "minus3 treeless literals byte-at-a-time"
+    # Sampled splits inside the treeless second block.
+    b2 = sd_compressed_section_bounds(frame3, 1)
+    treeless_splits = [] of Int32
+    s2 = b2[:block_start]
+    while s2 <= b2[:block_end]
+      treeless_splits << s2
+      s2 += 997
+    end
+    treeless_splits << b2[:block_end]
+    treeless_splits.each do |split|
+      decoder = Zstd::StreamingDecoder.new
+      collected = IO::Memory.new
+      collected.write(sd_collect(decoder, frame3[0, split], 13))
+      collected.write(sd_collect(decoder,
+        frame3[split, frame3.size - split], 13))
+      collected.write(streaming_finish(decoder))
+      assert_equal data, collected.to_slice, "treeless split #{split}"
+    end
+  end
+
+  it "resumes overlapping matches from CLI frames with output sizes 1, 2, and 7" do
+    skip "zstd CLI not installed" unless zstd_cli
+    data = sd_entropy_payload("overlap", 40_000)
+    ["-19", "-3"].each do |level|
+      frame = zstd_cli_compress(data, [level])
+      assert_equal data, Zstd.decompress(frame), "level #{level} Decoder"
+      [1, 2, 7].each do |out_size|
+        assert_equal data, streaming_decode(frame, input_chunk: 4096,
+          output_size: out_size), "level #{level} output #{out_size}"
+      end
+      # Cross-check the CLI itself accepts the fixture.
+      assert_equal data, zstd_cli_decompress(frame), "level #{level} CLI"
+    end
   end
 end

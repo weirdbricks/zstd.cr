@@ -9,8 +9,15 @@ module StreamingEncoderSpecHelpers
                          output_size : Int32 = 4096,
                          flush_at : Array(Int32) = [] of Int32,
                          checksum : Bool = true,
-                         level : Int32 = 3) : Bytes
-    encoder = Zstd::StreamingEncoder.new(level: level, checksum: checksum)
+                         level : Int32 = 3,
+                         window_size : UInt64? = nil,
+                         window_log : Int32? = nil) : Bytes
+    encoder = if (ws = window_size) || (wl = window_log)
+                Zstd::StreamingEncoder.new(level: level, checksum: checksum,
+                  window_size: ws, window_log: wl)
+              else
+                Zstd::StreamingEncoder.new(level: level, checksum: checksum)
+              end
     collected = IO::Memory.new
     flush_index = 0
     offset = 0
@@ -174,6 +181,43 @@ module StreamingEncoderSpecHelpers
       io.write("the quick brown fox jumps over the lazy dog 012345679 ".to_slice)
     end
     io.to_slice[0, size].dup
+  end
+
+  # Decodes a complete frame incrementally with StreamingDecoder
+  # (chunked feed, bounded output, finish at the frame boundary).
+  def streaming_decode_complete(frame : Bytes, input_chunk : Int32 = 4096,
+                                output_size : Int32 = 4096) : Bytes
+    decoder = Zstd::StreamingDecoder.new
+    collected = IO::Memory.new
+    offset = 0
+    while offset < frame.size
+      end_pos = Math.min(offset + input_chunk, frame.size)
+      chunk_offset = 0
+      while chunk_offset < end_pos - offset
+        buffer = Bytes.new(output_size)
+        result = decoder.feed(frame[offset + chunk_offset, end_pos - offset - chunk_offset], buffer)
+        collected.write(buffer[0, result.output_produced]) if result.output_produced > 0
+        chunk_offset += result.input_consumed
+        if result.input_consumed == 0 && result.output_produced == 0
+          flunk "streaming decoder made no progress"
+        end
+      end
+      offset = end_pos
+    end
+    loop do
+      buffer = Bytes.new(output_size)
+      result = if decoder.pending_output_size > 0 && !decoder.finished?
+                 decoder.next_output(buffer)
+               else
+                 decoder.finish(buffer)
+               end
+      collected.write(buffer[0, result.output_produced]) if result.output_produced > 0
+      break if decoder.finished?
+      if result.output_produced == 0 && decoder.pending_output_size == 0
+        flunk "streaming decoder did not finish"
+      end
+    end
+    collected.to_slice.dup
   end
 end
 
@@ -598,6 +642,129 @@ describe "zstd streaming encoder interop" do
     assert_equal nil, info.frame_content_size, "unknown size"
     refute info.single_segment?, "not single segment"
     assert_equal 6, info.header_size, "magic + descriptor + window"
+  end
+end
+
+describe "zstd streaming encoder unknown content size headers" do
+  it "raw header bytes declare no content size and a window descriptor" do
+    [true, false].each do |checksum|
+      frame_bytes = streaming_compress(compressible_pattern(5000), checksum: checksum)
+      assert_equal 0x28, frame_bytes[0], "magic byte 0"
+      assert_equal 0xB5, frame_bytes[1], "magic byte 1"
+      assert_equal 0x2F, frame_bytes[2], "magic byte 2"
+      assert_equal 0xFD, frame_bytes[3], "magic byte 3"
+      descriptor = frame_bytes[4]
+      assert_equal 0_u8, (descriptor >> 6) & 0x03_u8, "FCS flag absent checksum=#{checksum}"
+      assert_equal 0_u8, descriptor & 0x20_u8, "single-segment off checksum=#{checksum}"
+      assert_equal 0_u8, descriptor & 0x08_u8, "reserved bit off checksum=#{checksum}"
+      assert_equal(checksum ? 1_u8 : 0_u8, (descriptor >> 2) & 0x01_u8, "checksum bit checksum=#{checksum}")
+      assert_equal 0_u8, descriptor & 0x03_u8, "dictionary id flag absent checksum=#{checksum}"
+      assert_equal 0x68_u8, frame_bytes[5], "default 8 MiB window descriptor checksum=#{checksum}"
+      info = Zstd.frame_info(frame_bytes)
+      assert_equal 0_u8, info.frame_content_size_flag, "frame_info FCS flag checksum=#{checksum}"
+      assert_equal nil, info.frame_content_size, "frame_info unknown size checksum=#{checksum}"
+      assert_equal 8_388_608_u64, info.window_size, "frame_info window size checksum=#{checksum}"
+      assert_equal 6, info.header_size, "frame_info header size checksum=#{checksum}"
+    end
+  end
+
+  it "default window is 8 MiB and configurable windows round up to descriptor values" do
+    encoder = Zstd::StreamingEncoder.new
+    assert_equal 8_388_608_u64, encoder.window_size, "default window size"
+    assert_equal 0x68_u8, encoder.window_descriptor, "default window descriptor"
+    assert_equal 23, encoder.window_log, "default window log"
+    assert_equal 8_388_608_u64, Zstd::StreamingEncoder::MAX_WINDOW_SIZE, "max window constant"
+    assert_equal 1024_u64, Zstd::StreamingEncoder::MIN_WINDOW_SIZE, "min window constant"
+    assert_equal 1024_u64, Zstd::StreamingEncoder.new(window_size: 1024_u64).window_size, "1 KiB exact"
+    assert_equal 0x00_u8, Zstd::StreamingEncoder.new(window_size: 1024_u64).window_descriptor, "1 KiB descriptor"
+    assert_equal 65_536_u64, Zstd::StreamingEncoder.new(window_size: 65_536_u64).window_size, "64 KiB exact"
+    assert_equal 0x30_u8, Zstd::StreamingEncoder.new(window_size: 65_536_u64).window_descriptor, "64 KiB descriptor"
+    assert_equal 106_496_u64, Zstd::StreamingEncoder.new(window_size: 100_000_u64).window_size, "100000 rounds up to 106496"
+    assert_equal 1152_u64, Zstd::StreamingEncoder.new(window_size: 1025_u64).window_size, "1025 rounds up to 1152"
+    assert_equal 65_536_u64, Zstd::StreamingEncoder.new(window_log: 16).window_size, "window_log 16"
+    assert_equal 8_388_608_u64, Zstd::StreamingEncoder.new(window_log: 23).window_size, "window_log 23"
+    assert_equal 8_388_608_u64, Zstd::StreamingEncoder.effective_window_size(8_388_608_u64), "effective at max"
+    assert_equal 1024_u64, Zstd::StreamingEncoder.effective_window_size(1024_u64), "effective at min"
+  end
+
+  it "rejects out of range and conflicting window configuration" do
+    assert_raises(ArgumentError) { Zstd::StreamingEncoder.new(window_size: 0_u64) }
+    assert_raises(ArgumentError) { Zstd::StreamingEncoder.new(window_size: 1023_u64) }
+    assert_raises(ArgumentError) { Zstd::StreamingEncoder.new(window_size: 8_388_609_u64) }
+    assert_raises(ArgumentError) { Zstd::StreamingEncoder.new(window_log: 9) }
+    assert_raises(ArgumentError) { Zstd::StreamingEncoder.new(window_log: 24) }
+    assert_raises(ArgumentError) { Zstd::StreamingEncoder.new(window_log: -1) }
+    assert_raises(ArgumentError) { Zstd::StreamingEncoder.new(window_size: 65_536_u64, window_log: 16) }
+  end
+
+  it "small and large streams roundtrip with checksum on and off" do
+    [Bytes.empty, "x".to_slice, compressible_pattern(5000), random_bytes(4096, 42_u64)].each do |data|
+      [true, false].each do |checksum|
+        frame_bytes = streaming_compress(data, checksum: checksum)
+        info = Zstd.frame_info(frame_bytes)
+        assert_equal nil, info.frame_content_size, "unknown size len=#{data.size} checksum=#{checksum}"
+        assert_equal checksum, info.content_checksum?, "checksum flag len=#{data.size} checksum=#{checksum}"
+        assert_equal data, Zstd.decompress(frame_bytes), "one-shot roundtrip len=#{data.size} checksum=#{checksum}"
+        assert_equal data, streaming_decode_complete(frame_bytes, 777, 333), "streaming roundtrip len=#{data.size} checksum=#{checksum}"
+      end
+    end
+    large = compressible_pattern(200_000)
+    [true, false].each do |checksum|
+      frame_bytes = streaming_compress(large, checksum: checksum, input_chunk: 8192)
+      assert_equal large, Zstd.decompress(frame_bytes), "large one-shot checksum=#{checksum}"
+      assert_equal large, streaming_decode_complete(frame_bytes, 8192, 4096), "large streaming checksum=#{checksum}"
+    end
+  end
+
+  it "configured smaller window trims history and still decodes everywhere" do
+    data = compressible_pattern(300_000)
+    [1024_u64, 65_536_u64].each do |requested|
+      [true, false].each do |checksum|
+        frame_bytes = streaming_compress(data, checksum: checksum, window_size: requested)
+        info = Zstd.frame_info(frame_bytes)
+        assert_equal requested, info.window_size, "header window matches requested #{requested} checksum=#{checksum}"
+        assert_equal nil, info.frame_content_size, "unknown size window=#{requested}"
+        refute info.single_segment?, "not single segment window=#{requested}"
+        assert_equal data, Zstd.decompress(frame_bytes), "one-shot decodes small window=#{requested} checksum=#{checksum}"
+        assert_equal data, streaming_decode_complete(frame_bytes, 4096, 1024), "streaming decodes small window=#{requested} checksum=#{checksum}"
+      end
+    end
+  end
+
+  it "configured smaller window still works via CLI and after reset" do
+    skip "zstd CLI not installed" unless zstd_cli
+    data = compressible_pattern(200_000)
+    frame_bytes = streaming_compress(data, window_size: 65_536_u64)
+    assert_equal 65_536_u64, Zstd.frame_info(frame_bytes).window_size, "CLI frame window"
+    assert_equal data, zstd_cli_decompress(frame_bytes), "CLI decodes small-window frame"
+    encoder = Zstd::StreamingEncoder.new(window_size: 65_536_u64)
+    output = IO::Memory.new
+    encoder.compress_to_io(IO::Memory.new(data), output, chunk_size: 8192)
+    assert_equal data, zstd_cli_decompress(output.to_slice.dup), "CLI decodes compress_to_io small window"
+    encoder.reset
+    assert_equal 65_536_u64, encoder.window_size, "window survives reset"
+    output2 = IO::Memory.new
+    encoder.compress_to_io(IO::Memory.new(data), output2, chunk_size: 8192)
+    assert_equal 65_536_u64, Zstd.frame_info(output2.to_slice.dup).window_size, "window after reset"
+    assert_equal data, Zstd.decompress(output2.to_slice.dup), "roundtrip after reset"
+  end
+
+  it "window_log and flush and close paths emit the configured window" do
+    data = compressible_pattern(10_000)
+    frame_bytes = streaming_compress(data, window_log: 16)
+    assert_equal 65_536_u64, Zstd.frame_info(frame_bytes).window_size, "window_log header"
+    assert_equal data, Zstd.decompress(frame_bytes), "window_log roundtrip"
+    encoder = Zstd::StreamingEncoder.new(window_size: 65_536_u64, checksum: false)
+    collected = IO::Memory.new
+    buffer = Bytes.new(8192)
+    encoder.feed(data, buffer)
+    flushed = encoder.flush(buffer)
+    collected.write(buffer[0, flushed.output_written]) if flushed.output_written > 0
+    assert_equal 65_536_u64, Zstd.frame_info(collected.to_slice.dup).window_size, "flushed prefix window"
+    encoder.reset
+    encoder.feed(data, buffer)
+    drain_close(encoder, collected, 8192)
+    assert_equal 65_536_u64, encoder.window_size, "window retained through close"
   end
 end
 

@@ -45,7 +45,14 @@ Hard constraints:
   (`StreamingEncoder` feed/flush/finish/close/abandon-result state machine): pending
   input/output buffers, LZ77 history window and repeat offsets across
   blocks, incremental xxHash64 checksum, unknown-content-size frame
-  header, IO overloads and `compress_to_io`. `flush` and `close` write
+  header, IO overloads and `compress_to_io`. The frame header is always
+  unknown-content-size (FCS flag 0, no Frame_Content_Size field,
+  non-single-segment) with a window descriptor: 8 MiB (`0x68`) by
+  default, or a smaller configured window via `window_size:` /
+  `window_log:` (1 KiB..8 MiB, rounded up to a representable
+  descriptor value, exposed as `#window_size`/`#window_descriptor`;
+  match history and emitted offsets are bounded by the declared
+  window). `flush` and `close` write
   non-final blocks only (`Last_Block = 0`); `close` drains pending flushed
   output before sealing with `Status::Closed` (no final block/checksum),
   `abandon` discards buffered input/pending output immediately, and

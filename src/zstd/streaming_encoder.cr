@@ -40,9 +40,10 @@ module Zstd
   #   also require a `reset` before reuse.
   #
   # Frame headers are emitted lazily with an unknown content size
-  # (single-segment flag off, window descriptor present), because the total
-  # size is not known up front in streaming mode. The window descriptor byte 0x68 advertises an 8 MiB window,
-  # matching the maximum match offset emitted by this encoder.
+  # (Frame_Content_Size flag 0, no Frame_Content_Size field;
+  # single-segment flag off), because the total size is not known up
+  # front in streaming mode. The window descriptor advertises the
+  # configured window (8 MiB by default, byte 0x68); see `window_size`.
   #
   # Example (buffer to buffer, with backpressure):
   #
@@ -131,6 +132,10 @@ module Zstd
 
     getter level : Int32
     getter? checksum : Bool
+    # Effective window size advertised in the frame header (UInt64
+    # bytes), after rounding any requested `window_size`/`window_log`
+    # up to the nearest representable window descriptor value.
+    getter window_size : UInt64
 
     HASH_LOG          = 16
     HASH_SIZE         = 1 << HASH_LOG
@@ -140,6 +145,13 @@ module Zstd
     WINDOW_DESCRIPTOR = 0x68_u8
     IO_CHUNK_SIZE     =    8192
     DEFAULT_IO_CHUNK  =   16384
+    # Smallest window the RFC 8878 window descriptor can represent
+    # (exponent 0, mantissa 0).
+    MIN_WINDOW_SIZE = 1024_u64
+    # Largest window this encoder will declare. The pure-Crystal match
+    # finder keeps its history in memory, so declarations above the
+    # default 8 MiB cap are rejected rather than silently rounded.
+    MAX_WINDOW_SIZE = WINDOW_SIZE.to_u64
 
     LL_BASE = [
       0, 1, 2, 3, 4, 5, 6, 7,
@@ -252,10 +264,37 @@ module Zstd
     # `-131072..22`, default `3`). *checksum* controls whether the frame
     # carries the low 32 bits of the incremental xxHash64 digest of the
     # content (default `true`, consistent with `Encoder`).
-    def initialize(@level : Int32 = DEFAULT_LEVEL, @checksum : Bool = true)
+    #
+    # *window_size*/*window_log* configure the window declared in the
+    # frame header (the frame is always non-single-segment with no
+    # Frame_Content_Size field). Exactly one may be given; giving both
+    # raises `ArgumentError`. The default (neither given) declares the
+    # maximum supported window, 8 MiB (window descriptor `0x68`), as
+    # before. `window_size` is a byte count (UInt64) and `window_log`
+    # a base-2 exponent; the requested window is rounded up to the
+    # nearest value representable by a zstd window descriptor (see
+    # #window_size), and `ArgumentError` is raised unless the result
+    # lies in `MIN_WINDOW_SIZE..MAX_WINDOW_SIZE` (1 KiB..8 MiB). The
+    # match finder never emits offsets beyond the declared window:
+    # its history is trimmed to the effective window size.
+    def initialize(@level : Int32 = DEFAULT_LEVEL, @checksum : Bool = true,
+                   window_size : UInt64? = nil, window_log : Int32? = nil)
       if @level < MIN_LEVEL || @level > MAX_LEVEL
         raise ArgumentError.new("invalid zstd compression level #{@level}")
       end
+      if window_size && window_log
+        raise ArgumentError.new("window_size and window_log are mutually exclusive")
+      end
+      requested = if wl = window_log
+                    raise ArgumentError.new("window_log out of supported range") if wl < 0 || wl > 63
+                    1_u64 << wl
+                  elsif ws = window_size
+                    ws
+                  else
+                    MAX_WINDOW_SIZE
+                  end
+      @window_size = self.class.effective_window_size(requested)
+      @window_descriptor = self.class.window_descriptor_for(@window_size)
       @pending_input = IO::Memory.new
       @pending_output = IO::Memory.new
       @pending_output_pos = 0
@@ -268,6 +307,64 @@ module Zstd
       @total_input_size = 0_u64
       @total_output_size = 0_u64
       @xxh = XXH64::State.new
+    end
+
+    # Rounds *requested* (bytes) up to the smallest window size
+    # representable by a zstd window descriptor that is >= *requested*,
+    # validating against `MIN_WINDOW_SIZE..MAX_WINDOW_SIZE`.
+    def self.effective_window_size(requested : UInt64) : UInt64
+      if requested < MIN_WINDOW_SIZE || requested > MAX_WINDOW_SIZE
+        raise ArgumentError.new("invalid streaming window size #{requested}: must be within #{MIN_WINDOW_SIZE}..#{MAX_WINDOW_SIZE}")
+      end
+      descriptor = window_descriptor_for_request(requested)
+      window_size_for_descriptor(descriptor)
+    end
+
+    # Window descriptor byte for an already-effective (representable)
+    # window size.
+    def self.window_descriptor_for(window_size : UInt64) : UInt8
+      window_descriptor_for_request(window_size)
+    end
+
+    private def self.window_descriptor_for_request(requested : UInt64) : UInt8
+      exponent = 0
+      while exponent <= 31
+        window_log = 10 + exponent
+        window_base = 1_u64 << window_log
+        step = window_base >> 3
+        mantissa = 0
+        while mantissa <= 7
+          candidate = window_base + step * mantissa.to_u64
+          return ((exponent << 3) | mantissa).to_u8 if candidate >= requested
+          mantissa += 1
+        end
+        exponent += 1
+      end
+      raise ArgumentError.new("invalid streaming window size #{requested}")
+    end
+
+    private def self.window_size_for_descriptor(descriptor : UInt8) : UInt64
+      exponent = (descriptor >> 3).to_i
+      mantissa = (descriptor & 0x07_u8).to_i
+      window_base = 1_u64 << (10 + exponent)
+      window_base + (window_base >> 3) * mantissa.to_u64
+    end
+
+    # Window descriptor byte written into the frame header.
+    getter window_descriptor : UInt8
+
+    # Base-2 logarithm (floor) of #window_size. Exact only when the
+    # effective window is a power of two; prefer `window_size`.
+    def window_log : Int32
+      @window_size.bit_length - 1
+    end
+
+    # Largest block payload this encoder will emit: the zstd 128 KiB
+    # block cap, further limited by the declared window (decoders
+    # reject blocks larger than the window when it is smaller).
+    def effective_block_size : Int32
+      limit = @window_size
+      limit < MAX_BLOCK_SIZE.to_u64 ? limit.to_i32 : MAX_BLOCK_SIZE
     end
 
     # True once `finish` has completed the current frame (all output
@@ -345,12 +442,12 @@ module Zstd
 
       consumed = 0
       while consumed < input.size
-        space = MAX_BLOCK_SIZE - @pending_input.size
+        space = effective_block_size - @pending_input.size
         take = Math.min(space, input.size - consumed)
         chunk = input[consumed, take]
         absorb(chunk)
         consumed += take
-        break if @pending_input.size < MAX_BLOCK_SIZE
+        break if @pending_input.size < effective_block_size
 
         encode_pending_block(last: false)
         written = drain_into(output, written)
@@ -634,7 +731,7 @@ module Zstd
       Zstd.write_u32_le(@pending_output, MAGIC)
       descriptor = @checksum ? 0x04_u8 : 0x00_u8
       @pending_output.write_byte(descriptor)
-      @pending_output.write_byte(0x68_u8)
+      @pending_output.write_byte(@window_descriptor)
       @header_emitted = true
       nil
     end
@@ -673,14 +770,20 @@ module Zstd
       update_history(chunk)
     end
 
+    private def effective_max_offset : Int32
+      limit = @window_size
+      limit > Int32::MAX.to_u64 ? Int32::MAX : limit.to_i32
+    end
+
     private def update_history(chunk : Bytes) : Nil
       return if chunk.empty?
 
+      cap = effective_max_offset
       combined = join_bytes(@history, chunk)
-      @history = if combined.size <= MAX_OFFSET
+      @history = if combined.size <= cap
                    combined
                  else
-                   combined[combined.size - MAX_OFFSET, MAX_OFFSET].dup
+                   combined[combined.size - cap, cap].dup
                  end
       nil
     end
@@ -803,7 +906,7 @@ module Zstd
       steps = 0
       while candidate >= 0 && steps < depth
         offset = pos - candidate
-        if offset > 0 && offset <= MAX_OFFSET
+        if offset > 0 && offset <= effective_max_offset
           if data[candidate] == data[pos] &&
              data[candidate + 1] == data[pos + 1] &&
              data[candidate + 2] == data[pos + 2]
