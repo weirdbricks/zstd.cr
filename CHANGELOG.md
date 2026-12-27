@@ -13,6 +13,10 @@ human-readable record and is not read by the workflow.
 
 ## [Unreleased]
 
+### Added
+
+- Opt-in streaming and memory benchmarks (`bench/streaming.cr`, `just bench-streaming`; issue #75): release-mode throughput for streaming encode/decode across configured windows (including the default 8 MiB window) and multi-window streams, random/incompressible input, small-flush and flush-every-chunk/block patterns, checksum-disabled decode, and GC allocation/RSS measurements with graceful `n/a` fallbacks.
+
 ### Fixed
 
 - Release publication is gated on the test, lint, and format checks (issue #59): the release workflow runs `crystal spec`, the formatting check, and ameba before verifying the tag/version match and creating or updating the GitHub release, so a failing tag cannot publish a release.
