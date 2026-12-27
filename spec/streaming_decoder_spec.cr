@@ -412,6 +412,118 @@ module StreamingDecoderSpecHelpers
     collected.to_slice.dup
   end
 
+  # Hand-built raw frame whose blocks obey the decoder's block maximum
+  # (min(window, 128 KiB)): `payload` split into sequential raw blocks,
+  # the last flagged final. With `declared_size` (4-byte FCS field,
+  # descriptor 0x80) the declared content size may differ from
+  # `payload.size` for frame-content-size validation specs.
+  def sd_windowed_raw_frame(payload : Bytes, window_size : UInt64,
+                            declared_size : UInt64? = nil) : Bytes
+    io = IO::Memory.new
+    io.write(sd_le_bytes(Zstd::MAGIC, 4))
+    io.write_byte(declared_size ? 0x80_u8 : 0x00_u8)
+    io.write_byte(sd_window_descriptor(window_size))
+    if declared = declared_size
+      io.write(sd_le_bytes(declared.to_u32, 4))
+    end
+    chunk = Math.min(window_size, Zstd::MAX_BLOCK_SIZE.to_u64).to_i32
+    chunk = 1 if chunk <= 0
+    offset = 0
+    loop do
+      remaining = payload.size - offset
+      take = Math.min(chunk, remaining)
+      last = offset + take >= payload.size
+      header = (last ? 1_u32 : 0_u32) | (take.to_u32 << 3)
+      io.write(sd_le_bytes(header, 3))
+      io.write(payload[offset, take]) if take > 0
+      break if last
+      offset += take
+    end
+    io.to_slice.dup
+  end
+
+  def sd_fcs4_frame(payload : Bytes, window_size : UInt64,
+                    declared : UInt64) : Bytes
+    sd_windowed_raw_frame(payload, window_size, declared)
+  end
+
+  # Feeds all of `input` to `decoder` (re-presenting any unconsumed
+  # tail), collects the output produced, and drains pending output.
+  # When `observe` is given it is called (with its output discarded)
+  # after every feed/next_output step, so specs can sample decoder
+  # instrumentation such as `history_size` between calls.
+  def sd_collect_observed(decoder : Zstd::StreamingDecoder, input : Bytes,
+                          output_size : Int32 = 64,
+                          &observe : Zstd::StreamingDecoder -> Nil) : Bytes
+    collected = IO::Memory.new
+    offset = 0
+    while offset < input.size
+      buffer = Bytes.new(output_size)
+      result = decoder.feed(input[offset, input.size - offset], buffer)
+      observe.call(decoder)
+      collected.write(buffer[0, result.output_produced]) \
+        if result.output_produced > 0
+      offset += result.input_consumed
+      flunk "streaming decoder made no progress in sd_collect_observed" \
+             if result.input_consumed == 0 && result.output_produced == 0
+    end
+    while decoder.pending_output_size > 0
+      buffer = Bytes.new(output_size)
+      result = decoder.next_output(buffer)
+      observe.call(decoder)
+      collected.write(buffer[0, result.output_produced]) \
+        if result.output_produced > 0
+      flunk "streaming decoder made no progress draining" \
+             if result.output_produced == 0
+    end
+    collected.to_slice.dup
+  end
+
+  # Drains `decoder` to a clean finish (through `streaming_finish`),
+  # calling `observe` after every step. Returns the drained bytes.
+  def sd_finish_observed(decoder : Zstd::StreamingDecoder,
+                         &observe : Zstd::StreamingDecoder -> Nil) : Bytes
+    collected = IO::Memory.new
+    loop do
+      buffer = Bytes.new(64)
+      result = decoder.finished? ? decoder.finish(buffer) : drain_or_finish(decoder, buffer)
+      observe.call(decoder)
+      collected.write(buffer[0, result.output_produced]) \
+        if result.output_produced > 0
+      break if decoder.finished?
+      flunk "no progress while finishing" if result.needs_input? &&
+                                             result.output_produced == 0 &&
+                                             decoder.pending_output_size == 0
+    end
+    collected.to_slice.dup
+  end
+
+  # Feeds one byte to `decoder`, reporting `:limit` when the decoder
+  # rejects it with `LimitError`, else `:ok`.
+  def sd_feed_outcome(decoder : Zstd::StreamingDecoder, byte : Bytes) : Symbol
+    decoder.feed(byte, Bytes.new(16))
+    :ok
+  rescue Zstd::LimitError
+    :limit
+  end
+
+  # Multi-megabyte deterministic payload for the bounded-history specs:
+  # a small-alphabet word soup (compressible, exercising matches whose
+  # offsets cross many output chunks) with no incidental megabyte runs.
+  def sd_big_payload(size : Int32) : Bytes
+    words = ["the", "quick", "brown", "fox", "jumps", "over", "lazy",
+             "dog", "zstd", "huffman", "fse", "stream", "block",
+             "literal", "sequence", "offset", "match", "window",
+             "entropy", "history", "crystal", "bounded", "sliding"]
+    rng = Random.new(10_2026_u64)
+    io = IO::Memory.new
+    while io.size < size
+      io.write(words[rng.rand(words.size)].to_slice)
+      io.write_byte(32_u8)
+    end
+    io.to_slice[0, size].dup
+  end
+
   # Feeds `frame` one byte at a time, asserting the complete-frame
   # `frame_info` fields become visible exactly when the header's last
   # byte arrives, then returns the decoder positioned after the
@@ -1809,6 +1921,311 @@ describe "zstd streaming decoder CLI compressed block boundaries" do
       end
       # Cross-check the CLI itself accepts the fixture.
       assert_equal data, zstd_cli_decompress(frame), "level #{level} CLI"
+    end
+  end
+end
+
+describe "zstd streaming decoder bounded sliding history" do
+  it "streams a 4 MiB frame without retaining more than the window" do
+    data = sd_big_payload(4 * 1024 * 1024)
+    compressed = Zstd.compress(data, level: 19)
+    expected = Zstd.decompress(compressed)
+    window = Zstd.frame_info(compressed).window_size
+    assert window > 0_u64, "fixture needs a positive window"
+    assert_equal data.size.to_u64, expected.size.to_u64,
+      "complete-frame size"
+    decoder = Zstd::StreamingDecoder.new
+    max_history = 0
+    saw_trim = false
+    observe = ->(d : Zstd::StreamingDecoder) {
+      h = d.history_size
+      assert_equal h, d.buffered_history_size, "history alias agrees"
+      if d.current_frame?
+        assert d.history_size.to_u64 <= d.current_window_size,
+          "history #{h} exceeds window #{d.current_window_size} " \
+          "after #{d.current_frame_decoded} decoded bytes"
+      else
+        assert_equal 0, h, "history retained between frames"
+      end
+      max_history = Math.max(max_history, h)
+      saw_trim = true if h > 0 && d.current_frame_decoded > d.current_window_size
+      # Output/buffer instrumentation: pending is at most one decoded
+      # block; buffered compressed input is at most one block plus a
+      # header's worth of slack (the caller chunk is drained into the
+      # bounded input buffer only as the parser consumes it).
+      if d.current_frame?
+        assert d.pending_output_size <= Zstd::MAX_BLOCK_SIZE,
+          "pending output exceeds one block"
+      end
+    }
+    collected = IO::Memory.new
+    offset = 0
+    while offset < compressed.size
+      chunk = compressed[offset, Math.min(65_536, compressed.size - offset)]
+      collected.write(sd_collect_observed(decoder, chunk, 4096, &observe))
+      offset += chunk.size
+    end
+    assert((decoder.current_frame? || decoder.frames_completed >= 1),
+      "expected an in-progress or completed frame")
+    collected.write(sd_finish_observed(decoder, &observe))
+    assert_equal data, collected.to_slice, "4 MiB streamed output"
+    assert_equal expected, collected.to_slice, "matches complete-frame Decoder"
+    assert((saw_trim || window >= data.size.to_u64),
+      "history sample past the window (trim observed) or single-segment fixture")
+    assert max_history.to_u64 <= window,
+      "max retained history #{max_history} exceeds window #{window}"
+    assert max_history > 0, "history instrumentation never observed bytes"
+    assert_equal 0, decoder.history_size, "history released at frame end"
+  end
+
+  it "streams a 4 MiB single-segment frame matching Decoder output" do
+    # The encoder emits single-segment frames (window == content size),
+    # so the retained-history bound is the content size; streaming must
+    # still emit incrementally and agree with the complete-frame decoder.
+    data = sd_big_payload(4 * 1024 * 1024)
+    compressed = Zstd.compress(data, level: 3)
+    info = Zstd.frame_info(compressed)
+    assert info.single_segment?, "encoder fixture is single-segment"
+    assert_equal info.frame_content_size, info.window_size,
+      "single-segment window equals content size"
+    decoder = Zstd::StreamingDecoder.new
+    max_history = 0
+    observe = ->(d : Zstd::StreamingDecoder) {
+      if d.current_frame?
+        assert d.history_size.to_u64 <= d.current_window_size,
+          "history exceeds single-segment window"
+        max_history = Math.max(max_history, d.history_size)
+      end
+    }
+    collected = IO::Memory.new
+    collected.write(sd_collect_observed(decoder, compressed, 1024, &observe))
+    collected.write(sd_finish_observed(decoder, &observe))
+    assert_equal data, collected.to_slice, "4 MiB single-segment output"
+    assert_equal Zstd.decompress(compressed), collected.to_slice,
+      "matches complete-frame Decoder"
+    assert max_history > 0, "history observed during single-segment frame"
+  end
+
+  it "trims history to a small declared window as it advances" do
+    # Hand-built non-single-segment frame: 1 KiB window, 300_000 bytes of
+    # raw blocks. History must plateau at the window, not the frame size.
+    payload = Bytes.new(300_000) { |i| (((i * 31) + 7) % 256).to_u8 }
+    frame = sd_windowed_raw_frame(payload, 1024_u64)
+    assert_equal 1024_u64, Zstd.frame_info(frame).window_size,
+      "fixture window is 1 KiB"
+    decoder = Zstd::StreamingDecoder.new
+    max_history = 0
+    saw_full_window = false
+    observe = ->(d : Zstd::StreamingDecoder) {
+      h = d.history_size
+      if d.current_frame?
+        assert h <= 1024, "history #{h} exceeds 1 KiB window"
+        assert_equal 1024_u64, d.current_window_size, "current window"
+      end
+      max_history = Math.max(max_history, h)
+      saw_full_window = true if h == 1024
+    }
+    collected = IO::Memory.new
+    collected.write(sd_collect_observed(decoder, frame, 4096, &observe))
+    collected.write(sd_finish_observed(decoder, &observe))
+    assert_equal payload, collected.to_slice, "raw small-window output"
+    assert_equal 1024, max_history, "history plateaued at the window"
+    assert saw_full_window, "history reached the window bound"
+    assert_equal 0, decoder.history_size, "history released at frame end"
+  end
+
+  it "releases history between concatenated frames" do
+    big = bytes_of("a" * 5000)
+    frame1 = sd_windowed_raw_frame(big, 2048_u64)
+    frame2 = sd_windowed_raw_frame(bytes_of("second frame payload"), 4096_u64)
+    decoder = Zstd::StreamingDecoder.new
+    collected = IO::Memory.new
+    collected.write(sd_collect_observed(decoder, frame1, 512) do |dec|
+      if dec.current_frame?
+        assert dec.history_size.to_u64 <= dec.current_window_size,
+          "first frame history bounded by its window"
+      end
+    end)
+    # Frame 1 may already be complete (history released) or still
+    # draining pending output of its final block.
+    assert decoder.history_size.to_u64 <= 2048_u64,
+      "first frame history bounded"
+    collected.write(sd_collect_observed(decoder, frame2, 512) do |dec|
+      if dec.current_frame?
+        assert dec.history_size.to_u64 <= dec.current_window_size,
+          "second frame history bounded by its own window"
+      end
+    end)
+    collected.write(sd_finish_observed(decoder) do |dec|
+      if dec.current_frame?
+        assert dec.history_size.to_u64 <= dec.current_window_size,
+          "finishing history bounded"
+      end
+    end)
+    assert_equal big + bytes_of("second frame payload"), collected.to_slice,
+      "concatenated output"
+    assert_equal 0, decoder.history_size, "no history after last frame"
+  end
+
+  it "rejects a window larger than max_window_size with LimitError" do
+    for_window = sd_hand_frame(bytes_of("window payload"), 0x00_u8,
+      window_size: 1_u64 << 20)
+    assert_raises(Zstd::LimitError) do
+      Zstd.decompress(for_window, max_window_size: 4096_u64)
+    end
+    decoder = Zstd::StreamingDecoder.new(max_window_size: 4096_u64)
+    assert_raises(Zstd::LimitError) do
+      decoder.feed(for_window, Bytes.new(16))
+    end
+    # Byte-at-a-time feeding raises exactly when the header completes.
+    decoder2 = Zstd::StreamingDecoder.new(max_window_size: 4096_u64)
+    raised_at = -1
+    (0...12).each do |i|
+      outcome = sd_feed_outcome(decoder2, for_window[i, 1])
+      if outcome == :limit
+        raised_at = i
+        break
+      end
+    end
+    assert raised_at >= 0, "oversized window rejected byte-at-a-time"
+    assert_equal 0, decoder2.history_size, "no history retained on reject"
+  end
+
+  it "bounds huge declared windows without preallocating them" do
+    # 2^41 window (above Int32::MAX) with a tiny frame: accepted when
+    # max_window_size is raised, retained history is only the decoded
+    # bytes, and the default 128 MiB cap rejects the same header.
+    payload = Bytes.new(100) { 0x61_u8 }
+    frame = sd_hand_frame(payload, 0x00_u8, window_size: 1_u64 << 41)
+    assert Zstd.frame_info(frame).window_size > Int32::MAX.to_u64,
+      "fixture window exceeds Int32::MAX"
+    default_decoder = Zstd::StreamingDecoder.new
+    assert_raises(Zstd::LimitError) do
+      default_decoder.feed(frame, Bytes.new(16))
+    end
+    decoder = Zstd::StreamingDecoder.new(max_window_size: 1_u64 << 42)
+    collected = IO::Memory.new
+    max_history = 0
+    observe = ->(d : Zstd::StreamingDecoder) {
+      if d.current_frame?
+        assert_equal 1_u64 << 41, d.current_window_size, "huge window"
+        assert d.history_size.to_u64 <= d.current_window_size,
+          "history bounded by huge window"
+        # No pre-allocation: retained history tracks decoded bytes only.
+        assert_equal d.current_frame_decoded.to_i32 < 100 ? d.history_size : 100,
+          d.history_size, "history tracks decoded bytes, not the window"
+      end
+      max_history = Math.max(max_history, d.history_size)
+    }
+    collected.write(sd_collect_observed(decoder, frame, 16, &observe))
+    collected.write(sd_finish_observed(decoder, &observe))
+    assert_equal payload, collected.to_slice, "huge-window payload"
+    assert max_history <= 100, "huge window not preallocated as history"
+  end
+
+  it "decodes offset 1 matches and RLE blocks across tiny chunks" do
+    # RLE blocks (encoder) plus runs via compressed offset-1 matches:
+    # alternating 1 KiB runs force offset-1 extension matches after the
+    # first byte of each run.
+    io = IO::Memory.new
+    300.times do
+      io.write(Bytes.new(1000) { 0x61_u8 })
+      io.write(Bytes.new(1000) { 0x62_u8 })
+    end
+    runs = io.to_slice.dup
+    [1, 3].each do |out_size|
+      enc = Zstd.compress(runs, level: 19)
+      assert_equal runs, Zstd.decompress(enc), "Decoder fixture out=#{out_size}"
+      assert_equal runs,
+        streaming_decode(enc, input_chunk: 4096, output_size: out_size),
+        "offset-1 runs output=#{out_size}"
+    end
+    pure = Bytes.new(300_000) { 0x5A_u8 }
+    enc = Zstd.compress(pure)
+    assert_equal pure, streaming_decode(enc, input_chunk: 7, output_size: 5),
+      "pure RLE run byte-at-a-time"
+    # Hand-built RLE block frame (block size 50_000 < window).
+    rle_frame = sd_hand_frame(Bytes.new(50_000) { 0x41_u8 }, 0x00_u8,
+      window_size: 65_536_u64, rle: true)
+    assert_equal Bytes.new(50_000) { 0x41_u8 },
+      streaming_decode(rle_frame, input_chunk: 1, output_size: 3),
+      "hand-built RLE frame"
+  end
+
+  it "decodes overlapping matches with tiny outputs" do
+    overlap = sd_entropy_payload("overlap", 120_000)
+    [1, 2, 7, 97].each do |out_size|
+      enc = Zstd.compress(overlap, level: 19)
+      assert_equal overlap,
+        streaming_decode(enc, input_chunk: 8192, output_size: out_size),
+        "overlap output=#{out_size}"
+    end
+    # Pattern whose matches overlap their own period (offset 3, len >> 3).
+    pattern = ("abc" * 40_000).to_slice.dup
+    enc = Zstd.compress(pattern, level: 19)
+    assert_equal pattern, streaming_decode(enc, input_chunk: 13,
+      output_size: 5), "period-3 overlap"
+    assert_equal pattern, Zstd.decompress(enc), "Decoder period-3 overlap"
+  end
+
+  it "decodes match offsets larger than the output chunk" do
+    words = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta",
+             "theta", "lambda", "sigma", "omega", "crystal", "zstd",
+             "stream", "window", "history", "match", "bounded"]
+    rng = Random.new(99_u64)
+    chunk = ->(n : Int32) {
+      o = IO::Memory.new
+      while o.size < n
+        o.write(words[rng.rand(words.size)].to_slice)
+        o.write_byte(32_u8)
+      end
+      o.to_slice[0, n].dup
+    }
+    a = chunk.call(60_000)
+    filler = chunk.call(60_000)
+    io = IO::Memory.new
+    io.write(a)
+    io.write(filler)
+    io.write(a)
+    data = io.to_slice.dup
+    [3, 19].each do |level|
+      enc = Zstd.compress(data, level: level)
+      assert_equal data, Zstd.decompress(enc), "level #{level} Decoder"
+      [7, 97, 1024].each do |out_size|
+        assert_equal data,
+          streaming_decode(enc, input_chunk: 4096, output_size: out_size),
+          "large offset level=#{level} output=#{out_size}"
+      end
+    end
+    # Offset ~120 KiB: larger than any single output chunk above and
+    # spanning the 1 KiB/64 KiB windows, via CLI when available.
+    skip "zstd CLI not installed" unless zstd_cli
+    frame = zstd_cli_compress(data, ["-19"])
+    assert_equal data, Zstd.decompress(frame), "CLI Decoder"
+    assert_equal data,
+      streaming_decode(frame, input_chunk: 4096, output_size: 97),
+      "CLI large-offset matches"
+  end
+
+  it "keeps frame-content-size validation independent of retained history" do
+    # Small declared window, larger content: FCS counting must keep
+    # working after history has been trimmed past the window.
+    payload = Bytes.new(200_000) { |i| (((i * 17) + 3) % 256).to_u8 }
+    good = sd_fcs4_frame(payload, 4096_u64, 200_000_u64)
+    assert_equal payload,
+      streaming_decode(good, input_chunk: 8192, output_size: 1024),
+      "FCS within small window"
+    # Declared content size larger than the actual frame: rejected at
+    # frame end even though history was trimmed to the window.
+    short = sd_fcs4_frame(payload, 4096_u64, 200_001_u64)
+    assert_raises(Zstd::CorruptionError) do
+      streaming_decode(short, input_chunk: 8192, output_size: 1024)
+    end
+    # Declared content size smaller than the actual frame: rejected as
+    # soon as decoding would exceed it.
+    over = sd_fcs4_frame(payload, 4096_u64, 199_999_u64)
+    assert_raises(Zstd::CorruptionError) do
+      streaming_decode(over, input_chunk: 8192, output_size: 1024)
     end
   end
 end

@@ -45,7 +45,23 @@ Hard constraints:
   (`StreamingEncoder` feed/flush/finish/close/abandon-result state machine): pending
   input/output buffers, LZ77 history window and repeat offsets across
   blocks, incremental xxHash64 checksum, unknown-content-size frame
-  header, IO overloads and `compress_to_io`. The frame header is always
+  header, IO overloads and `compress_to_io`. Output cap/resume contract:
+  each call's cap is its output slice size, or an explicit `max_output`
+  for the `feed_into(input, output, max_output)` / `flush_into` /
+  `finish_into` / `close_into` overloads (`0 <= max_output <= output.size`,
+  else `ArgumentError` before anything is consumed/written; bytes past
+  the cap are untouched). A call writes only a prefix of the
+  unlimited-cap stream (verified byte-identical at caps 1 and 16,383 over
+  large incompressible input, no duplication/drop); while
+  `pending_output_size > 0`, `feed` consumes 0 input and only drains.
+  Resume cursor is `Result#resume_input_offset` (always ==
+  `input_consumed` for `feed`; always 0 for `flush`/`finish`/`close`/
+  `abandon`): re-offer `input[resume_input_offset, ...]` until drained.
+  Allocation: output is copied directly into the caller slice from an
+  internal pending-output buffer holding at most one block (block bytes
+  duplicated once at encode time); input is copied into pending-input
+  state on consume, so caller slices may be reused on return. `IO`
+  overloads add a bounded scratch buffer. The frame header is always
   unknown-content-size (FCS flag 0, no Frame_Content_Size field,
   non-single-segment) with a window descriptor: 8 MiB (`0x68`) by
   default, or a smaller configured window via `window_size:` /

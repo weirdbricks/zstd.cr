@@ -45,6 +45,34 @@ module StreamingEncoderSpecHelpers
     collected.to_slice.dup
   end
 
+  # Compresses all of `data` through a fresh encoder re-offering the
+  # unconsumed tail at `result.resume_input_offset` after every call,
+  # into buffers of exactly `cap` bytes (cap must be positive).
+  def capped_streaming_compress(data : Bytes, cap : Int32, checksum : Bool = true) : Bytes
+    encoder = Zstd::StreamingEncoder.new(checksum: checksum)
+    collected = IO::Memory.new
+    offset = 0
+    while offset < data.size
+      buffer = Bytes.new(cap)
+      result = encoder.feed(data[offset, data.size - offset], buffer)
+      assert_equal result.input_consumed, result.resume_input_offset, "resume cursor equals consumed"
+      assert result.output_written <= cap, "cap #{cap} respected"
+      collected.write(buffer[0, result.output_written]) if result.output_written > 0
+      offset += result.input_consumed
+      flunk "capped encoder made no progress at cap #{cap}" if result.input_consumed == 0 && result.output_written == 0
+    end
+    loop do
+      buffer = Bytes.new(cap)
+      result = encoder.finish(buffer)
+      assert_equal 0, result.resume_input_offset, "finish resume cursor is zero"
+      assert result.output_written <= cap, "finish cap #{cap} respected"
+      collected.write(buffer[0, result.output_written]) if result.output_written > 0
+      break if result.frame_complete?
+      flunk "capped finish made no progress at cap #{cap}" if result.output_written == 0
+    end
+    collected.to_slice.dup
+  end
+
   def do_flush(encoder : Zstd::StreamingEncoder, collected : IO::Memory, output_size : Int32) : Nil
     loop do
       buffer = Bytes.new(output_size)
@@ -1033,5 +1061,196 @@ describe "zstd streaming encoder close open frames" do
     collected.write(buffer[0, fin.output_written]) if fin.output_written > 0
     assert fin.frame_complete?, "finish complete"
     assert_equal data, zstd_cli_decompress(collected.to_slice.dup), "CLI reads finished frame"
+  end
+end
+
+describe "zstd streaming encoder output cap and resume cursor" do
+  it "16383 byte cap over large incompressible input matches unlimited output" do
+    data = random_bytes(200_000, 42_u64)
+    unlimited = capped_streaming_compress(data, 1 << 20)
+    capped = capped_streaming_compress(data, 16_383)
+    assert_equal unlimited, capped, "16383 cap identical to unlimited"
+    assert_equal data, Zstd.decompress(capped), "16383 cap decodes"
+  end
+
+  it "multiple cap sizes including 1 and 16383 produce identical bytes" do
+    data = random_bytes(150_000, 777_u64) + compressible_pattern(50_000)
+    expected = capped_streaming_compress(data, 1 << 20)
+    [1, 2, 7, 64, 4096, 16_383, 16_384].each do |cap|
+      frame_bytes = capped_streaming_compress(data, cap)
+      assert_equal expected, frame_bytes, "cap #{cap} identical bytes"
+      assert_equal data, Zstd.decompress(frame_bytes), "cap #{cap} decodes"
+    end
+  end
+
+  it "prefix property holds and no byte is duplicated or dropped across caps" do
+    data = random_bytes(80_000, 99_u64)
+    expected = capped_streaming_compress(data, 1 << 20)
+    [1, 3, 16_383].each do |cap|
+      frame_bytes = capped_streaming_compress(data, cap)
+      assert_equal expected.size, frame_bytes.size, "prefix length cap #{cap}"
+      assert_equal expected, frame_bytes, "prefix equals unlimited cap #{cap}"
+      assert_equal expected[0, 1000], frame_bytes[0, 1000], "first bytes prefix cap #{cap}"
+    end
+  end
+
+  it "resume cursor re-offers unconsumed tail and consumes nothing while pending" do
+    encoder = Zstd::StreamingEncoder.new
+    data = random_bytes(200_000, 5_u64)
+    buffer = Bytes.new(16_383)
+    first = encoder.feed(data, buffer)
+    assert first.needs_more_output?, "first call backpressured"
+    assert first.input_consumed > 0, "first call consumed a block"
+    assert_equal first.input_consumed, first.resume_input_offset, "cursor after first call"
+    assert_equal 16_383, first.output_written, "cap filled exactly"
+    tail = data[first.resume_input_offset, data.size - first.resume_input_offset]
+    second_buffer = Bytes.new(10)
+    second = encoder.feed(tail, second_buffer)
+    assert_equal 0, second.input_consumed, "nothing consumed while pending"
+    assert_equal 0, second.resume_input_offset, "cursor at 0 relative to re-offered tail"
+    assert_equal 10, second.output_written, "drained into small cap"
+    assert second.needs_more_output?, "still pending"
+    assert_equal tail, data[first.input_consumed, data.size - first.input_consumed], "tail is unconsumed suffix"
+  end
+
+  it "zero cap and one byte cap make progress only via draining" do
+    encoder = Zstd::StreamingEncoder.new
+    data = compressible_pattern(5000)
+    zero = encoder.feed(data, Bytes.empty)
+    assert_equal data.size, zero.input_consumed, "zero cap buffers input"
+    assert_equal 0, zero.output_written, "zero cap writes nothing"
+    assert zero.needs_more_input?, "zero cap not backpressured before a block emits"
+    flushed = encoder.flush(Bytes.empty)
+    assert flushed.needs_more_output?, "flush pending at zero cap"
+    assert_equal 0, flushed.output_written, "flush zero cap writes nothing"
+    assert_equal 0, flushed.resume_input_offset, "flush cursor zero"
+    collected = IO::Memory.new
+    loop do
+      buffer = Bytes.new(1)
+      result = encoder.flush(buffer)
+      collected.write(buffer[0, result.output_written]) if result.output_written > 0
+      break unless result.needs_more_output?
+      flunk "one byte flush stalled" if result.output_written == 0
+    end
+    assert_equal data, decode_flushed_prefix(collected.to_slice.dup, data, checksum: true), "one byte flush prefix decodes"
+  end
+
+  it "explicit max_output caps writes and leaves remainder untouched" do
+    data = random_bytes(200_000, 31_u64)
+    expected = capped_streaming_compress(data, 1 << 20)
+    encoder = Zstd::StreamingEncoder.new
+    collected = IO::Memory.new
+    offset = 0
+    sentinel = 0xA5_u8
+    while offset < data.size
+      buffer = Bytes.new(4096) { sentinel }
+      result = encoder.feed_into(data[offset, data.size - offset], buffer, 100)
+      assert result.output_written <= 100, "explicit cap respected"
+      buffer[result.output_written, buffer.size - result.output_written].each do |byte|
+        assert_equal sentinel, byte, "bytes past cap untouched"
+      end
+      assert_equal result.input_consumed, result.resume_input_offset, "explicit cap cursor"
+      collected.write(buffer[0, result.output_written]) if result.output_written > 0
+      offset += result.input_consumed
+      flunk "explicit cap stalled" if result.input_consumed == 0 && result.output_written == 0
+    end
+    loop do
+      buffer = Bytes.new(4096) { sentinel }
+      result = encoder.finish_into(buffer, 37)
+      assert result.output_written <= 37, "finish explicit cap respected"
+      buffer[result.output_written, buffer.size - result.output_written].each do |byte|
+        assert_equal sentinel, byte, "finish bytes past cap untouched"
+      end
+      collected.write(buffer[0, result.output_written]) if result.output_written > 0
+      break if result.frame_complete?
+      flunk "explicit finish stalled" if result.output_written == 0
+    end
+    assert_equal expected, collected.to_slice.dup, "explicit caps identical to unlimited"
+    assert_equal data, Zstd.decompress(collected.to_slice.dup), "explicit caps decode"
+  end
+
+  it "flush finish and close capped overloads drain exactly under tiny caps" do
+    data = compressible_pattern(30_000)
+    [1, 5, 16_383].each do |cap|
+      encoder = Zstd::StreamingEncoder.new
+      collected = IO::Memory.new
+      buffer = Bytes.new(8192)
+      encoder.feed(data, buffer)
+      loop do
+        obuf = Bytes.new(cap + 16)
+        result = encoder.flush_into(obuf, cap)
+        assert result.output_written <= cap, "flush cap #{cap} respected"
+        assert_equal 0, result.resume_input_offset, "flush cursor zero cap #{cap}"
+        collected.write(obuf[0, result.output_written]) if result.output_written > 0
+        break unless result.needs_more_output?
+        flunk "flush_into stalled" if result.output_written == 0
+      end
+      assert_equal data, decode_flushed_prefix(collected.to_slice.dup, data, checksum: true), "flush cap #{cap} prefix"
+      loop do
+        obuf = Bytes.new(cap + 16)
+        result = encoder.finish_into(obuf, cap)
+        collected.write(obuf[0, result.output_written]) if result.output_written > 0
+        break if result.frame_complete?
+        flunk "finish_into stalled" if result.output_written == 0
+      end
+      assert_equal data, Zstd.decompress(collected.to_slice.dup), "finish cap #{cap} decodes"
+
+      closer = Zstd::StreamingEncoder.new
+      closer.feed(data, buffer)
+      open_collected = IO::Memory.new
+      loop do
+        obuf = Bytes.new(cap + 16)
+        result = closer.close_into(obuf, cap)
+        assert result.output_written <= cap, "close cap #{cap} respected"
+        open_collected.write(obuf[0, result.output_written]) if result.output_written > 0
+        break if result.closed?
+        flunk "close_into stalled" if result.output_written == 0
+      end
+      assert_equal data, decode_open_prefix(open_collected.to_slice.dup), "close cap #{cap} open prefix"
+    end
+  end
+
+  it "rejects out of range explicit caps without consuming or writing" do
+    encoder = Zstd::StreamingEncoder.new
+    data = "hello hello".to_slice
+    buffer = Bytes.new(16) { 0xFF_u8 }
+    assert_raises(ArgumentError) { encoder.feed_into(data, buffer, -1) }
+    assert_raises(ArgumentError) { encoder.feed_into(data, buffer, 17) }
+    assert_raises(ArgumentError) { encoder.flush_into(buffer, 17) }
+    assert_raises(ArgumentError) { encoder.finish_into(buffer, -2) }
+    assert_raises(ArgumentError) { encoder.close_into(buffer, 100) }
+    assert_equal 0_u64, encoder.total_input_size, "nothing consumed on bad cap"
+    assert_equal 0_u64, encoder.total_output_size, "nothing written on bad cap"
+    buffer.each do |byte|
+      assert_equal 0xFF_u8, byte, "buffer untouched on bad cap"
+    end
+    ok = encoder.feed_into(data, buffer, 16)
+    assert_equal data.size, ok.input_consumed, "valid cap still works"
+  end
+
+  it "distinguishes consumed full and needs another call via status and counts" do
+    encoder = Zstd::StreamingEncoder.new
+    data = random_bytes(200_000, 2024_u64)
+    buffer = Bytes.new(16_383)
+    result = encoder.feed(data, buffer)
+    assert result.input_consumed > 0, "some input consumed"
+    assert result.input_consumed < data.size, "not all input consumed"
+    assert_equal 16_383, result.output_written, "output filled to cap"
+    assert result.needs_more_output?, "output full needs another call"
+    refute result.needs_more_input?, "not needs-input while pending"
+    refute result.operation_complete?, "operation not complete while pending"
+    assert encoder.pending_output_size > 0, "pending output reported"
+    tail_result = encoder.feed(data[result.resume_input_offset, data.size - result.resume_input_offset], Bytes.new(16_383))
+    assert_equal 0, tail_result.input_consumed, "tail not consumed until drained"
+    assert(tail_result.needs_more_output? || tail_result.output_written > 0, "draining on resume")
+  end
+
+  it "capped output decodes with the zstd CLI" do
+    skip "zstd CLI not installed" unless zstd_cli
+    data = random_bytes(50_000, 8_u64)
+    frame_bytes = capped_streaming_compress(data, 16_383)
+    assert_equal data, zstd_cli_decompress(frame_bytes), "CLI decodes 16383 capped frame"
+    one_byte = capped_streaming_compress(data[0, 5000], 1)
+    assert_equal data[0, 5000], zstd_cli_decompress(one_byte), "CLI decodes 1 byte capped frame"
   end
 end

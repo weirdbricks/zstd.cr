@@ -17,12 +17,53 @@ module Zstd
   # a call never produces more output than the supplied buffer holds, and
   # it reports how much input it consumed and output it produced.
   #
+  # ## Output cap and resume cursor
+  #
+  # Every `feed`/`flush`/`finish`/`close` call takes an output cap: the
+  # size of the caller-owned `Bytes` slice given as `output` (or, for the
+  # convenience overloads, an explicit `max_output` that must not exceed
+  # that slice's size). A call only fills that prefix; it never writes at
+  # or past the cap, and the bytes it writes are always a prefix of the
+  # byte stream an unlimited-cap call (same input chunking, same
+  # flush/finish boundaries) would produce. If the cap fills while output
+  # is pending, the call returns `Status::NeedMoreOutput` and the caller
+  # resumes with `Result#resume_input_offset`:
+  #
+  # ```
+  # # `input` is the slice offered to the call that returned `result`.
+  # resume_at = result.resume_input_offset                # == result.input_consumed
+  # next_input = input[resume_at, input.size - resume_at] # Bytes.empty at EOF
+  # ```
+  #
+  # While `pending_output_size > 0` (i.e. the previous `feed` returned
+  # `NeedMoreOutput`), `feed` consumes no input at all: it only drains
+  # pending output into the new buffer and reports a consumed count of
+  # zero relative to the slice it was offered, so `next_input` must be
+  # re-offered unchanged until the pending output drains. `flush`,
+  # `finish`, and `close` never consume input, so their resume offset is
+  # always zero (see `Result#resume_input_offset`); their `Status` (plus
+  # `pending_output_size`) tells the caller to call the same operation
+  # again with a fresh buffer.
+  #
+  # Allocation: `feed`/`flush`/`finish`/`close` into a caller `Bytes`
+  # slice write output directly into that slice (no output copy); the
+  # encoder's only retained output is the not-yet-delivered pending
+  # block, held in an internal `IO::Memory` that grows to one block
+  # (at most `effective_block_size` bytes plus frame overhead) and is
+  # reused across drains until it empties. Input is taken by slice
+  # reference but copied into the pending-input buffer as it is consumed
+  # (and a block's bytes are duplicated once when the block is encoded),
+  # so callers may reuse or mutate their input slice as soon as a call
+  # returns. The `max_output` overloads and the `IO` overloads keep the
+  # same contract; the `IO` overloads additionally use a bounded
+  # internal scratch buffer.
+  #
   # The three operations mirror the usual streaming state machine:
   #
   # * `feed` ("continue") absorbs input, encoding a block whenever a full
   #   128 KiB block has accumulated. Input that does not fit (because the
   #   output buffer filled) is not consumed; the caller re-offers the
-  #   unconsumed remainder (`input.size - result.input_consumed`).
+  #   unconsumed remainder, starting at `result.resume_input_offset`.
   # * `flush` ends the current block at a partial boundary
   #   (`Last_Block = 0`) so a streaming decoder can emit the data so far,
   #   without ending the frame. Flushing with no pending input is a no-op.
@@ -53,6 +94,7 @@ module Zstd
   # result = encoder.feed(input, out)
   # result.status            # => Zstd::StreamingEncoder::Status
   # result.input_consumed    # => bytes taken from `input`
+  # result.resume_input_offset # => input_consumed (see Result docs)
   # result.output_written    # => bytes written into `out`
   # result.needs_more_output? # => true if `out` filled with output pending
   # ```
@@ -70,9 +112,11 @@ module Zstd
       # input may follow. For `flush` this also means the flush is
       # complete: the partial block has been fully written out.
       NeedMoreInput
-      # The output buffer filled while encoded output is still pending.
-      # Call the same operation again (with empty input for `feed`) to
-      # drain the pending output; no input is lost or re-consumed.
+      # The output reached its cap while encoded output is still pending
+      # internally (`pending_output_size > 0`). Call the same operation
+      # again with a fresh output buffer (and, for `feed`, the unconsumed
+      # input tail starting at `Result#resume_input_offset`; no input is
+      # consumed until the pending output has drained).
       NeedMoreOutput
       # `finish` has written the final block and any frame tail; the
       # frame is complete and the encoder can be `reset` for reuse.
@@ -88,13 +132,25 @@ module Zstd
     struct Result
       # How the call ended; see `Status`.
       getter status : Status
-      # Bytes consumed from the input slice offered to this call.
+      # Bytes consumed from the input slice offered to this call. This is
+      # zero whenever output was pending at entry (the call only drained
+      # output) and for `flush`/`finish`/`close`, which take no input.
       getter input_consumed : Int32
-      # Bytes written into the output buffer supplied to this call.
+      # Bytes written into the output buffer supplied to this call; never
+      # more than the call's output cap (the buffer's size, or the
+      # `max_output` of the capped overloads).
       getter output_written : Int32
+      # Resume cursor into the input slice offered to this call: re-offer
+      # `input[resume_input_offset, input.size - resume_input_offset]`
+      # next. Always equals `input_consumed` for calls this encoder
+      # returns today; it is spelled out so resume logic does not have to
+      # guess whether an unconsumed tail exists when the output cap
+      # filled. Zero for `flush`/`finish`/`close`/`abandon` results,
+      # which consume no input.
+      getter resume_input_offset : Int32
 
       def initialize(@status : Status, @input_consumed : Int32,
-                     @output_written : Int32)
+                     @output_written : Int32, @resume_input_offset : Int32 = 0)
       end
 
       # True when encoded output remains buffered internally and the
@@ -425,12 +481,36 @@ module Zstd
     # "Continue" operation: absorb as much of *input* as fits into the
     # current block, encoding (and writing out) each full 128 KiB block.
     #
-    # Returns a `Result` reporting `input_consumed` and
-    # `output_written`. When `needs_more_output?` is true the output
-    # buffer filled with the input already consumed; call `feed` again
-    # with empty input (or re-offer only the unconsumed suffix of the
-    # original slice) to drain the pending output.
+    # *output*'s size is this call's output cap: at most that many bytes
+    # are written, as a prefix of the unlimited-cap byte stream. Returns
+    # a `Result` reporting `input_consumed` and `output_written`. When
+    # `needs_more_output?` is true the output cap filled; call `feed`
+    # again with a fresh output buffer and the input tail starting at
+    # `result.resume_input_offset`. While output is pending the call
+    # consumes no input, so that tail must be re-offered unchanged until
+    # the drain completes (passing `Bytes.empty` to drain is equally
+    # correct).
     def feed(input : Bytes, output : Bytes) : Result
+      feed_into(input, output, output.size)
+    end
+
+    # Capped `feed`: like `feed(input, output)`, but this call's output
+    # cap is *max_output*, which must satisfy
+    # `0 <= max_output <= output.size` (otherwise `ArgumentError` is
+    # raised and nothing is consumed or written). Only
+    # `output[0, max_output]` is treated as available, so a caller can
+    # park several frames/cursors in one buffer or reserve a slice of
+    # it, and the unused remainder of *output* is left untouched. All
+    # other semantics (including the `resume_input_offset` cursor) are
+    # identical to `feed(input, output)`; with `feed_into(input, out,
+    # out.size)` the two are exactly equivalent.
+    def feed_into(input : Bytes, output : Bytes, max_output : Int32) : Result
+      validate_output_cap!(output, max_output)
+      capped_output = max_output == output.size ? output : output[0, max_output]
+      feed_capped(input, capped_output)
+    end
+
+    private def feed_capped(input : Bytes, output : Bytes) : Result
       raise Error.new("streaming encoder is closed; call reset") if @closed
       raise Error.new("streaming encoder is finished; call reset") if @finished
 
@@ -464,6 +544,11 @@ module Zstd
     # `String` convenience overload of `feed`.
     def feed(input : String, output : Bytes) : Result
       feed(input.to_slice, output)
+    end
+
+    # `String` convenience overload of the capped `feed_into`.
+    def feed_into(input : String, output : Bytes, max_output : Int32) : Result
+      feed_into(input.to_slice, output, max_output)
     end
 
     # IO overload of `feed`: writes produced output to *output* using a
@@ -505,8 +590,24 @@ module Zstd
     #
     # When `needs_more_output?` is true, call `flush` again with a fresh
     # output buffer to drain the rest of the flushed block; the partial
-    # block is emitted exactly once.
+    # block is emitted exactly once. The *output* slice size is the cap;
+    # see `flush_into` for an explicit smaller cap. `flush` consumes no
+    # input, so the result's `resume_input_offset` is always zero.
     def flush(output : Bytes) : Result
+      flush_capped(output)
+    end
+
+    # Capped `flush`: like `flush(output)`, but this call's output cap is
+    # *max_output* (must satisfy `0 <= max_output <= output.size`,
+    # otherwise `ArgumentError`). Only `output[0, max_output]` is used;
+    # the rest of *output* is left untouched.
+    def flush_into(output : Bytes, max_output : Int32) : Result
+      validate_output_cap!(output, max_output)
+      capped_output = max_output == output.size ? output : output[0, max_output]
+      flush_capped(capped_output)
+    end
+
+    private def flush_capped(output : Bytes) : Result
       raise Error.new("streaming encoder is closed; call reset") if @closed
       raise Error.new("streaming encoder is finished; call reset") if @finished
 
@@ -548,8 +649,25 @@ module Zstd
     # the frame tail out. When the returned `Result` is
     # `frame_complete?`, the frame is done; call `reset` to encode
     # another frame. Calling `finish` again after completion returns
-    # `FrameComplete` with zero counts.
+    # `FrameComplete` with zero counts. The *output* slice size is the
+    # cap; see `finish_into` for an explicit smaller cap. `finish`
+    # consumes no input, so the result's `resume_input_offset` is zero.
     def finish(output : Bytes) : Result
+      finish_capped(output)
+    end
+
+    # Capped `finish`: like `finish(output)`, but this call's output cap
+    # is *max_output* (must satisfy `0 <= max_output <= output.size`,
+    # otherwise `ArgumentError`). Only `output[0, max_output]` is used;
+    # the rest of *output* is left untouched. `frame_complete?` is only
+    # reported once every capped byte of the frame has been delivered.
+    def finish_into(output : Bytes, max_output : Int32) : Result
+      validate_output_cap!(output, max_output)
+      capped_output = max_output == output.size ? output : output[0, max_output]
+      finish_capped(capped_output)
+    end
+
+    private def finish_capped(output : Bytes) : Result
       raise Error.new("streaming encoder is closed; call reset") if @closed
       return result(Status::FrameComplete, 0, 0) if @finished
 
@@ -603,7 +721,25 @@ module Zstd
     # final block. Once sealed, `feed`/`flush`/`finish` raise
     # `Error`; call `reset` to encode another frame. Closing a frame
     # that was already `finish`ed is a no-op returning `FrameComplete`.
+    # The *output* slice size is the cap; see `close_into` for an
+    # explicit smaller cap. `close` consumes no input, so the result's
+    # `resume_input_offset` is zero, and `closed?` is only reported once
+    # all flushed output has been delivered within the cap.
     def close(output : Bytes) : Result
+      close_capped(output)
+    end
+
+    # Capped `close`: like `close(output)`, but this call's output cap is
+    # *max_output* (must satisfy `0 <= max_output <= output.size`,
+    # otherwise `ArgumentError`). Only `output[0, max_output]` is used;
+    # the rest of *output* is left untouched.
+    def close_into(output : Bytes, max_output : Int32) : Result
+      validate_output_cap!(output, max_output)
+      capped_output = max_output == output.size ? output : output[0, max_output]
+      close_capped(capped_output)
+    end
+
+    private def close_capped(output : Bytes) : Result
       return result(Status::Closed, 0, 0) if @closed
       return result(Status::FrameComplete, 0, 0) if @finished
 
@@ -693,7 +829,16 @@ module Zstd
     end
 
     private def result(status : Status, consumed : Int32, written : Int32) : Result
-      Result.new(status, consumed, written)
+      Result.new(status, consumed, written, consumed)
+    end
+
+    # Validates an explicit per-call output cap against the supplied
+    # buffer before anything is consumed or written.
+    private def validate_output_cap!(output : Bytes, max_output : Int32) : Nil
+      if max_output < 0 || max_output > output.size
+        raise ArgumentError.new("max_output #{max_output} must be within 0..#{output.size}")
+      end
+      nil
     end
 
     private def absorb(chunk : Bytes) : Nil

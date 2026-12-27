@@ -75,6 +75,32 @@ module Zstd
   # by the frame window size and `max_window_size`. A whole frame is
   # never buffered.
   #
+  # History/window handling (issue #10): each frame's decoded bytes are
+  # written to the caller's output buffer as soon as their block is
+  # decoded; only the last `window_size` bytes are additionally retained
+  # in `FrameState#history` for back-references, and the buffer is
+  # trimmed (oldest bytes dropped, backing capacity released) whenever
+  # it exceeds the window. `frame_decoded` keeps running byte counts for
+  # frame-content-size validation independently of the retained history,
+  # so a frame many times larger than its window streams in bounded
+  # memory. The retained-history size is observable via `history_size`
+  # (alias `buffered_history_size`); it never exceeds the current
+  # frame's `window_size` (see `current_window_size`) once a block
+  # sequence/literal append completes, and within a single append it
+  # can transiently exceed the window by at most one block (<= 128 KiB)
+  # before trimming -- callers asserting the bound should sample after
+  # a `feed`/`next_output` call returns <= one block. A frame whose
+  # window exceeds `max_window_size` is rejected with `LimitError` when
+  # its header completes; with no explicit limit the default cap is
+  # `DEFAULT_MAX_WINDOW_SIZE` (128 MiB). Raising `max_window_size`
+  # accepts larger declared windows, but history is still retained
+  # only up to the declared window and only for bytes actually decoded
+  # (no pre-allocation), so a huge declared window with a small frame
+  # does not allocate the window. Single-segment frames report
+  # `window_size == frame_content_size`, so their history bound is the
+  # content size; non-single-segment frames bound history to the
+  # declared window.
+  #
   # For ergonomic one-shot streaming of a chunk, see `decompress_chunk`.
   class StreamingDecoder
     # Outcome of a `feed`/`next_output`/`finish` call.
@@ -202,11 +228,15 @@ module Zstd
       FrameDone
     end
 
-    # Per-frame state. `output` is a single decoded block (transferred to
-    # the pending-output queue when the block finishes); `history` is the
-    # sliding window retained for back-references, trimmed to
-    # `window_size` bytes; `frame_decoded` counts bytes of completed
-    # blocks in the current frame.
+    # Per-frame streaming output state (the frame-output abstraction of
+    # issue #10): decoded bytes are appended to `output` (a single
+    # decoded block, transferred to the pending-output queue when the
+    # block finishes and then drained to the caller) and mirrored into
+    # `history`, the sliding window retained for back-references.
+    # `history` is trimmed to `window_size` bytes after every append
+    # (see `prune_history`); `frame_decoded` counts every decoded byte
+    # of the frame (completed blocks plus the current block buffer) so
+    # frame-content-size validation never depends on retained history.
     private class FrameState
       getter block_max : UInt64
       getter budget : UInt64?
@@ -241,6 +271,34 @@ module Zstd
         @block_start = 0_u64
       end
 
+      # Bytes currently retained in the sliding history window (<= the
+      # frame `window_size` once the current append has been trimmed).
+      def history_size : Int32
+        @history.size
+      end
+
+      # Bytes held in the current block's output buffer (<= 128 KiB once
+      # the block completes; transferred to the pending-output queue by
+      # `take_block_output`).
+      def block_output_size : Int32
+        @output.size
+      end
+
+      # Back-references read history from the tail: the byte `offset`
+      # bytes before the most recently decoded byte. Offsets are
+      # validated (1..window_size and <= bytes decoded in frame) before
+      # use, so overlapping copies (offset < length) read bytes written
+      # earlier in the same match, exactly as in `Decoder`.
+      def history_byte(offset : Int32) : UInt8
+        @history[@history.size - offset]
+      end
+
+      # Drop all retained history (frame completed or abandoned).
+      def discard_history : Nil
+        @history = Array(UInt8).new
+        nil
+      end
+
       # Bytes decoded so far in this frame, including the current block.
       def decoded_in_frame : UInt64
         @frame_decoded + @output.size.to_u64
@@ -251,11 +309,16 @@ module Zstd
       end
 
       # Hand the finished block's bytes to the caller queue and start a
-      # fresh block buffer.
+      # fresh block buffer. Also trims history to the window at the block
+      # boundary (append already trims, so this is a no-op safeguard) so
+      # the retained history observed between blocks -- exactly what
+      # `StreamingDecoder#history_size` reports -- is always <=
+      # `window_size`.
       def take_block_output : Array(UInt8)
         done = @output
         @frame_decoded += done.size.to_u64
         @output = Array(UInt8).new
+        prune_history
         done
       end
 
@@ -305,7 +368,7 @@ module Zstd
       def append_match(offset : Int32, length : Int32) : Nil
         check_additional(length.to_i64)
         length.times do
-          byte = @history[@history.size - offset]
+          byte = history_byte(offset)
           @output << byte
           @history << byte
         end
@@ -322,11 +385,13 @@ module Zstd
         # Compare in UInt64 so a window larger than Int32::MAX (accepted
         # when the caller raises `max_window_size`) cannot overflow.
         return if @history.size.to_u64 <= @window_size
-        window = @window_size.to_i32
-        excess = @history.size - window
-        kept = @history[excess, @history.size - excess]
-        @history.clear
-        @history.concat(kept)
+        # Only reachable when window < history size <= Int32::MAX, so the
+        # Int32 cast cannot overflow. Reassign (rather than clear/concat
+        # into the same array) so the oversized backing store is released
+        # and retained capacity tracks the retained window.
+        excess = @history.size - @window_size.to_i32
+        @history = @history[excess, @history.size - excess]
+        nil
       end
     end
 
@@ -439,6 +504,50 @@ module Zstd
     # Compressed bytes buffered internally awaiting parsing.
     def buffered_input_size : Int32
       @input_buffer.size - @input_offset
+    end
+
+    # Bytes retained in the current frame's sliding history/window
+    # buffer for back-references (issue #10 instrumentation). This is
+    # the in-memory history bound: after any `feed`/`next_output` call
+    # it never exceeds the current frame's `window_size`
+    # (`current_window_size`) -- older bytes are trimmed as the window
+    # advances -- and it is 0 between frames and after a frame
+    # completes. Within a single block decode it can transiently reach
+    # `window_size` + one block (<= `window_size` + 128 KiB) before the
+    # post-append trim; sampled between calls it is <= `window_size`
+    # whenever the current block append trimmed (every block-boundary
+    # sample). Prefer this over `buffered_history_size` (alias).
+    def history_size : Int32
+      frame = @frame
+      return 0 unless frame
+      frame.history_size
+    end
+
+    # Alias for `history_size`: bytes retained in the current frame's
+    # sliding history/window buffer. See `history_size`.
+    def buffered_history_size : Int32
+      history_size
+    end
+
+    # Declared window size of the frame currently being decoded, or 0
+    # when no standard frame is in progress. The retained history
+    # (`history_size`) is bounded by this value (plus at most one
+    # in-progress block transiently). For single-segment frames this
+    # equals the frame content size.
+    def current_window_size : UInt64
+      frame = @frame
+      return 0_u64 unless frame
+      frame.window_size
+    end
+
+    # Bytes decoded so far in the current frame, including the current
+    # (not yet completed) block, or 0 between frames. This running
+    # count backs frame-content-size validation and does not depend on
+    # how much history is retained.
+    def current_frame_decoded : UInt64
+      frame = @frame
+      return 0_u64 unless frame
+      frame.decoded_in_frame
     end
 
     # The parsed header of the standard frame currently being decoded,
@@ -583,6 +692,9 @@ module Zstd
     end
 
     private def reset_state : Nil
+      if frame = @frame
+        frame.discard_history
+      end
       @state = State::FrameMagic
       @input_buffer = Array(UInt8).new
       @input_offset = 0
@@ -915,6 +1027,9 @@ module Zstd
       end
       @total_before_frame += frame.frame_decoded
       @frames_completed += 1
+      # Release the frame's retained history/window with the frame
+      # state; `history_size` reports 0 between frames.
+      frame.discard_history
       @frame = nil
       @frame_header = nil
       @current_block_ready = false

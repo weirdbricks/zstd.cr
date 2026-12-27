@@ -108,16 +108,31 @@ encoder = Zstd::StreamingEncoder.new(level: 3, checksum: true)
 out = Bytes.new(16 * 1024)
 
 # "continue": absorbs input, encoding each full 128 KiB block.
-# When `result.needs_more_output?`, call again with empty input
-# (or only the unconsumed suffix) to drain pending output.
+# The output slice size is this call's cap: at most that many bytes are
+# written, always a prefix of the unlimited-cap byte stream. When
+# `result.needs_more_output?`, resume at `result.resume_input_offset`
+# (== `result.input_consumed`): re-offer
+# `chunk[result.resume_input_offset, ...]` — while output is pending a
+# `feed` consumes no input and only drains, so re-offer the tail
+# unchanged (or pass empty input) until the drain completes.
 result = encoder.feed(chunk, out)
-result.input_consumed   # => bytes taken from `chunk`
-result.output_written   # => bytes written into `out`
-result.status           # => Zstd::StreamingEncoder::Status
+result.input_consumed       # => bytes taken from `chunk`
+result.resume_input_offset  # => resume cursor into `chunk` (== input_consumed)
+result.output_written       # => bytes written into `out` (<= out.size)
+result.status               # => Zstd::StreamingEncoder::Status
+result.needs_more_output?   # => true when the cap filled with output pending
+result.needs_more_input?    # => true when all input was taken and nothing is pending
+encoder.pending_output_size # => bytes still buffered internally
+
+# Explicit per-call cap smaller than the buffer (leaves the rest of
+# `out` untouched; `ArgumentError` if outside `0..out.size`):
+encoder.feed_into(chunk, out, 4096)  # flush_into / finish_into / close_into likewise
 
 # "flush": ends the current block (`Last_Block = 0`) so a streaming
 # decoder can emit the data so far, without ending the frame.
 # Flushing with no pending input is a no-op reporting complete.
+# `flush`/`finish`/`close` consume no input (resume offset always 0);
+# repeat the same call while `needs_more_output?`.
 encoder.flush(out)
 
 # "finish": writes the final block (`Last_Block = 1`), the optional
@@ -126,6 +141,14 @@ encoder.flush(out)
 encoder.finish(out)
 encoder.reset
 ```
+
+Compressing a large incompressible input through a 16,383-byte (or even
+1-byte) cap produces byte-identical output to an unlimited buffer;
+partial writes never duplicate or drop bytes. Output is delivered
+directly into the caller's slice (no copy beyond the encoder's internal
+pending-output buffer, which holds at most one block until drained);
+input is copied into internal pending-input state as it is consumed, so
+callers may reuse their input slice once a call returns.
 
 ```crystal
 encoder = Zstd::StreamingEncoder.new(level: 3, checksum: true)
