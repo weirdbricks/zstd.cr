@@ -886,3 +886,64 @@ describe "Zstd::Encoder small fast path and incompressible gate" do
     end
   end
 end
+
+describe "Zstd::Encoder fast-path reuse state isolation" do
+  it "clears fast-path hash state between frames on a reused encoder" do
+    # The first 65,536-byte high-entropy frame enters the level-1 fast
+    # path and records the hash at P1 (visited by its scan). The second
+    # frame has an early T-byte match at T that jumps the scan over
+    # [T, 2T), so P1 is never visited or hashed in that frame; its key
+    # reappears at P2 (visited) and at P1 - T inside the copied source.
+    # A stale head entry from the first frame would select P1 as the
+    # candidate for P2; a fresh encoder finds no match there.
+    t = 8234
+    p1 = 8363
+    p2 = 16_570
+    seg_len = 64
+
+    rng = Random.new(12_345_u64)
+    first = Bytes.new(65_536) { rng.rand(256).to_u8 }
+    seg = first[p1, seg_len].dup
+
+    rng2 = Random.new(999_u64)
+    second = Bytes.new(65_536) { rng2.rand(256).to_u8 }
+    second[p1 - t, seg_len].copy_from(seg)
+    second[t, t].copy_from(second[0, t].dup)
+    second[p2, seg_len].copy_from(seg)
+
+    encoder = Zstd::Encoder.new(level: 1, checksum: true)
+    first_reused = encoder.compress(first)
+    second_reused = encoder.compress(second)
+    second_again = encoder.compress(second)
+    fresh = Zstd::Encoder.new(level: 1, checksum: true)
+    second_fresh = fresh.compress(second)
+
+    assert_equal second_fresh, second_reused,
+      "reused fast-path second frame matches fresh encoder"
+    assert_equal second_fresh, second_again,
+      "repeated reuse stays deterministic"
+    assert_equal first, Zstd.decompress(first_reused), "first reused roundtrip"
+    assert_equal second, Zstd.decompress(second_reused), "second reused roundtrip"
+  end
+
+  it "matches fresh output for a different pair of fast-path inputs" do
+    rng = Random.new(77_u64)
+    text = IO::Memory.new
+    while text.pos < 65_536
+      rng.rand(200).times { |i| text.write_byte((97 + (i % 26)).to_u8) }
+      text.write_byte(32_u8)
+    end
+    first = text.to_slice[0, 65_536].dup
+    second = Bytes.new(65_536) { rng.rand(256).to_u8 }
+    second[0, 8192].copy_from(second[32_768, 8192])
+    second[16_384, 4096].copy_from(first[0, 4096])
+
+    encoder = Zstd::Encoder.new(level: 1, checksum: true)
+    encoder.compress(first)
+    reused = encoder.compress(second)
+    fresh = Zstd::Encoder.new(level: 1, checksum: true).compress(second)
+
+    assert_equal fresh, reused, "second frame matches fresh encoder"
+    assert_equal second, Zstd.decompress(reused), "second frame roundtrip"
+  end
+end

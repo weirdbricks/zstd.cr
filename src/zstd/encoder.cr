@@ -868,6 +868,11 @@ module Zstd
       if head.nil? || head.size != (1 << hash_log)
         head = Array(Int32).new(1 << hash_log, 0)
         @match_head = head
+      else
+        # Fast-path state is per frame: clear any entries left by a
+        # previous frame so reused encoders match fresh output. Entries
+        # populated below still persist across blocks within this call.
+        head.fill(0)
       end
       head_ptr = head.to_unsafe
       ll_s = @ll_scratch
