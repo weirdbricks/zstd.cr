@@ -1018,7 +1018,6 @@ module Zstd::FSE
     end
     best : PlanCandidate? = nil
     best_state = 0
-    have_repeat_updates = false
     if prev = previous
       begin
         codec = EncodeCodec.for(prev)
@@ -1026,33 +1025,36 @@ module Zstd::FSE
         cost = prev.accuracy_log + update_bits
         best = PlanCandidate.new(MODE_REPEAT, prev, nil, nil, cost)
         best_state = initial_state
-        have_repeat_updates = true
         if cost.to_f64 <= ideal + 512.0
           return EncodePlan.new(MODE_REPEAT, prev, nil, nil, initial_state,
             updates[0, codes.size - 1], cost)
         end
       rescue ArgumentError
         best = nil
-        have_repeat_updates = false
       end
     end
     normalized = build_normalized(frequencies, max_accuracy_log, max_accuracy_log) || return
     description = write_table_description(normalized, max_accuracy_log)
     table = DecodeTable.from_normalized(normalized, max_accuracy_log)
     codec = EncodeCodec.for(table)
+    if current = best
+      # Repeat updates are already in `updates`; cost the custom
+      # candidate without overwriting them and only encode it when it
+      # wins, so a winning repeat is never re-encoded.
+      custom_update_bits = codec.cost_without_updates(codes)
+      custom_cost = description.size * 8 + table.accuracy_log + custom_update_bits
+      if custom_cost < current.cost_bits
+        custom_state, _ = codec.encode_into(codes, updates)
+        return EncodePlan.new(MODE_FSE, table, description, nil, custom_state,
+          updates[0, codes.size - 1], custom_cost)
+      end
+      return EncodePlan.new(current.mode, current.table, current.description,
+        current.rle_symbol, best_state, updates[0, codes.size - 1], current.cost_bits)
+    end
     custom_state, custom_update_bits = codec.encode_into(codes, updates)
     custom_cost = description.size * 8 + table.accuracy_log + custom_update_bits
-    if best.nil? || custom_cost < best.cost_bits
-      EncodePlan.new(MODE_FSE, table, description, nil, custom_state,
-        updates[0, codes.size - 1], custom_cost)
-    else
-      if have_repeat_updates
-        repeat_state, _ = EncodeCodec.for(best.table).encode_into(codes, updates)
-        best_state = repeat_state
-      end
-      EncodePlan.new(best.mode, best.table, best.description, best.rle_symbol, best_state,
-        updates[0, codes.size - 1], best.cost_bits)
-    end
+    EncodePlan.new(MODE_FSE, table, description, nil, custom_state,
+      updates[0, codes.size - 1], custom_cost)
   rescue ArgumentError
     nil
   rescue CorruptionError

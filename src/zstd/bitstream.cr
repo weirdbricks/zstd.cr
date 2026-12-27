@@ -147,8 +147,8 @@ module Zstd
     @finished : Bytes?
     @finished_via_slice : Bool
 
-    def initialize
-      @buffer = Bytes.new(256)
+    def initialize(initial_capacity : Int32 = 256)
+      @buffer = Bytes.new(initial_capacity > 0 ? initial_capacity : 1)
       @length = 0
       @bit_buf = 0_u64
       @bit_count = 0
