@@ -110,6 +110,12 @@ module Zstd
       dictionary: dictionary)
   end
 
+  # Decode all frames in *data* into *output*, returning the total bytes
+  # written. Note this is not bounded-memory streaming: each standard
+  # frame is decoded and validated (checksum/FCS) as a whole before being
+  # written, so peak memory is O(frame size) and a corrupt or truncated
+  # frame produces no partial writes (earlier complete frames may already
+  # have been written). Use `Zstd::StreamingDecoder` for bounded memory.
   def self.decompress_to_io(data : Bytes, output : IO, max_size : Int32? = nil,
                             max_window_size : UInt64 = DEFAULT_MAX_WINDOW_SIZE,
                             verify_checksum : Bool = true,

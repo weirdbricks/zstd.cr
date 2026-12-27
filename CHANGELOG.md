@@ -13,6 +13,16 @@ human-readable record and is not read by the workflow.
 
 ## [Unreleased]
 
+### Changed
+
+- Clarified `Zstd.decompress_to_io` memory behavior (issue #53): it is
+  whole-frame buffered, not bounded-memory streaming. Each frame is
+  decoded and validated (checksum/FCS) as a whole before its bytes are
+  written, so peak memory is O(frame size) and a corrupt/truncated frame
+  produces no partial writes for that frame (earlier complete frames in
+  concatenated input are already written). Documentation now directs
+  bounded-memory/incremental consumers to `Zstd::StreamingDecoder`.
+
 ### Fixed
 
 - Release publication is gated on the test, lint, and format checks (issue #59): the release workflow runs `crystal spec`, the formatting check, and ameba before verifying the tag/version match and creating or updating the GitHub release, so a failing tag cannot publish a release.
