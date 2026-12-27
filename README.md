@@ -962,6 +962,30 @@ chunks/caps, `LibZstd` persistent contexts) and needs no CLI. Tests
 that would require calling libzstd directly are deliberately skipped
 and documented, since the library has no C bindings.
 
+## Performance
+
+`just bench-compare` (a Crystal tool, `bench/compare.cr`) measures zstd.cr
+against the stock `zstd` CLI (v1.5.7 here) on shared deterministic
+fixtures at level 3, using release builds:
+
+| pattern | input | zstd.cr bytes | stock bytes | ratio | zstd.cr compress | stock compress | zstd.cr decompress | stock decompress |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| text-like | 65,536 | 10,178 | 10,663 | 0.1553x | 4.18ms | 3.32ms | 0.60ms | 2.02ms |
+| repetitive | 65,536 | 38 | 37 | 0.0006x | 0.80ms | 3.29ms | 0.71ms | 1.78ms |
+| random | 65,536 | 65,550 | 65,549 | 1.0002x | 2.24ms | 3.48ms | 0.07ms | 2.08ms |
+| zeros | 65,536 | 15 | 23 | 0.0002x | 0.06ms | 3.06ms | 0.53ms | 2.03ms |
+| text-like | 1,048,576 | 160,648 | 168,071 | 0.1532x | 91.12ms | 7.46ms | 11.13ms | 4.36ms |
+| repetitive | 1,048,576 | 229 | 121 | 0.0002x | 6.20ms | 5.27ms | 6.94ms | 3.36ms |
+| random | 1,048,576 | 1,048,613 | 1,048,610 | 1.0000x | 33.81ms | 6.58ms | 1.27ms | 4.71ms |
+| zeros | 1,048,576 | 45 | 51 | 0.0000x | 0.87ms | 4.82ms | 7.48ms | 3.48ms |
+
+Stock timings include `zstd` CLI process startup, so small-file rows flatter
+zstd.cr; at 1 MiB zstd.cr compression is roughly 2-12x slower and
+decompression roughly 2-3x slower than stock libzstd on these patterns, with
+comparable or slightly better compression ratio on text-like data. The pure
+Crystal implementation favours a small, clear codebase over speed; see
+`bench/compare.cr` to reproduce (override sizes/levels with `--size` / `--level`).
+
 ## Development
 
 ```sh
