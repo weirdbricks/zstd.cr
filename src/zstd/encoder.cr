@@ -38,7 +38,6 @@ module Zstd
 
     HASH_LOG             = 19
     HASH_SIZE            = 1 << HASH_LOG
-    LITTLE_ENDIAN        = (Bytes[1_u8, 0_u8, 0_u8, 0_u8].to_unsafe.as(UInt32*))[0] == 1_u32
     SINGLE_SEGMENT_LIMIT = 8_u64 * 1024_u64 * 1024_u64
     MAX_OFFSET           = 8 * 1024 * 1024
     MAX_MATCH_LENGTH     = 131_074
@@ -665,22 +664,22 @@ module Zstd
       pos = block_pos
       fast_limit = block_end - 8
       while pos < fast_limit
-        key = (data_ptr + pos).as(UInt64*)[0]
+        key = Zstd.load_u64_le(data_ptr + pos)
         lh = hash_key(key, hash_shift)
         lv = head_ptr[lh]
         head_ptr[lh] = pos &+ 1
         if lv > 0
           cand = lv &- 1
           if cand < pos && pos &- cand <= max_offset &&
-             (data_ptr + cand).as(UInt64*)[0] == key
+             Zstd.load_u64_le(data_ptr + cand) == key
             remaining = block_end &- pos
             max_len = remaining < MAX_MATCH_LENGTH ? remaining : MAX_MATCH_LENGTH
             match_len = extend_match(data_ptr, cand, pos, 8, max_len)
             limit = pos &- anchor
             limit = cand if cand < limit
             while limit >= 8
-              w1 = (data_ptr + (pos &- 8)).as(UInt64*)[0]
-              w2 = (data_ptr + (cand &- 8)).as(UInt64*)[0]
+              w1 = Zstd.load_u64_le(data_ptr + (pos &- 8))
+              w2 = Zstd.load_u64_le(data_ptr + (cand &- 8))
               if w1 == w2
                 pos &-= 8
                 cand &-= 8
@@ -752,17 +751,17 @@ module Zstd
             count &+= 1
             i1 = pos &+ 1
             if i1 < fast_limit
-              k1 = (data_ptr + i1).as(UInt64*)[0]
+              k1 = Zstd.load_u64_le(data_ptr + i1)
               head_ptr[hash_key(k1, hash_shift)] = i1 &+ 1
             end
             i2 = pos &+ (match_len >> 1)
             if i2 > pos && i2 < fast_limit
-              k2 = (data_ptr + i2).as(UInt64*)[0]
+              k2 = Zstd.load_u64_le(data_ptr + i2)
               head_ptr[hash_key(k2, hash_shift)] = i2 &+ 1
             end
             i3 = pos &+ match_len &- 1
             if i3 > pos && i3 < fast_limit
-              k3 = (data_ptr + i3).as(UInt64*)[0]
+              k3 = Zstd.load_u64_le(data_ptr + i3)
               head_ptr[hash_key(k3, hash_shift)] = i3 &+ 1
             end
             pos &+= match_len
@@ -798,16 +797,16 @@ module Zstd
       count = 0
       extras_bits = 0
       while pos < fast_limit
-        key = (data_ptr + pos).as(UInt64*)[0]
-        w2 = (data_ptr + pos + 4).as(UInt64*)[0]
+        key = Zstd.load_u64_le(data_ptr + pos)
+        w2 = Zstd.load_u64_le(data_ptr + pos + 4)
         lh = hash_key(key ^ (w2 &* 0xD6E8FEB86659FD93_u64), hash_shift)
         lv = head_ptr[lh]
         head_ptr[lh] = pos &+ 1
         if lv > 0
           cand = lv &- 1
           if cand < pos && pos &- cand <= max_offset &&
-             (data_ptr + cand).as(UInt64*)[0] == key &&
-             (data_ptr + cand + 4).as(UInt64*)[0] == w2
+             Zstd.load_u64_le(data_ptr + cand) == key &&
+             Zstd.load_u64_le(data_ptr + cand + 4) == w2
             remaining = block_end &- pos
             max_len = remaining < MAX_MATCH_LENGTH ? remaining : MAX_MATCH_LENGTH
             match_len = extend_match(data_ptr, cand, pos, 12, max_len)
@@ -997,7 +996,7 @@ module Zstd
       expected = first.to_u64 * 0x0101010101010101_u64
       i = 1
       while i + 8 <= size
-        return false if (ptr + i).as(UInt64*)[0] != expected
+        return false if Zstd.load_u64_le(ptr + i) != expected
         i += 8
       end
       while i < size
@@ -1196,7 +1195,7 @@ module Zstd
       seen_ptr = seen.to_unsafe
       i = 0
       while i + 8 <= size
-        key = (ptr + i).as(UInt64*)[0]
+        key = Zstd.load_u64_le(ptr + i)
         key |= 1_u64 if key == 0_u64
         slot = ((key &* 0x9E37_79B1_85EB_CA87_u64) >> 50).to_i32 & table_mask
         probes = 0
@@ -1234,7 +1233,7 @@ module Zstd
           pos = tail_start if tail_start > pos
           next
         end
-        key = (data_ptr + pos).as(UInt64*)[0] & key_mask
+        key = Zstd.load_u64_le(data_ptr + pos) & key_mask
         h = hash_key(key, hash_shift)
         head_value = head_ptr[h]
         head_ptr[h] = pos &+ 1
@@ -1260,7 +1259,7 @@ module Zstd
                                candidate : Int32, max_offset : Int32,
                                size : Int32, key_mask : UInt64, match_start : Int32) : Int32
       return 0 if candidate >= pos || pos &- candidate > max_offset
-      return 0 unless ((data_ptr + candidate).as(UInt64*)[0] & key_mask) == key
+      return 0 unless (Zstd.load_u64_le(data_ptr + candidate) & key_mask) == key
       remaining = size &- pos
       max_len = remaining < MAX_MATCH_LENGTH ? remaining : MAX_MATCH_LENGTH
       extend_match(data_ptr, candidate, pos, match_start, max_len)
@@ -1282,10 +1281,10 @@ module Zstd
       rep = 0
       size8 = fast_limit &+ 8
       while pos < fast_limit
-        key = (data_ptr + pos).as(UInt64*)[0] & key_mask
+        key = Zstd.load_u64_le(data_ptr + pos) & key_mask
         if rep > 0 && rep <= pos
           cand = pos &- rep
-          if ((data_ptr + cand).as(UInt64*)[0] & key_mask) == key
+          if (Zstd.load_u64_le(data_ptr + cand) & key_mask) == key
             remaining = size8 &- pos
             max_len = remaining < MAX_MATCH_LENGTH ? remaining : MAX_MATCH_LENGTH
             rep_len = extend_match(data_ptr, cand, pos, match_start, max_len)
@@ -1346,8 +1345,8 @@ module Zstd
       limit = pos &- anchor
       limit = match_pos if match_pos < limit
       while limit >= 8
-        w1 = (data_ptr + (pos &- 8)).as(UInt64*)[0]
-        w2 = (data_ptr + (match_pos &- 8)).as(UInt64*)[0]
+        w1 = Zstd.load_u64_le(data_ptr + (pos &- 8))
+        w2 = Zstd.load_u64_le(data_ptr + (match_pos &- 8))
         if w1 == w2
           pos &-= 8
           match_pos &-= 8
@@ -1383,7 +1382,7 @@ module Zstd
                              key_mask : UInt64) : Nil
       i = first
       while i < limit
-        key = (data_ptr + i).as(UInt64*)[0] & key_mask
+        key = Zstd.load_u64_le(data_ptr + i) & key_mask
         hash = hash_key(key, hash_shift)
         head_value = head_ptr[hash]
         prev_ptr[i & chain_mask] = head_value
@@ -1447,7 +1446,7 @@ module Zstd
                                 hash_shift : Int32, chain_mask : Int32,
                                 key_mask : UInt64) : Nil
       return if pos > size &- 8
-      key = (data + pos).as(UInt64*)[0] & key_mask
+      key = Zstd.load_u64_le(data + pos) & key_mask
       h = hash_key(key, hash_shift)
       prev[pos & chain_mask] = head[h]
       head[h] = pos &+ 1
@@ -1511,7 +1510,7 @@ module Zstd
                                   key_mask : UInt64) : Bool
       return false if pos &- candidate > max_offset
       cand_ptr = data + candidate
-      (cand_ptr.as(UInt64*)[0] & key_mask) == pos_key &&
+      (Zstd.load_u64_le(cand_ptr) & key_mask) == pos_key &&
         (best_len < 5 || cand_ptr[best_len] == pos_best_byte)
     end
 
@@ -1520,7 +1519,7 @@ module Zstd
                              start : Int32, max_len : Int32) : Int32
       len = start
       while len + 8 <= max_len
-        diff = (data + candidate + len).as(UInt64*)[0] ^ (data + pos + len).as(UInt64*)[0]
+        diff = Zstd.load_u64_le(data + candidate + len) ^ Zstd.load_u64_le(data + pos + len)
         return len + (diff.trailing_zeros_count >> 3) if diff != 0
         len += 8
       end

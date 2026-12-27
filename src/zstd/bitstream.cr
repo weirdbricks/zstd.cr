@@ -1,6 +1,16 @@
 module Zstd
+  # Extracts *count* bits (0..32) starting at bit *start* from the
+  # little-endian bitstream at *ptr*, independent of host byte order.
+  # The caller must ensure 8 bytes are readable at `ptr + (start >> 3)`
+  # (the sequence readers use a padded scratch buffer).
+  @[AlwaysInline]
+  def self.extract_bits32_le(ptr : Pointer(UInt8), start : Int32, count : Int32) : UInt32
+    word = load_u64_le(ptr + (start >> 3))
+    ((word >> (start & 7)) & ((1_u64 << count) - 1_u64)).to_u32
+  end
+
   class BitReader
-    LITTLE_ENDIAN = (Bytes[1_u8, 0_u8, 0_u8, 0_u8].to_unsafe.as(UInt32*))[0] == 1_u32
+    LITTLE_ENDIAN = Zstd::LITTLE_ENDIAN
 
     getter bits_remaining : Int32
     getter? overread : Bool
@@ -115,17 +125,14 @@ module Zstd
       bit_offset = start & 7
       mask = (1_u64 << count) - 1_u64
       size = @data.size
-      if LITTLE_ENDIAN
-        ptr = @data.to_unsafe
-        if byte_index + 8 <= size
-          word = (ptr + byte_index).as(UInt64*)[0]
-          return ((word >> bit_offset) & mask).to_u32
-        elsif size >= 8
-          word = (ptr + size - 8).as(UInt64*)[0]
-          shift = ((byte_index - (size - 8)) << 3) + bit_offset
-          if shift < 64
-            return ((word >> shift) & mask).to_u32
-          end
+      ptr = @data.to_unsafe
+      if byte_index + 8 <= size
+        return Zstd.extract_bits32_le(ptr, start, count)
+      elsif LITTLE_ENDIAN && size >= 8
+        word = (ptr + size - 8).as(UInt64*)[0]
+        shift = ((byte_index - (size - 8)) << 3) + bit_offset
+        if shift < 64
+          return ((word >> shift) & mask).to_u32
         end
       end
       needed = bit_offset + count
