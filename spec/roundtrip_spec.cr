@@ -41,6 +41,17 @@ module ZstdRoundtripSpecHelpers
   rescue ex
     flunk("decompress leaked #{ex.class.name}: #{ex.message} for #{data.size} bytes")
   end
+
+  def zstd_rt_assert_truncation_raises_corruption(data : Bytes, max_size : Int32, context : String)
+    begin
+      Zstd.decompress(data, max_size: max_size)
+    rescue Zstd::CorruptionError
+      return
+    rescue ex
+      flunk("#{context}: truncated input of #{data.size} bytes raised #{ex.class.name} instead of Zstd::CorruptionError: #{ex.message}")
+    end
+    flunk("#{context}: truncated input of #{data.size} bytes decoded successfully instead of raising Zstd::CorruptionError")
+  end
 end
 
 class Minitest::Spec
@@ -119,7 +130,7 @@ describe "zstd in-process roundtrip" do
 end
 
 describe "zstd mutation resilience" do
-  it "handles truncated compressed frames without leaking non-zstd errors" do
+  it "rejects every truncated compressed frame prefix with CorruptionError" do
     bases = [
       {name: "hello", data: bytes_of("hello")},
       {name: "text", data: ("mutation fuzzing " * 300).to_slice.dup},
@@ -143,7 +154,9 @@ describe "zstd mutation resilience" do
           lengths.sort!
         end
         lengths.each do |len|
-          zstd_rt_assert_decodes_or_raises(compressed[0, len], limit)
+          zstd_rt_assert_truncation_raises_corruption(
+            compressed[0, len], limit, "base=#{base[:name]} checksum=#{checksum} len=#{len}"
+          )
         end
       end
     end
