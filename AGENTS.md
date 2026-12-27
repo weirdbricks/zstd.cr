@@ -152,7 +152,14 @@ Hard constraints:
   without emitting (not prefix-preserving: partially delivered pending
   output can leave the caller's bytes ending mid-header/mid-block/
   mid-checksum; only a fully drained `close` guarantees a decodable open
-  prefix), and `finish` alone writes the final block + checksum. Self-contained block/FSE/
+  prefix), and `finish` alone writes the final block + checksum. Once a
+  capped `finish` emits the final block (even while its output still
+  drains with `NeedMoreOutput`) finalization is latched: `feed`, `flush`,
+  and `compress_to_io` raise `Error` without consuming input/writing
+  output, `close` drains the pending finish and returns `FrameComplete`
+  instead of open-sealing, and `abandon` still cancels (discards the
+  undrained tail, returns `Closed`); only `finish` drains or `reset`
+  clears the state. Self-contained block/FSE/
   Huffman emission duplicated from `encoder.cr`.
 - `src/zstd/streaming_decoder.cr` incremental streaming decoder
   (`StreamingDecoder` feed/next_output/finish/end_input/close state
@@ -316,7 +323,13 @@ Formatting is enforced separately with `just format-check`.
   (`Last_Block = 0`) / finish (`Last_Block = 1` + optional checksum) /
   open-seal (flush + seal, no final block/checksum) / immediate cancel
   (discard buffered + undrained). Only `finish` writes a final block
-  and checksum. `abandon` is cancellation, not prefix-preserving: if
+  and checksum. Once a capped `finish` emits the final block, even if
+  its output is still draining (`NeedMoreOutput`), finalization is
+  latched until `reset`: `feed`/`flush`/`compress_to_io` raise `Error`
+  without consuming/writing, `close` drains the finish to
+  `FrameComplete` (never open-seals an already-finalized frame), and
+  `abandon` remains cancellation (discards the undrained tail, returns
+  `Closed`). `abandon` is cancellation, not prefix-preserving: if
   pending output was partially delivered before it (an earlier call
   returned `NeedMoreOutput`), the delivered bytes may end mid-header,
   mid-block, or mid-checksum and `end_input` rejects them as truncated;

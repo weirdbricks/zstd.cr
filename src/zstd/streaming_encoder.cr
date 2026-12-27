@@ -86,10 +86,18 @@ module Zstd
   #   and any undrained pending output without emitting anything further.
   #   `abandon` is not prefix-preserving: previously delivered bytes may
   #   end mid-header, mid-block, or mid-checksum and need not decode.
+  #   If finalization has already started (a capped `finish` emitted the
+  #   final block and left its output pending), `close` drains that
+  #   finish and reports `FrameComplete` instead of open-sealing an
+  #   already-finalized frame.
   # * `finish` ends the frame with a final block (`Last_Block = 1`) plus
   #   the optional content checksum. After `finish` completes, call
   #   `reset` to reuse the encoder for another frame. `close`/`abandon`
-  #   also require a `reset` before reuse.
+  #   also require a `reset` before reuse. Once the final block has been
+  #   emitted, even if its output is still draining (`NeedMoreOutput`),
+  #   finalization is latched: `feed`, `flush`, and `compress_to_io`
+  #   raise `Error` until `reset`, so no new block can be appended to an
+  #   already-finalized frame.
   #
   # Frame headers are emitted lazily with an unknown content size
   # (Frame_Content_Size flag 0, no Frame_Content_Size field;
@@ -478,7 +486,11 @@ module Zstd
 
     # True once `finish` has completed the current frame (all output
     # drained) or `close`/`abandon` has sealed an unfinalized frame.
-    # Call `reset` before reusing the encoder.
+    # Call `reset` before reusing the encoder. While finalization is
+    # pending (the final block was emitted by a capped `finish` but its
+    # output has not drained), `finished?` is still false and `abandon`
+    # still cancels the frame; `feed`/`flush`/`compress_to_io` raise and
+    # `close` drains the pending finish to `FrameComplete`.
     getter? finished : Bool
 
     # True once `close` or `abandon` has sealed the current frame
@@ -567,7 +579,9 @@ module Zstd
     # `result.resume_input_offset`. While output is pending the call
     # consumes no input, so that tail must be re-offered unchanged until
     # the drain completes (passing `Bytes.empty` to drain is equally
-    # correct).
+    # correct). Once finalization has started (a capped `finish` emitted
+    # the final block), `feed` raises `Error` without consuming input or
+    # writing output; call `finish` to drain or `reset` to reuse.
     def feed(input : Bytes, output : Bytes) : Result
       feed_into(input, output, output.size)
     end
@@ -591,6 +605,7 @@ module Zstd
     private def feed_capped(input : Bytes, output : Bytes) : Result
       raise Error.new("streaming encoder is closed; call reset") if @closed
       raise Error.new("streaming encoder is finished; call reset") if @finished
+      raise Error.new("streaming encoder is finalizing; call finish or reset") if @frame_tail_emitted
 
       written = 0
       unless pending_output_size == 0
@@ -634,6 +649,7 @@ module Zstd
     def feed(input : Bytes, output : IO) : Result
       raise Error.new("streaming encoder is closed; call reset") if @closed
       raise Error.new("streaming encoder is finished; call reset") if @finished
+      raise Error.new("streaming encoder is finalizing; call finish or reset") if @frame_tail_emitted
 
       scratch = Bytes.new(IO_CHUNK_SIZE)
       total_consumed = 0
@@ -674,6 +690,9 @@ module Zstd
     # is always zero. A completed flush returns `Status::FlushComplete`
     # (`flush_complete?` true, `operation_complete?` true) -- not
     # `NeedMoreInput`, which is reserved for `feed` resting for input.
+    # Once finalization has started (a capped `finish` emitted the final
+    # block), `flush` raises `Error` without writing output; call
+    # `finish` to drain or `reset` to reuse.
     def flush(output : Bytes) : Result
       flush_capped(output)
     end
@@ -691,6 +710,7 @@ module Zstd
     private def flush_capped(output : Bytes) : Result
       raise Error.new("streaming encoder is closed; call reset") if @closed
       raise Error.new("streaming encoder is finished; call reset") if @finished
+      raise Error.new("streaming encoder is finalizing; call finish or reset") if @frame_tail_emitted
 
       written = drain_into(output, 0)
       return result(Status::NeedMoreOutput, 0, written) if pending_output_size > 0
@@ -711,6 +731,7 @@ module Zstd
     def flush(output : IO) : Result
       raise Error.new("streaming encoder is closed; call reset") if @closed
       raise Error.new("streaming encoder is finished; call reset") if @finished
+      raise Error.new("streaming encoder is finalizing; call finish or reset") if @frame_tail_emitted
 
       scratch = Bytes.new(IO_CHUNK_SIZE)
       total_written = 0
@@ -806,6 +827,10 @@ module Zstd
     # final block. Once sealed, `feed`/`flush`/`finish` raise
     # `Error`; call `reset` to encode another frame. Closing a frame
     # that was already `finish`ed is a no-op returning `FrameComplete`.
+    # If a capped `finish` emitted the final block but its output is
+    # still draining, `close` never open-seals: it drains that pending
+    # finish and returns `FrameComplete` (or `NeedMoreOutput` until the
+    # cap allows the drain to complete).
     # The *output* slice size is the cap; see `close_into` for an
     # explicit smaller cap. `close` consumes no input, so the result's
     # `resume_input_offset` is zero, and `closed?` is only reported once
@@ -827,6 +852,7 @@ module Zstd
     private def close_capped(output : Bytes) : Result
       return result(Status::Closed, 0, 0) if @closed
       return result(Status::FrameComplete, 0, 0) if @finished
+      return finish_capped(output) if @frame_tail_emitted
 
       written = drain_into(output, 0)
       if pending_output_size == 0 && @pending_input.size > 0
@@ -845,10 +871,12 @@ module Zstd
     # IO overload of `close`: flushes (non-final) and drains all pending
     # output to *output* using a bounded internal scratch buffer, then
     # seals the encoder. Returns a `Closed` result on success (or
-    # `FrameComplete` when the frame was already finished).
+    # `FrameComplete` when the frame was already finished, or when a
+    # pending finish is drained instead of open-sealing).
     def close(output : IO) : Result
       return result(Status::Closed, 0, 0) if @closed
       return result(Status::FrameComplete, 0, 0) if @finished
+      return finish(output) if @frame_tail_emitted
 
       scratch = Bytes.new(IO_CHUNK_SIZE)
       total_written = 0
@@ -880,7 +908,10 @@ module Zstd
     # open-frame prefix. After `abandon`, `closed?` and `finished?` are
     # true and `reset` is required before reuse. Abandoning an already
     # finished or closed encoder is a no-op (returns `FrameComplete` or
-    # `Closed` with zero counts).
+    # `Closed` with zero counts). Abandoning while a capped `finish` is
+    # still draining is still cancellation: the pending final-block
+    # output is discarded and the result is `Closed`, so the delivered
+    # prefix may be truncated mid-frame.
     def abandon : Result
       if @finished && !@closed
         result(Status::FrameComplete, 0, 0)
@@ -898,11 +929,15 @@ module Zstd
     # them through this encoder, and finishes the frame at EOF. The
     # encoder must not be mid-frame with unflushed state the caller
     # still needs; any buffered input is included before the final
-    # block. Returns the number of input bytes consumed.
+    # block. Returns the number of input bytes consumed. Raises `Error`
+    # before reading *input* or writing *output* if finalization has
+    # started (a capped `finish` emitted the final block but has not
+    # drained); call `finish` to drain or `reset` to start a new session.
     def compress_to_io(input : IO, output : IO, chunk_size : Int32 = DEFAULT_IO_CHUNK) : UInt64
       raise ArgumentError.new("chunk_size must be positive") if chunk_size <= 0
       raise Error.new("streaming encoder is closed; call reset") if @closed
       raise Error.new("streaming encoder is finished; call reset") if @finished
+      raise Error.new("streaming encoder is finalizing; call finish or reset") if @frame_tail_emitted
 
       buffer = Bytes.new(chunk_size)
       total = 0_u64

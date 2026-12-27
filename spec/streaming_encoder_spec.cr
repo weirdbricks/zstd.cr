@@ -1438,6 +1438,238 @@ describe "zstd streaming encoder close open frames" do
   end
 end
 
+describe "zstd streaming encoder finalization latch" do
+  it "pins the issue 40 post-finalization feed reproduction" do
+    encoder = Zstd::StreamingEncoder.new(checksum: true)
+    buffer = Bytes.new(4096)
+    first = encoder.feed("hello".to_slice, buffer)
+    assert_equal 5, first.input_consumed, "initial feed consumed hello"
+    assert_equal 5, encoder.pending_input_size, "partial block buffered before finish"
+
+    cap_buffer = Bytes.new(1)
+    pending = encoder.finish(cap_buffer)
+    assert pending.needs_more_output?, "cap 1 finish leaves output pending"
+    assert_equal 1, pending.output_written, "cap 1 finish wrote one byte"
+    assert_equal 0, pending.resume_input_offset, "finish cursor zero"
+    assert_equal 0, pending.input_consumed, "finish consumes no input"
+    assert_equal 0, encoder.pending_input_size, "final block consumed pending input"
+    assert_equal 5_u64, encoder.total_input_size, "total input is hello"
+    assert encoder.pending_output_size > 0, "finish output still pending"
+    wire = IO::Memory.new
+    wire.write(cap_buffer[0, pending.output_written])
+
+    attempted = Bytes.new(128) { 0x5A_u8 }
+    assert_raises(Zstd::Error) { encoder.feed("XYZ".to_slice, attempted) }
+    attempted.each do |byte|
+      assert_equal 0x5A_u8, byte, "rejected feed left output untouched"
+    end
+    assert_equal 5_u64, encoder.total_input_size, "rejected feed did not count input"
+    assert_equal 0, encoder.pending_input_size, "rejected feed did not buffer input"
+    assert encoder.pending_output_size > 0, "rejected feed did not emit/drain output"
+
+    completed = encoder.finish(buffer)
+    assert completed.frame_complete?, "drained finish completes frame"
+    assert_equal 0, completed.input_consumed, "final finish consumes no input"
+    assert_equal 0, completed.resume_input_offset, "final finish cursor zero"
+    assert_equal 0, encoder.pending_input_size, "no pending input after finish"
+    assert_equal 5_u64, encoder.total_input_size, "total input remains hello only"
+    wire.write(buffer[0, completed.output_written]) if completed.output_written > 0
+    assert_equal "hello".to_slice, Zstd.decompress(wire.to_slice.dup),
+      "frame decodes only the original hello, not rejected XYZ"
+  end
+
+  it "cap-1 matrix rejects feed flush and compress_to_io after finalization starts" do
+    encoder = Zstd::StreamingEncoder.new(checksum: true)
+    encoder.feed("hello".to_slice, Bytes.new(4096))
+    cap_buffer = Bytes.new(1)
+    first = encoder.finish(cap_buffer)
+    assert first.needs_more_output?, "finalization starts backpressured at cap 1"
+    assert_equal 1, first.output_written, "first final byte delivered"
+    assert_equal 0, first.input_consumed, "finish consumed no input"
+    assert_equal 0, first.resume_input_offset, "finish cursor zero"
+
+    wire = IO::Memory.new
+    wire.write(cap_buffer[0, first.output_written])
+
+    loop do
+      assert encoder.pending_output_size > 0, "finalization still has pending output"
+      before_total = encoder.total_input_size
+      before_input = encoder.pending_input_size
+      before_output = encoder.pending_output_size
+
+      slice_out = Bytes.new(64) { 0xA5_u8 }
+      assert_raises(Zstd::Error) { encoder.feed("XYZ".to_slice, slice_out) }
+      assert_raises(Zstd::Error) { encoder.feed_into("XYZ".to_slice, slice_out, 16) }
+      assert_raises(Zstd::Error) { encoder.feed("XYZ", slice_out) }
+      slice_out.each do |byte|
+        assert_equal 0xA5_u8, byte, "rejected slice feed left output untouched"
+      end
+
+      feed_io = IO::Memory.new
+      assert_raises(Zstd::Error) { encoder.feed("XYZ".to_slice, feed_io) }
+      assert_equal 0, feed_io.size, "rejected IO feed wrote nothing"
+
+      assert_raises(Zstd::Error) { encoder.flush(slice_out) }
+      assert_raises(Zstd::Error) { encoder.flush_into(slice_out, 16) }
+      slice_out.each do |byte|
+        assert_equal 0xA5_u8, byte, "rejected slice flush left output untouched"
+      end
+      flush_io = IO::Memory.new
+      assert_raises(Zstd::Error) { encoder.flush(flush_io) }
+      assert_equal 0, flush_io.size, "rejected IO flush wrote nothing"
+
+      input_io = IO::Memory.new("XYZ")
+      output_io = IO::Memory.new
+      assert_raises(Zstd::Error) { encoder.compress_to_io(input_io, output_io) }
+      assert_equal 0, input_io.pos, "rejected compress_to_io did not read input"
+      assert_equal 0, output_io.size, "rejected compress_to_io wrote nothing"
+
+      assert_equal before_total, encoder.total_input_size, "rejections did not consume input"
+      assert_equal before_input, encoder.pending_input_size, "rejections did not buffer input"
+      assert_equal before_output, encoder.pending_output_size, "rejections did not change output"
+
+      step_buffer = Bytes.new(1)
+      step = encoder.finish(step_buffer)
+      assert_equal 0, step.input_consumed, "cap-1 finish consumes no input"
+      assert_equal 0, step.resume_input_offset, "cap-1 finish cursor zero"
+      assert step.output_written <= 1, "cap-1 finish respects cap"
+      assert_equal before_input, encoder.pending_input_size, "cap-1 finish keeps pending input empty"
+      wire.write(step_buffer[0, step.output_written]) if step.output_written > 0
+      break if step.frame_complete?
+      assert step.needs_more_output?, "cap-1 finish backpressures until final byte"
+      flunk "cap-1 finish stalled" if step.output_written == 0
+    end
+
+    assert_equal "hello".to_slice, Zstd.decompress(wire.to_slice.dup),
+      "cap-1 drained frame decodes hello"
+    assert_equal 5_u64, encoder.total_input_size, "total input unchanged through drain"
+    assert_equal 0, encoder.pending_input_size, "pending input empty after finalization"
+  end
+
+  it "cap-1 close and finish IO after finalization drain to FrameComplete" do
+    close_encoder = Zstd::StreamingEncoder.new(checksum: true)
+    close_encoder.feed("hello".to_slice, Bytes.new(4096))
+    first_buffer = Bytes.new(1)
+    first = close_encoder.finish(first_buffer)
+    assert first.needs_more_output?, "finalization starts backpressured"
+
+    close_wire = IO::Memory.new
+    close_wire.write(first_buffer[0, first.output_written])
+    loop do
+      step_buffer = Bytes.new(1)
+      step = close_encoder.close(step_buffer)
+      assert_equal 0, step.input_consumed, "close draining finish consumes no input"
+      assert_equal 0, step.resume_input_offset, "close cursor zero"
+      assert step.output_written <= 1, "close cap 1 respected"
+      assert_equal 0, close_encoder.pending_input_size, "close leaves pending input empty"
+      refute step.closed?, "close never open-seals an already-finalized frame"
+      assert_equal 5_u64, close_encoder.total_input_size, "close does not change input accounting"
+      close_wire.write(step_buffer[0, step.output_written]) if step.output_written > 0
+      break if step.frame_complete?
+      assert step.needs_more_output?, "close draining finish backpressures until complete"
+      flunk "cap-1 close stalled" if step.output_written == 0
+    end
+    assert close_encoder.finished?, "drained close marks finished"
+    refute close_encoder.closed?, "drained close did not seal open"
+    assert_equal "hello".to_slice, Zstd.decompress(close_wire.to_slice.dup),
+      "close-drained finish decodes hello"
+
+    direct_encoder = Zstd::StreamingEncoder.new(checksum: true)
+    direct_encoder.feed("hello".to_slice, Bytes.new(4096))
+    direct_first_buffer = Bytes.new(1)
+    direct_first = direct_encoder.finish(direct_first_buffer)
+    assert direct_first.needs_more_output?, "direct finalization pending"
+    direct_wire = IO::Memory.new
+    direct_wire.write(direct_first_buffer[0, direct_first.output_written])
+    direct_buffer = Bytes.new(4096)
+    direct = direct_encoder.close(direct_buffer)
+    assert direct.frame_complete?, "large close drains finish to FrameComplete"
+    refute direct.closed?, "large close does not report Closed"
+    assert_equal 0, direct.input_consumed, "large close consumes no input"
+    assert_equal 0, direct.resume_input_offset, "large close cursor zero"
+    assert_equal 0, direct_encoder.pending_input_size, "large close pending input empty"
+    direct_wire.write(direct_buffer[0, direct.output_written]) if direct.output_written > 0
+    assert_equal "hello".to_slice, Zstd.decompress(direct_wire.to_slice.dup),
+      "large close drains complete hello frame"
+    assert direct_encoder.finished?, "large close finished"
+    refute direct_encoder.closed?, "large close remains open-seal false"
+
+    io_encoder = Zstd::StreamingEncoder.new(checksum: true)
+    feed_out = IO::Memory.new
+    fed = io_encoder.feed("hello".to_slice, feed_out)
+    assert_equal 5, fed.input_consumed, "IO feed consumed hello"
+    io_first_buffer = Bytes.new(1)
+    io_first = io_encoder.finish(io_first_buffer)
+    assert io_first.needs_more_output?, "IO-finalization starts backpressured"
+    io_wire = IO::Memory.new
+    io_wire.write(io_first_buffer[0, io_first.output_written])
+    io_done = io_encoder.finish(io_wire)
+    assert io_done.frame_complete?, "finish IO drains to FrameComplete"
+    assert_equal 0, io_done.input_consumed, "finish IO consumes no input"
+    assert_equal 0, io_done.resume_input_offset, "finish IO cursor zero"
+    assert_equal 0, io_encoder.pending_input_size, "finish IO pending input empty"
+    assert_equal "hello".to_slice, Zstd.decompress(io_wire.to_slice.dup),
+      "finish IO drains complete hello frame"
+
+    io_close_encoder = Zstd::StreamingEncoder.new(checksum: true)
+    io_close_encoder.feed("hello".to_slice, Bytes.new(4096))
+    io_close_first_buffer = Bytes.new(1)
+    io_close_first = io_close_encoder.finish(io_close_first_buffer)
+    assert io_close_first.needs_more_output?, "IO close finalization pending"
+    io_close_wire = IO::Memory.new
+    io_close_wire.write(io_close_first_buffer[0, io_close_first.output_written])
+    io_closed = io_close_encoder.close(io_close_wire)
+    assert io_closed.frame_complete?, "close IO drains finish to FrameComplete"
+    refute io_closed.closed?, "close IO does not report Closed"
+    assert_equal 0, io_closed.input_consumed, "close IO consumes no input"
+    assert_equal 0, io_closed.resume_input_offset, "close IO cursor zero"
+    assert_equal 0, io_close_encoder.pending_input_size, "close IO pending input empty"
+    assert io_close_encoder.finished?, "close IO finished"
+    refute io_close_encoder.closed?, "close IO not sealed open"
+    assert_equal "hello".to_slice, Zstd.decompress(io_close_wire.to_slice.dup),
+      "close IO drains complete hello frame"
+  end
+
+  it "abandon after finalization starts still cancels as Closed" do
+    [false, true].each do |feed_via_io|
+      encoder = Zstd::StreamingEncoder.new(checksum: true)
+      if feed_via_io
+        output_io = IO::Memory.new
+        enc_feed = encoder.feed("hello".to_slice, output_io)
+        assert_equal 5, enc_feed.input_consumed, "IO feed consumed hello"
+      else
+        enc_feed = encoder.feed("hello".to_slice, Bytes.new(4096))
+        assert_equal 5, enc_feed.input_consumed, "slice feed consumed hello"
+      end
+      cap_buffer = Bytes.new(1)
+      first = encoder.finish(cap_buffer)
+      assert first.needs_more_output?, "finalization pending before abandon"
+      assert_equal 1, first.output_written, "one final byte delivered"
+      prefix = cap_buffer[0, first.output_written].dup
+      assert encoder.pending_output_size > 0, "final output pending before abandon"
+
+      abandoned = encoder.abandon
+      assert_equal Zstd::StreamingEncoder::Status::Closed, abandoned.status, "abandon status Closed"
+      assert abandoned.closed?, "abandon reports closed"
+      refute abandoned.frame_complete?, "abandon is not FrameComplete"
+      assert_equal 0, abandoned.output_written, "abandon emits nothing"
+      assert_equal 0, abandoned.input_consumed, "abandon consumes nothing"
+      assert_equal 0, abandoned.resume_input_offset, "abandon cursor zero"
+      assert_equal 0, encoder.pending_output_size, "abandon discards pending final output"
+      assert_equal 0, encoder.pending_input_size, "abandon discards pending input"
+      assert encoder.closed?, "encoder closed after abandon"
+      assert encoder.finished?, "encoder finished after abandon"
+      assert_equal 5_u64, encoder.total_input_size, "abandon retains consumed total"
+      assert_end_input_rejected(prefix)
+      assert_raises(Zstd::Error) { encoder.finish(Bytes.new(64)) }
+      assert_raises(Zstd::Error) { encoder.feed("x".to_slice, Bytes.new(64)) }
+      assert_raises(Zstd::Error) { encoder.flush(Bytes.new(64)) }
+      closed_again = encoder.close(Bytes.new(64))
+      assert closed_again.closed?, "close after abandon is idempotent Closed"
+    end
+  end
+end
+
 describe "zstd streaming encoder output cap and resume cursor" do
   it "16383 byte cap over large incompressible input matches unlimited output" do
     data = random_bytes(200_000, 42_u64)
