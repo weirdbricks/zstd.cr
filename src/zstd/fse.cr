@@ -1370,20 +1370,6 @@ module Zstd::FSE
     normalized
   end
 
-  # Chooses the smallest accuracy log (>= 5, <= *max_accuracy_log*)
-  # whose normalized counts are valid for *frequencies*; also tries
-  # the maximum log. Returns {normalized, accuracy_log} or nil.
-  def self.best_normalized(frequencies : Array(Int32),
-                           max_accuracy_log : Int32 = 9) : {Array(Int32), Int32}?
-    log = 5
-    while log <= max_accuracy_log
-      normalized = build_normalized(frequencies, log, max_accuracy_log)
-      return {normalized, log} if normalized
-      log += 1
-    end
-    nil
-  end
-
   # Writes the FSE table description for *normalized* counts at
   # *accuracy_log* in exactly the format `read_table_description`
   # parses (RFC 8878 3.1.1/4.2.1): 4 bits little-endian accuracy log

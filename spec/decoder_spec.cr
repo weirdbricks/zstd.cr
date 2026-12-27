@@ -160,6 +160,17 @@ describe Zstd::Decoder do
       Zstd::Decoder.new.decompress(zstd_decoder_block_frame(2_u8, content.to_slice.dup))
   end
 
+  it "decodes zero-bit sequence transitions from RLE tables" do
+    # Raw literals "aa", then 2 sequences using RLE LL/OF/ML tables
+    # (modes 0x54, symbols LL=1 OF=0 ML=0) and a sentinel-only
+    # bitstream (0x01): every state transition reads 0 bits.
+    payload = Bytes[0x10, 'a'.ord.to_u8, 'a'.ord.to_u8,
+      0x02, 0x54, 0x01, 0x00, 0x00, 0x01]
+    expected = ("a" * 8).to_slice.dup
+    assert_equal expected,
+      Zstd::Decoder.new.decompress(zstd_decoder_block_frame(2_u8, payload))
+  end
+
   it "decodes CLI-generated frames for common inputs and levels" do
     skip "zstd CLI not installed" unless zstd_cli
     zstd_decoder_cli_inputs.each do |input|
