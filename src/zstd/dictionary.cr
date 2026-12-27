@@ -183,11 +183,25 @@ module Zstd
       repeats = {Zstd.read_u32_le(bytes, pos),
                  Zstd.read_u32_le(bytes, pos + 4),
                  Zstd.read_u32_le(bytes, pos + 8)}
-      if repeats[0] == 0 || repeats[1] == 0 || repeats[2] == 0
-        raise CorruptionError.new("invalid formatted dictionary repeat offsets")
-      end
       pos += 12
       content = bytes[pos, bytes.size - pos].dup
+      # Repeat offsets are match distances into the dictionary content
+      # (RFC 8878 section 5): zero, values above the content size, and
+      # values above Int32::MAX are malformed. Rejecting here keeps the
+      # UInt32-to-Int32 narrowing in the encoders safe and surfaces
+      # `CorruptionError` instead of arithmetic overflow.
+      content_size = content.size.to_u64
+      repeats.each_with_index do |repeat, i|
+        if repeat == 0
+          raise CorruptionError.new(
+            "invalid formatted dictionary repeat offsets: offset #{i + 1} is zero")
+        end
+        if repeat.to_u64 > content_size
+          raise CorruptionError.new(
+            "invalid formatted dictionary repeat offsets: offset #{i + 1} " \
+            "(#{repeat}) exceeds content size #{content_size}")
+        end
+      end
       new(id, content, bytes, true, huffman, ll_table, ml_table,
         of_table, repeats)
     end

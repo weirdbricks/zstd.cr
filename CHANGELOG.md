@@ -369,8 +369,10 @@ sufficient for openrsync-style consumers to pin and migrate to.
   **not clamped** — levels outside `-131072..22` raise `ArgumentError`.
 - Formatted dictionary entropy tables are not reused by the encoders:
   frames are self-describing apart from the emitted dictionary ID and
-  content/repeat-offset seeding. Dictionary repeat offsets above
-  `Int32::MAX` saturate in encoders (decoders keep full 64-bit values).
+  content/repeat-offset seeding. Repeat offsets must be in
+  `1..dictionary content size`; malformed values (including values
+  above `Int32::MAX`) are rejected at parse time with
+  `CorruptionError`.
 - Streaming encoder frames always use unknown content size
   (non-single-segment, window descriptor); there is no pledged-source-size
   parameter. One-shot `Zstd.decompress` rejects open-frame prefixes —
