@@ -75,13 +75,17 @@ module Zstd
   #   (`Last_Block = 0`) so a streaming decoder can emit the data so far,
   #   without ending the frame. Flushing with no pending input is a no-op.
   # * `close` ends the session *without* a final block: it flushes any
-  #   buffered input as a non-final block (so the emitted bytes are a
-  #   decodable open-frame prefix for `StreamingDecoder`), drains any
-  #   pending output into the caller's buffer, and then seals the encoder.
+  #   buffered input as a non-final block, drains any pending output into
+  #   the caller's buffer, and then seals the encoder. Once fully drained
+  #   (`closed?`, `Status::Closed`) the emitted bytes are a decodable
+  #   open-frame prefix for `StreamingDecoder`; a capped call that returns
+  #   `NeedMoreOutput` has not finished delivering its flushed block yet.
   #   No `Last_Block = 1` block and no content checksum are ever written
   #   by `close`; input still buffered at seal time is discarded. Use
-  #   `abandon` instead to seal immediately, discarding buffered input
+  #   `abandon` instead to cancel immediately, discarding buffered input
   #   and any undrained pending output without emitting anything further.
+  #   `abandon` is not prefix-preserving: previously delivered bytes may
+  #   end mid-header, mid-block, or mid-checksum and need not decode.
   # * `finish` ends the frame with a final block (`Last_Block = 1`) plus
   #   the optional content checksum. After `finish` completes, call
   #   `reset` to reuse the encoder for another frame. `close`/`abandon`
@@ -149,6 +153,8 @@ module Zstd
       # `close` has drained the flushed (non-final) output and sealed the
       # encoder without a final block or checksum; the frame is an open
       # prefix that a streaming decoder can still consume incrementally.
+      # `abandon` also returns `Closed`, but it is cancellation and may
+      # leave previously delivered bytes truncated mid-header/block/checksum.
       # Call `reset` before reusing the encoder.
       Closed
     end
@@ -478,8 +484,10 @@ module Zstd
     # True once `close` or `abandon` has sealed the current frame
     # without writing a final block/checksum. The encoder rejects
     # further `feed`/`flush`/`finish` calls until `reset`. Distinct
-    # from `finished?` after `finish`: a closed frame is an open
-    # prefix, not a complete standard frame.
+    # from `finished?` after `finish`: a fully drained `close` leaves a
+    # decodable open-frame prefix, not a complete standard frame;
+    # `abandon` is cancellation and may leave previously delivered bytes
+    # ending mid-header, mid-block, or mid-checksum.
     getter? closed : Bool
 
     # Bytes of input accepted in the current frame so far.
@@ -783,9 +791,13 @@ module Zstd
     # input as a non-final block (`Last_Block = 0`), drain pending
     # output into *output*, and seal the encoder. No final
     # (`Last_Block = 1`) block and no content checksum are written, so
-    # the bytes emitted so far are an unfinalized frame prefix that a
+    # once all output has been drained (`closed?`, `Status::Closed`) the
+    # bytes emitted are an unfinalized frame prefix that a
     # `StreamingDecoder` can decode incrementally (its `finish` will
-    # still report truncation, as expected for an open frame).
+    # still report truncation, as expected for an open frame). A capped
+    # call returning `NeedMoreOutput` has not yet delivered its flushed
+    # block; keep calling `close` until `closed?` before treating the
+    # accumulated bytes as a decodable prefix.
     #
     # When `needs_more_output?` is true, call `close` again with a
     # fresh output buffer to drain the rest of the flushed block;
@@ -851,14 +863,24 @@ module Zstd
       result(Status::Closed, 0, total_written)
     end
 
-    # Abandon operation: seal the encoder immediately *without*
+    # Abandon operation: cancel the current frame immediately *without*
     # emitting anything further. Buffered (unflushed) input and any
     # undrained pending output are discarded, no final block and no
-    # checksum are written. Unlike `close`, `abandon` does not flush,
-    # so the bytes emitted so far form a frame prefix ending at the
-    # last completed block boundary. After `abandon`, `closed?` and
-    # `finished?` are true and `reset` is required before reuse.
-    # Abandoning an already finished or closed encoder is a no-op.
+    # checksum are written. Unlike `close`, `abandon` neither flushes
+    # nor drains.
+    #
+    # `abandon` is cancellation, not a prefix-preserving seal: bytes
+    # already delivered to callers may end mid-header, mid-block, or
+    # mid-checksum whenever an earlier call returned `NeedMoreOutput`
+    # with pending output left undrained (for example `finish` or
+    # `flush` into a 10-byte buffer). Such delivered bytes are not
+    # necessarily decodable; `StreamingDecoder#end_input` rejects them
+    # as truncated. Only a fully drained `close` (`closed?`,
+    # `Status::Closed`, zero pending output) guarantees a decodable
+    # open-frame prefix. After `abandon`, `closed?` and `finished?` are
+    # true and `reset` is required before reuse. Abandoning an already
+    # finished or closed encoder is a no-op (returns `FrameComplete` or
+    # `Closed` with zero counts).
     def abandon : Result
       if @finished && !@closed
         result(Status::FrameComplete, 0, 0)

@@ -14,7 +14,7 @@ module Zstd
   # | `flush_complete?`      | `FlushComplete`  | (never)          | `flush` drained; partial block fully emitted. Encoder-only. |
   # | `frame_complete?`      | `FrameComplete`  | `FrameComplete`  | A frame ended cleanly (`Last_Block = 1` + tail delivered). |
   # | `open_ended?`          | (never)          | `OpenEnded`      | Decoder `end_input` accepted an unterminated frame at a flushed block boundary. |
-  # | `closed?`              | `Closed`         | (never)          | Encoder `close`/`abandon` sealed an open frame. |
+  # | `closed?`              | `Closed`         | (never)          | Encoder `close`/`abandon` sealed the frame (`close` fully drained leaves an open prefix; `abandon` is cancellation and may leave delivered bytes truncated). |
   #
   # Aliases (kept for backward compatibility and cross-direction code):
   # `needs_input?`/`needs_more_input?` == `need_more_input?`,
@@ -70,8 +70,11 @@ module Zstd
     # Always false on the encoder.
     abstract def open_ended? : Bool
 
-    # True when the encoder `close`/`abandon` sealed an open frame.
-    # Always false on the decoder.
+    # True when the encoder `close`/`abandon` sealed the current frame.
+    # A fully drained `close` leaves a decodable open-frame prefix;
+    # `abandon` is cancellation and may leave previously delivered bytes
+    # ending mid-header, mid-block, or mid-checksum. Always false on the
+    # decoder.
     abstract def closed? : Bool
 
     # Alias of `input_consumed`, uniform across both directions.
