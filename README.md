@@ -349,8 +349,9 @@ The name mapping is mechanical: `ZSTD_createCCtx` →
 `LibZstd.min_clevel`/`max_clevel`, and `ZSTD_isError` /
 `ZSTD_getErrorName` → `LibZstd.is_error(err)` /
 `LibZstd.get_error_name(err)`. `compress_stream2` returns bytes still
-to flush (`0` when drained/complete); `End` absorbs any remaining
-input first, exactly like `ZSTD_e_end`. `decompress_stream` reports
+to flush (`0` when drained/complete); both `Flush` and `End` absorb
+any offered input first, exactly like `ZSTD_e_flush`/`ZSTD_e_end`.
+`decompress_stream` reports
 `suggested_input_size` as `0` for terminal states (`FrameComplete`
 and `OpenEnded`) and a nonzero parser-specific input hint for
 nonterminal states (`Hint` and `OutputFull`). Contexts are reusable after

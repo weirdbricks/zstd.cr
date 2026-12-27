@@ -89,8 +89,9 @@ module Zstd
     enum EndDirective
       # `ZSTD_e_continue`: consume input, emit each completed block.
       Continue
-      # `ZSTD_e_flush`: emit the current partial block (`Last_Block = 0`)
-      # so a decoder can consume it now; the frame continues.
+      # `ZSTD_e_flush`: absorb any offered input, then emit the current
+      # partial block (`Last_Block = 0`) so a decoder can consume it now;
+      # the frame continues.
       Flush
       # `ZSTD_e_end`: emit the buffered input as the final block
       # (`Last_Block = 1`) plus the optional checksum, ending the frame.
@@ -357,6 +358,12 @@ module Zstd
       #   progress, and only a call returning 0 completes the frame.
       #   Partial input absorption under output backpressure is
       #   reported through `src.pos` and the nonzero remainder.
+      # * `Flush` feeds the offered `src` first (like libzstd, which
+      #   consumes input before flushing) and then flushes any pending
+      #   input as a non-final block. Under output backpressure it
+      #   consumes a partial prefix of `src`, advances `src.pos`, and
+      #   returns nonzero until both the offered input is absorbed and
+      #   the flushed output is drained.
       def compress_stream2(dst : OutBuffer, src : InBuffer,
                            directive : EndDirective) : Int32
         ensure_live!
@@ -369,10 +376,7 @@ module Zstd
                    when EndDirective::Continue
                      @encoder.feed(input, window)
                    when EndDirective::Flush
-                     # libzstd's Flush ignores src (no input is taken
-                     # by this engine's flush either); callers that
-                     # offered input with Flush must re-offer it after.
-                     @encoder.flush(window)
+                     flush_step(window, input)
                    when EndDirective::End
                      end_step(window, input)
                    else
@@ -465,6 +469,37 @@ module Zstd
           "repeat End until the frame is complete")
       end
 
+      # One `Flush` step: feed the offered input (draining any earlier
+      # pending output as the engine's `feed` goes) before flushing
+      # pending input as a non-final block. If the output cap fills
+      # before all offered input is absorbed, report `NeedMoreOutput`
+      # with the consumed prefix so the caller re-offers the tail on
+      # the next `Flush`. When the input is absorbed, the remaining
+      # output window is used for the flush so both phases share the
+      # call's output cap; the returned remainder stays nonzero until
+      # the flush completes.
+      private def flush_step(window : Bytes, input : Bytes) : StreamingEncoder::Result
+        consumed = 0
+        written = 0
+        unless input.empty?
+          feed_result = @encoder.feed(input, window)
+          consumed = feed_result.input_consumed
+          written = feed_result.output_written
+          if consumed < input.size
+            # Output filled (or input is still unabsorbed): keep
+            # collecting input before flushing the pending tail.
+            return StreamingEncoder::Result.new(
+              StreamingEncoder::Status::NeedMoreOutput, consumed, written,
+              consumed)
+          end
+        end
+
+        tail_window = written >= window.size ? Bytes.empty : window[written, window.size - written]
+        flush_result = @encoder.flush(tail_window)
+        StreamingEncoder::Result.new(flush_result.status,
+          consumed, written + flush_result.output_written, consumed)
+      end
+
       # One `End` step, maintaining the explicit end-in-progress phase.
       #
       # `End` first absorbs offered input (draining any pending output
@@ -513,7 +548,8 @@ module Zstd
 
       # libzstd return value: bytes remaining to flush. 0 once the
       # directive is fully drained (for End: frame complete with the
-      # end phase cleared); otherwise a nonzero value (the encoder's
+      # end phase cleared; for Flush: `FlushComplete` with all offered
+      # input absorbed); otherwise a nonzero value (the encoder's
       # internally buffered remainder, or 1 as a progress hint while the
       # remaining work is not yet buffered output). For Continue the C
       # API also returns a non-zero hint while blocks are pending; here
@@ -521,7 +557,9 @@ module Zstd
       # was emitted this call. A completed `flush` now reports
       # `Status::FlushComplete` (`operation_complete?` true,
       # `flush_complete?` true); it still maps to a `0` return here
-      # because nothing remains to flush.
+      # because nothing remains to flush. `flush_step` reports
+      # `NeedMoreOutput` whenever offered input is still unconsumed, so
+      # Flush cannot return 0 with unabsorbed input.
       private def remaining_to_flush(result : StreamingEncoder::Result,
                                      directive : EndDirective) : Int32
         pending = @encoder.pending_output_size
