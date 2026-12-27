@@ -101,6 +101,231 @@ module ZstdDecoderSpecHelpers
     inputs << {name: "binary", data: Bytes.new(256) { |i| (i % 256).to_u8 }}
     inputs
   end
+
+  # Raw content-size field bytes for FCS flag 0..3; flag 1 applies the
+  # specification's -256 bias, flags 2 and 3 are plain little-endian.
+  def zstd_decoder_fcs_bytes(value : UInt64, flag : UInt8) : Bytes
+    io = IO::Memory.new
+    case flag
+    when 0_u8
+      io.write_byte((value & 0xFF_u64).to_u8)
+    when 1_u8
+      stored = (value - 256_u64).to_u16
+      io.write_byte((stored & 0xFF_u16).to_u8)
+      io.write_byte(((stored >> 8) & 0xFF_u16).to_u8)
+    when 2_u8
+      v = value.to_u32
+      4.times { |i| io.write_byte(((v >> (8 * i)) & 0xFF_u32).to_u8) }
+    else
+      8.times { |i| io.write_byte(((value >> (8 * i)) & 0xFF_u64).to_u8) }
+    end
+    io.to_slice.dup
+  end
+
+  # Single-segment frame with one RLE block of `size` bytes and an
+  # explicit FCS field width/flag. Used for known-answer FCS boundaries.
+  def zstd_decoder_single_rle_fcs_frame(byte : UInt8, size : Int32,
+                                        fcs_flag : UInt8,
+                                        declared_fcs : UInt64? = nil) : Bytes
+    io = IO::Memory.new
+    io.write(Bytes[0x28, 0xb5, 0x2f, 0xfd])
+    io.write_byte((0x20_u8 | (fcs_flag << 6)).to_u8)
+    fcs = declared_fcs || size.to_u64
+    io.write(zstd_decoder_fcs_bytes(fcs, fcs_flag))
+    header = (size.to_u32 << 3) | (1_u32 << 1) | 1_u32
+    3.times { |i| io.write_byte(((header >> (8 * i)) & 0xFF_u32).to_u8) }
+    io.write_byte(byte)
+    io.to_slice.dup
+  end
+
+  # Non-single-segment frame header with 1 KiB window and an explicit
+  # FCS field, with no blocks; used to probe oversized FCS validation.
+  def zstd_decoder_fcs_only_frame(fcs_flag : UInt8, value : UInt64) : Bytes
+    io = IO::Memory.new
+    io.write(Bytes[0x28, 0xb5, 0x2f, 0xfd])
+    io.write_byte((fcs_flag << 6).to_u8)
+    io.write_byte(0x00_u8)
+    io.write(zstd_decoder_fcs_bytes(value, fcs_flag))
+    io.to_slice.dup
+  end
+
+  # Raw/RLE literal section header matching RFC 8878 (size_format
+  # 0/2 for <=31 bytes, 1 for <=4095, 3 for the 20-bit field).
+  def zstd_decoder_raw_rle_literal_header(block_type : UInt8,
+                                          regen : Int32) : Bytes
+    io = IO::Memory.new
+    if regen <= 31
+      io.write_byte((block_type.to_u32 | (regen.to_u32 << 3)).to_u8)
+    elsif regen <= 4095
+      b0 = block_type.to_u32 | (1_u32 << 2) |
+           ((regen & 0x0F).to_u32 << 4)
+      b1 = ((regen >> 4) & 0xFF).to_u32
+      io.write_byte(b0.to_u8)
+      io.write_byte(b1.to_u8)
+    else
+      b0 = block_type.to_u32 | (3_u32 << 2) |
+           ((regen & 0x0F).to_u32 << 4)
+      b1 = ((regen >> 4) & 0xFF).to_u32
+      b2 = ((regen >> 12) & 0xFF).to_u32
+      io.write_byte(b0.to_u8)
+      io.write_byte(b1.to_u8)
+      io.write_byte(b2.to_u8)
+    end
+    io.to_slice.dup
+  end
+
+  # Builds a compressed literals section for `data` using the requested
+  # Huffman size_format (0 single-stream; 1/2/3 four-stream) and a fresh
+  # tree built from the data itself. Four-stream segments follow the
+  # decoder's `(regen + 3) // 4` split, including zero-length final
+  # segments for regen 6 and 9 (which encode as marker-only 0x01).
+  def zstd_decoder_huffman_literals_section(data : Bytes,
+                                            size_format : UInt8,
+                                            lit_type : UInt8 = 2_u8) : Bytes
+    enc = Zstd::Huffman::EncodeTable.build(data) ||
+          raise "cannot build Huffman table for test data"
+    tree = enc.tree_description
+    regen = data.size
+    stream_body = IO::Memory.new
+    if size_format == 0_u8
+      stream_body.write(enc.encode_stream(data))
+    else
+      segment = (regen + 3) // 4
+      last = regen - 3 * segment
+      streams = [
+        enc.encode_stream(data[0, segment]),
+        enc.encode_stream(data[segment, segment]),
+        enc.encode_stream(data[2 * segment, segment]),
+        enc.encode_stream(data[3 * segment, last]),
+      ]
+      3.times do |i|
+        len = streams[i].size.to_u32
+        stream_body.write_byte((len & 0xFF_u32).to_u8)
+        stream_body.write_byte(((len >> 8) & 0xFF_u32).to_u8)
+      end
+      streams.each { |stream| stream_body.write(stream) }
+    end
+    comp = tree.size + stream_body.size
+    io = IO::Memory.new
+    case size_format
+    when 0_u8, 1_u8
+      value = lit_type.to_u32 | (size_format.to_u32 << 2) |
+              ((regen.to_u32 & 0x3FF_u32) << 4) |
+              ((comp.to_u32 & 0x3FF_u32) << 14)
+      io.write_byte((value & 0xFF_u32).to_u8)
+      io.write_byte(((value >> 8) & 0xFF_u32).to_u8)
+      io.write_byte(((value >> 16) & 0xFF_u32).to_u8)
+    when 2_u8
+      value = lit_type.to_u32 | (2_u32 << 2) |
+              ((regen.to_u32 & 0x3FFF_u32) << 4) |
+              ((comp.to_u32 & 0x3FFF_u32) << 18)
+      io.write_byte((value & 0xFF_u32).to_u8)
+      io.write_byte(((value >> 8) & 0xFF_u32).to_u8)
+      io.write_byte(((value >> 16) & 0xFF_u32).to_u8)
+      io.write_byte(((value >> 24) & 0xFF_u32).to_u8)
+    else
+      value = lit_type.to_u64 | (3_u64 << 2) |
+              ((regen.to_u64 & 0x3FFFF_u64) << 4) |
+              ((comp.to_u64 & 0x3FFFF_u64) << 22)
+      4.times do |i|
+        io.write_byte(((value >> (8 * i)) & 0xFF_u64).to_u8)
+      end
+      io.write_byte(((value >> 32) & 0xFF_u64).to_u8)
+    end
+    io.write(tree)
+    io.write(stream_body.to_slice)
+    io.to_slice.dup
+  end
+
+  def zstd_decoder_streaming_feed(decoder : Zstd::StreamingDecoder,
+                                  input : Bytes, collected : IO,
+                                  input_chunk : Int32,
+                                  output_size : Int32) : Nil
+    offset = 0
+    while offset < input.size
+      end_pos = Math.min(offset + input_chunk, input.size)
+      chunk = input[offset, end_pos - offset]
+      consumed = 0
+      while consumed < chunk.size
+        buffer = Bytes.new(output_size)
+        result = decoder.feed(chunk[consumed, chunk.size - consumed], buffer)
+        if result.output_produced > 0
+          collected.write(buffer[0, result.output_produced])
+        end
+        consumed += result.input_consumed
+        if result.input_consumed == 0 && result.output_produced == 0
+          flunk "streaming decoder made no progress"
+        end
+      end
+      offset = end_pos
+    end
+  end
+
+  def zstd_decoder_streaming_finish(decoder : Zstd::StreamingDecoder,
+                                    collected : IO,
+                                    output_size : Int32) : Nil
+    loop do
+      buffer = Bytes.new(output_size)
+      result = if decoder.pending_output_size > 0
+                 decoder.next_output(buffer)
+               else
+                 decoder.finish(buffer)
+               end
+      if result.output_produced > 0
+        collected.write(buffer[0, result.output_produced])
+      end
+      break if decoder.finished?
+      if result.output_produced == 0 && decoder.pending_output_size == 0
+        flunk "streaming decoder did not finish"
+      end
+    end
+  end
+
+  def zstd_decoder_streaming_decode(frame : Bytes, input_chunk : Int32 = 3,
+                                    output_size : Int32 = 2) : Bytes
+    decoder = Zstd::StreamingDecoder.new
+    collected = IO::Memory.new
+    zstd_decoder_streaming_feed(decoder, frame, collected, input_chunk,
+      output_size)
+    zstd_decoder_streaming_finish(decoder, collected, output_size)
+    collected.to_slice.dup
+  end
+
+  def zstd_decoder_decode_both(frame : Bytes, expected : Bytes,
+                               input_chunk : Int32 = 3,
+                               output_size : Int32 = 2) : Nil
+    assert_equal expected, Zstd::Decoder.new.decompress(frame)
+    assert_equal expected, Zstd.decompress(frame)
+    io = IO::Memory.new
+    assert_equal expected.size.to_u64, Zstd.decompress_to_io(frame, io)
+    assert_equal expected, io.to_slice
+    assert_equal expected,
+      zstd_decoder_streaming_decode(frame, input_chunk, output_size)
+    nil
+  end
+
+  def zstd_decoder_compressed_literals_frame(section : Bytes) : Bytes
+    io = IO::Memory.new
+    io.write(section)
+    io.write_byte(0x00_u8) # empty sequences section
+    zstd_decoder_block_frame(2_u8, io.to_slice.dup)
+  end
+
+  def zstd_decoder_raw_rle_literals_frame(block_type : UInt8,
+                                          regen : Int32) : Bytes
+    header = zstd_decoder_raw_rle_literal_header(block_type, regen)
+    io = IO::Memory.new
+    io.write(header)
+    if block_type == 0_u8
+      Bytes.new(regen) { |i| ((i * 37 + 11) & 0xFF).to_u8 }.each do |byte|
+        io.write_byte(byte)
+      end
+    else
+      io.write_byte(0x52_u8)
+    end
+    io.write_byte(0x00_u8) # empty sequences section
+    zstd_decoder_block_frame(2_u8, io.to_slice.dup)
+  end
 end
 
 class Minitest::Spec
@@ -158,6 +383,183 @@ describe Zstd::Decoder do
     content.write(Bytes[0x00])
     assert_equal long_literals,
       Zstd::Decoder.new.decompress(zstd_decoder_block_frame(2_u8, content.to_slice.dup))
+  end
+
+  it "decodes known-answer frames at FCS field boundaries" do
+    cases = [
+      {255, 0xFF_u8, 0_u8},
+      {256, 'a'.ord.to_u8, 1_u8},
+      {65_791, 'b'.ord.to_u8, 1_u8},
+      {65_792, 'c'.ord.to_u8, 2_u8},
+    ]
+    cases.each do |size, byte, fcs_flag|
+      frame = zstd_decoder_single_rle_fcs_frame(byte, size, fcs_flag)
+      expected = Bytes.new(size) { byte }
+      info = Zstd.frame_info(frame)
+      assert_equal size.to_u64, info.frame_content_size,
+        "size=#{size} FCS"
+      assert_equal size.to_u64, info.window_size, "size=#{size} window"
+      assert_equal expected, Zstd::Decoder.new.decompress(frame),
+        "one-shot size=#{size}"
+      assert_equal expected,
+        zstd_decoder_streaming_decode(frame, 7, size <= 300 ? 1 : 4093),
+        "streaming size=#{size}"
+    end
+  end
+
+  it "parses 2^32 FCS boundaries and rejects oversized frame content sizes" do
+    [
+      {0xFFFF_FFFF_u64, 2_u8},
+      {0x1_0000_0000_u64, 3_u8},
+    ].each do |value, fcs_flag|
+      frame = zstd_decoder_fcs_only_frame(fcs_flag, value)
+      header = Zstd.frame_info(frame)
+      assert_equal value, header.frame_content_size,
+        "wire FCS value=#{value}"
+      ex = assert_raises(Zstd::LimitError) do
+        Zstd::Decoder.new.decompress(frame)
+      end
+      assert_includes ex.message.to_s, "frame content size",
+        "value=#{value}"
+    end
+  end
+
+  it "decodes raw and RLE literals at size-format boundaries" do
+    expected_formats = {
+        30 => 0_u8,
+        31 => 2_u8,
+        32 => 1_u8,
+      4094 => 1_u8,
+      4095 => 1_u8,
+      4096 => 3_u8,
+    }
+    [0_u8, 1_u8].each do |block_type|
+      expected_formats.each do |regen, expected_format|
+        frame = zstd_decoder_raw_rle_literals_frame(block_type, regen)
+        # The literals header starts at block payload offset 0.
+        block_start = Zstd.frame_info(frame).header_size + 3
+        header_byte = frame[block_start]
+        actual_format = (header_byte >> 2) & 3_u8
+        assert_equal expected_format, actual_format,
+          "block_type=#{block_type} regen=#{regen}"
+        expected = if block_type == 0_u8
+                     Bytes.new(regen) { |i| ((i * 37 + 11) & 0xFF).to_u8 }
+                   else
+                     Bytes.new(regen, 0x52_u8)
+                   end
+        input_chunk = regen <= 64 ? 1 : 7
+        output_size = regen <= 64 ? 1 : 17
+        zstd_decoder_decode_both(frame, expected, input_chunk, output_size)
+      end
+    end
+  end
+
+  it "handles raw and RLE literals at the 128 KiB block limit" do
+    max = Zstd::MAX_BLOCK_SIZE
+    # RLE literals can regenerate a full block from a few header bytes.
+    rle_frame = zstd_decoder_raw_rle_literals_frame(1_u8, max)
+    rle_expected = Bytes.new(max, 0x52_u8)
+    assert_equal rle_expected, Zstd::Decoder.new.decompress(rle_frame)
+    assert_equal rle_expected,
+      zstd_decoder_streaming_decode(rle_frame, 4093, 8191)
+
+    # Raw literals fit exactly when header(3) + literals + seq(1) == max.
+    raw_regen = max - 4
+    raw_frame = zstd_decoder_raw_rle_literals_frame(0_u8, raw_regen)
+    raw_expected = Bytes.new(raw_regen) { |i| ((i * 37 + 11) & 0xFF).to_u8 }
+    assert_equal raw_expected, Zstd::Decoder.new.decompress(raw_frame)
+    assert_equal raw_expected,
+      zstd_decoder_streaming_decode(raw_frame, 1009, 8191)
+
+    # One past the block limit is rejected (payload too large).
+    over_raw = zstd_decoder_raw_rle_literals_frame(0_u8, raw_regen + 1)
+    assert_raises(Zstd::CorruptionError) do
+      Zstd::Decoder.new.decompress(over_raw)
+    end
+    # RLE literals keep a tiny payload but exceed the block maximum in
+    # their regenerated size.
+    over_rle = zstd_decoder_raw_rle_literals_frame(1_u8, max + 1)
+    ex = assert_raises(Zstd::CorruptionError) do
+      Zstd::Decoder.new.decompress(over_rle)
+    end
+    assert_includes ex.message.to_s, "literals size exceeds block maximum"
+  end
+
+  it "decodes compressed literal size formats 2 and 3 at boundaries" do
+    [
+      {2_u8, 31},
+      {2_u8, 32},
+      {2_u8, 4095},
+      {2_u8, 4096},
+      {2_u8, 16_383},
+      {3_u8, 31},
+      {3_u8, 32},
+      {3_u8, 4095},
+      {3_u8, 4096},
+      {3_u8, 16_384},
+    ].each do |size_format, regen|
+      data = Bytes.new(regen) { |i| (0x61 + (i % 4)).to_u8 }
+      section = zstd_decoder_huffman_literals_section(data, size_format)
+      assert_equal size_format, (section[0] >> 2) & 3_u8,
+        "header format regen=#{regen} format=#{size_format}"
+      frame = zstd_decoder_compressed_literals_frame(section)
+      tiny = regen <= 64
+      zstd_decoder_decode_both(frame, data,
+        tiny ? 1 : 13, tiny ? 1 : 127)
+    end
+  end
+
+  it "handles compressed literals at the block limit and rejects beyond it" do
+    max = Zstd::MAX_BLOCK_SIZE
+    data = Bytes.new(max) { |i| (0x61 + (i % 4)).to_u8 }
+    section = zstd_decoder_huffman_literals_section(data, 3_u8)
+    frame = zstd_decoder_compressed_literals_frame(section)
+    assert_equal data, Zstd::Decoder.new.decompress(frame)
+    assert_equal data, zstd_decoder_streaming_decode(frame, 4099, 8191)
+
+    over_data = Bytes.new(max + 1) { |i| (0x61 + (i % 4)).to_u8 }
+    over_section = zstd_decoder_huffman_literals_section(over_data, 3_u8)
+    over_frame = zstd_decoder_compressed_literals_frame(over_section)
+    ex = assert_raises(Zstd::CorruptionError) do
+      Zstd::Decoder.new.decompress(over_frame)
+    end
+    assert_includes ex.message.to_s, "literals size exceeds block maximum"
+  end
+
+  it "decodes tiny four-stream Huffman literals including marker-only final streams" do
+    (6..10).each do |regen|
+      data = Bytes.new(regen) { |i| (0x61 + (i % 4)).to_u8 }
+      segment = (regen + 3) // 4
+      last = regen - 3 * segment
+      enc = Zstd::Huffman::EncodeTable.build(data) ||
+            flunk("cannot build Huffman table for regen #{regen}")
+      if last == 0
+        assert_equal Bytes[0x01_u8], enc.encode_stream(Bytes.empty),
+          "regen=#{regen} final stream must be marker-only"
+      end
+      section = zstd_decoder_huffman_literals_section(data, 1_u8)
+      assert_equal 1_u8, (section[0] >> 2) & 3_u8,
+        "regen=#{regen} expected size_format 1"
+      frame = zstd_decoder_compressed_literals_frame(section)
+      assert_equal data, Zstd::Decoder.new.decompress(frame),
+        "one-shot regen=#{regen}"
+      assert_equal data, Zstd.decompress(frame), "module regen=#{regen}"
+      io = IO::Memory.new
+      Zstd.decompress_to_io(frame, io)
+      assert_equal data, io.to_slice, "decompress_to_io regen=#{regen}"
+      assert_equal data, zstd_decoder_streaming_decode(frame, 1, 1),
+        "streaming bytewise regen=#{regen}"
+      (0..frame.size).each do |split|
+        decoder = Zstd::StreamingDecoder.new
+        collected = IO::Memory.new
+        zstd_decoder_streaming_feed(decoder, frame[0, split], collected, 1, 1)
+        rest = frame[split, frame.size - split]
+        zstd_decoder_streaming_feed(decoder, rest, collected, 1, 1)
+        zstd_decoder_streaming_finish(decoder, collected, 1)
+        assert_equal data, collected.to_slice,
+          "regen=#{regen} split=#{split}"
+      end
+    end
   end
 
   it "decodes zero-bit sequence transitions from RLE tables" do

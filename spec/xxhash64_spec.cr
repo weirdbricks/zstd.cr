@@ -21,6 +21,33 @@ describe "Zstd::XXH64 digest" do
     assert_equal seeded, state.digest
   end
 
+  it "matches independent nonzero-seed vectors at stripe and tail boundaries" do
+    # Values derived from a standalone reference XXH64 implementation
+    # (RFC 8878 / xxHash64 specification), cross-checked against the
+    # unseeded vectors above. Input bytes for each size n are
+    # bytes((i * 37 + 11) & 0xFF for i in 0...n) with seed
+    # 0x0123456789ABCDEF, covering the 32-byte stripe boundary
+    # (31/32/33) and the 128-byte four-stripe boundary (127/128/129).
+    seed = 0x0123456789ABCDEF_u64
+    vectors = {
+       31 => 0xBF14EA58DC6C8120_u64,
+       32 => 0x360BF82DE03AED92_u64,
+       33 => 0x8333C1DD24E32B2F_u64,
+      127 => 0x457E09E850712853_u64,
+      128 => 0x18206716BFD7716D_u64,
+      129 => 0x0566534922D5CE52_u64,
+    }
+    vectors.each do |size, expected|
+      data = Bytes.new(size) { |i| ((i * 37 + 11) & 0xFF).to_u8 }
+      assert_equal expected, Zstd::XXH64.digest(data, seed),
+        "one-shot size=#{size}"
+      state = Zstd::XXH64::State.new(seed)
+      state.update(data[0, size // 2])
+      state.update(data[size // 2, size - size // 2])
+      assert_equal expected, state.digest, "incremental size=#{size}"
+    end
+  end
+
   it "matches the low 32 bits of the zstd checksum for hello" do
     data = bytes_of("hello")
     assert_equal 0x889F6DA3_u32, (Zstd::XXH64.digest(data) & 0xFFFFFFFF_u64).to_u32
