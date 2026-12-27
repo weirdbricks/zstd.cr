@@ -64,6 +64,27 @@ Hard constraints:
   sequence emission (custom/RLE/predefined/repeat FSE tables via
   `FSE.plan_encoding`, previous-block tables kept per frame for repeat
   mode), raw/RLE/compressed block selection.
+- `src/zstd/streaming_status.cr` shared streaming status vocabulary
+  (issue #11): `Zstd::StreamingResult` module included by both
+  `StreamingEncoder::Result` and `StreamingDecoder::Result`. Unified
+  predicates: `need_more_input?` (aliases `needs_input?`,
+  `needs_more_input?`), `output_full?` (aliases `need_more_output?`,
+  `needs_more_output?`), `flush_complete?`, `frame_complete?`,
+  `open_ended?`, `closed?`, `operation_complete?`/`drained?`,
+  `terminal?`; uniform counts `bytes_consumed` (== `input_consumed`)
+  and `bytes_produced` (encoder `output_written` / decoder
+  `output_produced`). Enum cross-aliases: encoder
+  `Status::{NeedsInput = NeedMoreInput, OutputFull = NeedMoreOutput,
+  FlushComplete}` and decoder `Status::{NeedMoreInput =
+  NeedsInput, NeedMoreOutput = OutputFull}` preserve existing member
+  names/values. Encoder `flush` returns `Status::FlushComplete`
+  (not `NeedMoreInput`) once drained -- `flush_complete?` true,
+  `output_full?` false, `operation_complete?` true; `feed` still
+  rests at `NeedMoreInput`. `operation_complete?`/`drained?` is the
+  openrsync drained/rest signal (`!output_full?`). Errors are never
+  statuses: `CorruptionError`/`UnsupportedError`/`LimitError` raise.
+  Specs: `spec/streaming_status_spec.cr` (every status transition,
+  counts, aliases, typed errors).
 - `src/zstd/streaming_encoder.cr` bounded-output streaming encoder
   (`StreamingEncoder` feed/flush/finish/close/abandon-result state machine): pending
   input/output buffers, LZ77 history window and repeat offsets across
@@ -115,7 +136,9 @@ Hard constraints:
   (`StreamingDecoder` feed/next_output/finish/end_input/close state
   machine): resumable frame/header/block parsing, bounded sliding
   history window, incremental xxHash64/FCS checks, `Status::{NeedsInput,
-  OutputFull, FrameComplete, OpenEnded}`, header getters (`frame_header`,
+  OutputFull, FrameComplete, OpenEnded}` (with `NeedMoreInput` /
+  `NeedMoreOutput` enum aliases and shared `StreamingResult`
+  predicates -- see `streaming_status.cr` above), header getters (`frame_header`,
   `frame_info`, `parser_state`), and history getters (`history_size`,
   `buffered_history_size`, `current_window_size`, `current_frame_decoded`).
   `finish` requires complete frames; `end_input`/`close` accept an open
@@ -144,7 +167,10 @@ Hard constraints:
   streaming state-machine specs (bounded caps incl. 16,383 and 1 byte,
   resume cursors, arbitrary chunking, IO overloads, history/repeat/
   FSE-table carry-over, incremental checksum/FCS, header/history
-  getters, open-ended ends). `spec/streaming_differential_spec.cr`
+  getters, open-ended ends). `spec/streaming_status_spec.cr` pins the
+  unified status/result model (issue #11: every encoder/decoder
+  status transition, paired counts, alias predicates/enums, typed
+  errors instead of statuses, `LibZstd` mapping). `spec/streaming_differential_spec.cr`
   differentially tests streaming (incl. flush/open-frame bytes)
   against the `zstd` CLI; it skips without the CLI and honors
   `ZSTD_SKIP_CLI=1` to disable all CLI use in the file.

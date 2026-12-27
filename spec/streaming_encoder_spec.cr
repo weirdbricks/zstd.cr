@@ -662,6 +662,7 @@ describe "zstd streaming encoder flush" do
     encoder.feed(data, buffer)
     flushed = encoder.flush(buffer)
     assert flushed.operation_complete?, "flush complete"
+    assert flushed.flush_complete?, "flush_complete status"
     prefix = buffer[0, flushed.output_written].dup
     decoded = decode_flushed_prefix(prefix, data, checksum: true)
     assert_equal data, decoded, "flushed prefix decodes to fed input"
@@ -693,6 +694,9 @@ describe "zstd streaming encoder flush" do
     buffer = Bytes.new(64)
     result = encoder.flush(buffer)
     assert result.operation_complete?, "no-op complete"
+    assert result.flush_complete?, "no-op flush complete"
+    assert_equal Zstd::StreamingEncoder::Status::FlushComplete, result.status, "no-op flush status"
+    refute result.needs_more_input?, "flush does not report need-more-input"
     assert_equal 0, result.output_written, "nothing written"
     assert_equal 0, result.input_consumed, "nothing consumed"
     # Also after a completed flush.
@@ -1176,6 +1180,7 @@ describe "zstd streaming encoder close open frames" do
     encoder.feed(first, buffer)
     f = encoder.flush(buffer)
     assert f.operation_complete?, "flush drained"
+    assert f.flush_complete?, "flush drained flush_complete"
     prefix = buffer[0, f.output_written].dup
     encoder.feed(compressible_pattern(2000), buffer)
     encoder.abandon

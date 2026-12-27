@@ -161,7 +161,8 @@ files.each do |file| # Array(Bytes), in transfer order
   # (`Last_Block = 0`) and drain it now, without ending the frame or
   # resetting state -- LZ77 history, repeat offsets, sequence tables,
   # and checksum carry into the next file. Repeat while
-  # `needs_more_output?`; flushing with nothing buffered is a no-op.
+  # `output_full?`/`need_more_output?` (completed flush: `flush_complete?`);
+  # flushing with nothing buffered is a no-op `FlushComplete`.
   loop do
     result = encoder.flush(out_buf)
     wire.write(out_buf[0, result.output_written]) if result.output_written > 0
@@ -203,16 +204,26 @@ out_buf = Bytes.new(16 * 1024)
 # unchanged (or pass empty input) until the drain completes.
 result = encoder.feed(chunk, out_buf)
 result.input_consumed       # => bytes taken from `chunk`
+result.bytes_consumed        # => same (uniform alias)
 result.resume_input_offset  # => resume cursor into `chunk` (== input_consumed)
 result.output_written       # => bytes written into `out_buf` (<= out_buf.size)
+result.bytes_produced        # => same (uniform alias)
 result.status               # => Zstd::StreamingEncoder::Status
-                              #    NeedMoreInput | NeedMoreOutput |
-                              #    FrameComplete | Closed
-result.needs_more_output?   # => true when the cap filled with output pending
-result.needs_more_input?    # => true when all input was taken and nothing is pending
+                              #    NeedMoreInput (= NeedsInput) |
+                              #    NeedMoreOutput (= OutputFull) |
+                              #    FlushComplete | FrameComplete | Closed
+result.need_more_input?     # => true when all input was taken and nothing is pending (drained/rest)
+result.needs_more_input?    # => historical alias of need_more_input?
+result.output_full?         # => true when the cap filled with output pending (backpressure)
+result.need_more_output?    # => alias of output_full?
+result.needs_more_output?   # => historical alias of output_full?
+result.flush_complete?      # => true when a `flush` drained its partial block
 result.frame_complete?      # => true when `finish` completed the frame
 result.closed?              # => true when `close`/`abandon` sealed an open frame
-result.operation_complete?  # => true unless `needs_more_output?`
+result.open_ended?          # => always false on the encoder (decoder-only state)
+result.operation_complete?  # => true unless output_full? (the drained/rest signal)
+result.drained?             # => alias of operation_complete?
+result.terminal?            # => true for FrameComplete / Closed
 encoder.pending_output_size # => bytes still buffered internally
 encoder.pending_input_size  # => input buffered but not yet encoded
 encoder.history_size        # => retained LZ77 history (<= window_size)
@@ -379,15 +390,118 @@ chunk produces (raising on malformed input, like `feed`):
 decoder.decompress_chunk(chunk, max_output: 4096) # => Bytes
 ```
 
-`StreamingDecoder::Result` fields and predicates: `input_consumed`,
-`output_produced`, `status` (`NeedsInput` / `OutputFull` /
-`FrameComplete` / `OpenEnded`), `needs_input?`, `output_full?`,
-`frame_complete?`, `open_ended?`. When `OutputFull`, call
+`StreamingDecoder::Result` fields and predicates: `input_consumed`
+(`bytes_consumed` alias), `output_produced` (`bytes_produced` alias),
+`status` (`NeedsInput` (= `NeedMoreInput`) / `OutputFull`
+(= `NeedMoreOutput`) / `FrameComplete` / `OpenEnded`), `need_more_input?`
+(alias `needs_input?` / `needs_more_input?`), `output_full?` (alias
+`need_more_output?` / `needs_more_output?`), `frame_complete?`,
+`open_ended?`, `operation_complete?`/`drained?`, `terminal?`, plus
+`flush_complete?`/`closed?` (always false on the decoder, for generic
+both-directions code). When `OutputFull`, call
 `next_output(out_buf)` (or `feed(Bytes.empty, out_buf)`) with a fresh buffer
 before offering more input; `NeedsInput` means all produced output was
 drained and more compressed bytes are required; `FrameComplete` means
 a standard frame just ended cleanly (more frames may follow in the
 same stream).
+
+#### Streaming status/result model (both directions)
+
+Every `feed`/`flush`/`finish`/`close` (encoder) and
+`feed`/`next_output`/`finish`/`end_input` (decoder) call returns a
+`Result` pairing a `status` with byte counts (`input_consumed`,
+`output_written` on the encoder / `output_produced` on the decoder;
+uniform aliases `bytes_consumed`/`bytes_produced` on both). The two
+`Result` structs include the shared `Zstd::StreamingResult` module,
+so one predicate vocabulary drives either direction:
+
+| Unified predicate | Encoder status | Decoder status | Meaning |
+| --- | --- | --- | --- |
+| `need_more_input?` (aliases `needs_input?`, `needs_more_input?`) | `NeedMoreInput` | `NeedsInput` | Drained/rest: no output pending, awaiting more input. |
+| `output_full?` (aliases `need_more_output?`, `needs_more_output?`) | `NeedMoreOutput` | `OutputFull` | Backpressure: cap filled, output still pending; drain and re-call. |
+| `flush_complete?` | `FlushComplete` | -- (always false) | Encoder `flush` drained its partial block. |
+| `frame_complete?` | `FrameComplete` | `FrameComplete` | A frame ended cleanly (final block + tail delivered). |
+| `open_ended?` | -- (always false) | `OpenEnded` | Decoder `end_input` accepted an unterminated frame at a flushed block boundary. |
+| `closed?` | `Closed` | -- (always false) | Encoder `close`/`abandon` sealed an open frame. |
+| `operation_complete?` / `drained?` | `!output_full?` | `!output_full?` | Not backpressured: rested, flushed, framed, open-ended, or closed. |
+| `terminal?` | `FrameComplete`/`Closed` | `FrameComplete`/`OpenEnded` | Reset (encoder) / next frame or reset (decoder) before reuse. |
+
+The status enums alias each other's names (`StreamingEncoder::Status::OutputFull == NeedMoreOutput`,
+`StreamingDecoder::Status::NeedMoreInput == NeedsInput`, etc.), so
+`result.status.output_full?` compiles on either side. Historical
+predicate names (`needs_more_input?`, `needs_more_output?`,
+`needs_input?`) remain as aliases. Errors are never statuses:
+corruption, unsupported features, and limits raise
+`Zstd::CorruptionError` / `Zstd::UnsupportedError` /
+`Zstd::LimitError`.
+
+Mapping to openrsync's drained/rest semantics: openrsync's loops
+drain output until the libzstd call reports nothing left to flush,
+then rest until the next chunk. Here that is
+`operation_complete?`/`drained?`:
+
+- After `feed`, `output_full?` (== `need_more_output?`) means
+  *not* drained: write the produced bytes, then re-call with a fresh
+  buffer -- on the encoder re-offering the unconsumed tail at
+  `result.resume_input_offset` (no input is consumed until pending
+  output drains), on the decoder offering empty input /
+  `next_output` -- until `operation_complete?`.
+- `need_more_input?` (encoder `NeedMoreInput` / decoder `NeedsInput`)
+  is the rested state: offer the next chunk.
+- `flush_complete?` marks one flushed block (one openrsync file)
+  fully emitted; `frame_complete?` marks the final frame boundary;
+  decoder `open_ended?` marks an openrsync-style transfer whose
+  sender simply stopped after flushing.
+
+Complete both-directions loop (note `out` is a Crystal keyword, so
+the buffer is `out_buf`):
+
+```crystal
+# Encode: feed -> drain while output_full? -> rest at need_more_input?
+encoder = Zstd::StreamingEncoder.new(checksum: false)
+out_buf = Bytes.new(16_383)
+chunks.each do |chunk|
+  rest = chunk
+  until rest.empty?
+    result = encoder.feed(rest, out_buf)
+    wire.write(out_buf[0, result.output_written]) if result.output_written > 0
+    raise "encoder stalled" if result.input_consumed == 0 && result.output_written == 0 && !rest.empty?
+    rest = rest[result.resume_input_offset, rest.size - result.resume_input_offset]
+    break if result.need_more_input? # drained/rest: chunk fully taken
+  end
+end
+loop do # per-file flush boundary
+  result = encoder.flush(out_buf)
+  wire.write(out_buf[0, result.output_written]) if result.output_written > 0
+  break if result.flush_complete?
+  raise "flush stalled" if result.output_written == 0
+end
+
+# Decode: feed -> drain while output_full? -> rest at need_more_input?
+decoder = Zstd::StreamingDecoder.new(checksum: false)
+slices.each do |slice|
+  rest = slice
+  until rest.empty?
+    result = decoder.feed(rest, out_buf)
+    received.write(out_buf[0, result.output_produced]) if result.output_produced > 0
+    raise "decoder stalled" if result.input_consumed == 0 && result.output_produced == 0
+    rest = rest[result.input_consumed, rest.size - result.input_consumed]
+    break if result.frame_complete? # boundary; remaining bytes are the next frame
+  end
+  while decoder.pending_output_size > 0
+    result = decoder.next_output(out_buf)
+    received.write(out_buf[0, result.output_produced]) if result.output_produced > 0
+    raise "decoder drain stalled" if result.output_produced == 0
+  end
+end
+loop do # openrsync-style end: sender flushed and stopped
+  result = decoder.end_input(out_buf)
+  received.write(out_buf[0, result.output_produced]) if result.output_produced > 0
+  break unless result.output_full?
+  raise "end_input stalled" if result.output_produced == 0
+end
+raise "expected open end" unless result.open_ended?
+```
 
 Headers, block payloads, and output are handled incrementally
 (byte-at-a-time input and tiny output buffers work), history is

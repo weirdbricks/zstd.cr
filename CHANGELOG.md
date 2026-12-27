@@ -77,7 +77,7 @@ sufficient for openrsync-style consumers to pin and migrate to.
   by `spec/openrsync_wire_spec.cr` (native and adapter forms, no CLI
   needed), plus differential CLI streaming tests in
   `spec/streaming_differential_spec.cr`.
-- **Tests**: 450 `it` spec examples at release time (unit, roundtrip,
+- **Tests**: 505 `it` spec examples at release time (unit, roundtrip,
   error, streaming, compat, capabilities, dictionary, openrsync-wire,
   CLI interop, and differential streaming specs). CLI-dependent specs
   skip when the `zstd` CLI is absent (or with `ZSTD_SKIP_CLI=1`).

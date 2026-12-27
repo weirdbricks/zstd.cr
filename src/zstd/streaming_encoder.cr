@@ -1,4 +1,5 @@
 require "./errors"
+require "./streaming_status"
 require "./constants"
 require "./binary"
 require "./xxhash64"
@@ -112,18 +113,36 @@ module Zstd
   # encoder.compress_to_io(File.open("in.bin"), File.open("out.zst", "w"))
   # ```
   class StreamingEncoder
-    # Outcome of a single `feed` / `flush` / `finish` call.
+    # Outcome of a single `feed` / `flush` / `finish` / `close` call.
+    #
+    # See `Zstd::StreamingResult` for the unified predicate vocabulary
+    # shared with `StreamingDecoder::Result`; every status below is
+    # paired with counts on `Result` (`input_consumed`, `output_written`,
+    # `resume_input_offset`), and errors raise `Zstd::Error` subclasses
+    # instead of returning a status.
     enum Status
       # All offered input was consumed and no output is pending; more
-      # input may follow. For `flush` this also means the flush is
-      # complete: the partial block has been fully written out.
+      # input may follow. This is the drained/rest state. (`flush`
+      # no longer returns this; see `FlushComplete`.)
       NeedMoreInput
+      # `NeedsInput` alias (the `StreamingDecoder::Status` name), so the
+      # two status enums share one vocabulary. `NeedsInput == NeedMoreInput`.
+      NeedsInput = NeedMoreInput
       # The output reached its cap while encoded output is still pending
       # internally (`pending_output_size > 0`). Call the same operation
       # again with a fresh output buffer (and, for `feed`, the unconsumed
       # input tail starting at `Result#resume_input_offset`; no input is
       # consumed until the pending output has drained).
       NeedMoreOutput
+      # `OutputFull` alias (the `StreamingDecoder::Status` name).
+      # `OutputFull == NeedMoreOutput`.
+      OutputFull = NeedMoreOutput
+      # A `flush` call (or the draining tail of one) has fully written out
+      # its partial block: no output is pending and no input remains
+      # unflushed. `flush_complete?` is true, `output_full?` /
+      # `need_more_output?` are false, and `operation_complete?` stays true.
+      # Only `flush`/`flush_into` (and their `IO` overload) return this.
+      FlushComplete
       # `finish` has written the final block and any frame tail; the
       # frame is complete and the encoder can be `reset` for reuse.
       FrameComplete
@@ -134,8 +153,14 @@ module Zstd
       Closed
     end
 
-    # Result of one streaming call.
+    # Result of one streaming call. Includes `Zstd::StreamingResult`:
+    # `need_more_input?`, `output_full?`/`need_more_output?`,
+    # `flush_complete?`, `frame_complete?`, `closed?`,
+    # `operation_complete?`/`drained?`, `terminal?`, and count aliases
+    # `bytes_consumed`/`bytes_produced` are available alongside the
+    # historical `needs_more_input?`/`needs_more_output?` names.
     struct Result
+      include Zstd::StreamingResult
       # How the call ended; see `Status`.
       getter status : Status
       # Bytes consumed from the input slice offered to this call. This is
@@ -159,17 +184,28 @@ module Zstd
                      @output_written : Int32, @resume_input_offset : Int32 = 0)
       end
 
-      # True when encoded output remains buffered internally and the
-      # caller should call again with a fresh output buffer (and empty
-      # input for `feed`) before offering more input.
-      def needs_more_output? : Bool
+      # Bytes written into the output buffer supplied to this call
+      # (uniform `StreamingResult` name; equals `output_written`).
+      def bytes_produced : Int32
+        @output_written
+      end
+
+      # True when all offered input was consumed, nothing is pending,
+      # and more input may follow (the drained/rest state).
+      def need_more_input? : Bool
+        @status == Status::NeedMoreInput
+      end
+
+      # True when the output cap filled while output is still pending
+      # internally; call again with a fresh output buffer (and the
+      # unconsumed input tail) to drain.
+      def output_full? : Bool
         @status == Status::NeedMoreOutput
       end
 
-      # True when the call consumed all offered input, wrote out
-      # everything it generated, and is ready for more input.
-      def needs_more_input? : Bool
-        @status == Status::NeedMoreInput
+      # True when a `flush` call drained its partial block completely.
+      def flush_complete? : Bool
+        @status == Status::FlushComplete
       end
 
       # True when a `finish` call has completed the frame.
@@ -183,12 +219,11 @@ module Zstd
         @status == Status::Closed
       end
 
-      # True when the requested operation (`feed` / `flush` / `finish`)
-      # has been fully carried out by this call: all offered input was
-      # consumed and no generated output is pending. Equivalent to
-      # `!needs_more_output?`.
-      def operation_complete? : Bool
-        @status != Status::NeedMoreOutput
+      # The encoder has no open-ended decoder outcome; always false.
+      # Present so generic `StreamingResult` code driving both
+      # directions can call it unconditionally.
+      def open_ended? : Bool
+        false
       end
     end
 
@@ -620,14 +655,17 @@ module Zstd
     # Flush operation: encode any buffered input as a partial block with
     # `Last_Block = 0` and write it out, so a streaming decoder can
     # consume it immediately, without ending the frame. Flushing with no
-    # pending input is a no-op that reports `NeedMoreInput` (operation
+    # pending input is a no-op that reports `FlushComplete` (operation
     # complete) and writes nothing.
     #
-    # When `needs_more_output?` is true, call `flush` again with a fresh
-    # output buffer to drain the rest of the flushed block; the partial
-    # block is emitted exactly once. The *output* slice size is the cap;
-    # see `flush_into` for an explicit smaller cap. `flush` consumes no
-    # input, so the result's `resume_input_offset` is always zero.
+    # When `output_full?` / `need_more_output?` is true, call `flush`
+    # again with a fresh output buffer to drain the rest of the flushed
+    # block; the partial block is emitted exactly once. The *output*
+    # slice size is the cap; see `flush_into` for an explicit smaller cap.
+    # `flush` consumes no input, so the result's `resume_input_offset`
+    # is always zero. A completed flush returns `Status::FlushComplete`
+    # (`flush_complete?` true, `operation_complete?` true) -- not
+    # `NeedMoreInput`, which is reserved for `feed` resting for input.
     def flush(output : Bytes) : Result
       flush_capped(output)
     end
@@ -657,7 +695,7 @@ module Zstd
       if pending_output_size > 0
         result(Status::NeedMoreOutput, 0, written)
       else
-        result(Status::NeedMoreInput, 0, written)
+        result(Status::FlushComplete, 0, written)
       end
     end
 
@@ -676,7 +714,7 @@ module Zstd
         end
         break if !step.needs_more_output? || step.output_written == 0
       end
-      result(Status::NeedMoreInput, 0, total_written)
+      result(Status::FlushComplete, 0, total_written)
     end
 
     # Finish operation: encode any buffered input as the final block

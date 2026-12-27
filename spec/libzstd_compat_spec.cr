@@ -156,6 +156,8 @@ describe "Zstd::LibZstd CCtx compress_stream2" do
     result = dctx.decompress_stream(dout_buf, Zstd::LibZstd::InBuffer.new(flushed))
     assert_equal(part1, dec_data[0, dout_buf.pos], "flushed block decoded incrementally")
     refute(result.frame_complete?, "flush does not complete the frame")
+    assert(result.need_more_input?, "adapter flushed block needs more input")
+    refute(result.open_ended?, "flushed block is not an open end")
     inn2 = Zstd::LibZstd::InBuffer.new(part2)
     cctx.compress_stream2(out_buf, inn2, Zstd::LibZstd::EndDirective::Continue)
     tail_from = out_buf.pos
@@ -167,6 +169,9 @@ describe "Zstd::LibZstd CCtx compress_stream2" do
     dout_buf.reset
     result = dctx.decompress_stream(dout_buf, dinn)
     assert(result.frame_complete?, "end completes the frame")
+    assert(result.terminal?, "end result terminal")
+    assert_equal(result.bytes_consumed, result.input_consumed, "adapter bytes_consumed alias")
+    assert_equal(result.bytes_produced, result.output_produced, "adapter bytes_produced alias")
     assert_equal(part2, dec_data[0, dout_buf.pos], "post-flush bytes decoded")
     cctx.free
     dctx.free

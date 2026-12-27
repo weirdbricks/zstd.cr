@@ -496,7 +496,10 @@ module Zstd
       # the encoder's internally buffered remainder (> 0). For Continue
       # the C API also returns a non-zero hint while blocks are pending;
       # here that is exactly `pending_output_size`, 0 when all produced
-      # output was emitted this call.
+      # output was emitted this call. A completed `flush` now reports
+      # `Status::FlushComplete` (`operation_complete?` true,
+      # `flush_complete?` true); it still maps to a `0` return here
+      # because nothing remains to flush.
       private def remaining_to_flush(result : StreamingEncoder::Result,
                                      directive : EndDirective) : Int32
         pending = @encoder.pending_output_size
@@ -527,16 +530,18 @@ module Zstd
       # distinguish the cases libzstd's single return value encodes:
       #
       # * `Hint` — more output could be produced / more input is
-      #   needed; `suggested_input_size` is the next `src.size` hint
-      #   (the C return value; 0 when a frame just completed — see
-      #   `FrameComplete`).
+      #   needed (`StreamingDecoder` `NeedsInput`, i.e.
+      #   `need_more_input?` in the unified `Zstd::StreamingResult`
+      #   vocabulary); `suggested_input_size` is the next `src.size`
+      #   hint (the C return value; 0 when a frame just completed —
+      #   see `FrameComplete`).
       # * `FrameComplete` — a frame ended cleanly in this call;
       #   equivalent to the C return value `0`.
       # * `OutputFull` — the output window filled with decoded output
-      #   still pending; call again with empty input (or `next_output`)
-      #   and a fresh window.
+      #   still pending (`output_full?`/`need_more_output?`); call again
+      #   with empty input (or `next_output`) and a fresh window.
       # * `OpenEnded` — `end_input` accepted an unterminated frame at
-      #   a flushed block boundary.
+      #   a flushed block boundary (`open_ended?`).
       enum Status
         Hint
         FrameComplete
@@ -574,6 +579,51 @@ module Zstd
         # True when more input is expected (any non-terminal status).
         def needs_input? : Bool
           @status.hint?
+        end
+
+        # Uniform `Zstd::StreamingResult` alias of `needs_input?`:
+        # `Hint` is the libzstd-shaped `NeedsInput` (`need_more_input?`).
+        def need_more_input? : Bool
+          needs_input?
+        end
+
+        # Uniform `StreamingResult` alias of `output_full?`.
+        def need_more_output? : Bool
+          output_full?
+        end
+
+        # True when `status` is `OpenEnded`.
+        def open_ended? : Bool
+          @status.open_ended?
+        end
+
+        # Bytes consumed from the input offered to this call
+        # (uniform `StreamingResult` count name).
+        def bytes_consumed : Int32
+          @input_consumed
+        end
+
+        # Bytes written into the output window offered to this call
+        # (uniform `StreamingResult` count name).
+        def bytes_produced : Int32
+          @output_produced
+        end
+
+        # True when not backpressured (`!output_full?`): the call
+        # drained, completed a frame, or ended open (the drained/rest
+        # signal). `Hint` counts as complete because no output remains.
+        def operation_complete? : Bool
+          !output_full?
+        end
+
+        # Alias of `operation_complete?` (see `StreamingResult`).
+        def drained? : Bool
+          operation_complete?
+        end
+
+        # True for `FrameComplete`/`OpenEnded` (terminal statuses).
+        def terminal? : Bool
+          frame_complete? || open_ended?
         end
 
         # Bytes of `src` still unconsumed after this call
@@ -789,7 +839,7 @@ module Zstd
                  when StreamingDecoder::Status::OpenEnded
                    Status::OpenEnded
                  else
-                   Status::Hint
+                   raise Error.new("unknown streaming decoder status #{result.status}")
                  end
         hint = suggested_input_size(result, src)
         Result.new(status, hint, result.input_consumed,

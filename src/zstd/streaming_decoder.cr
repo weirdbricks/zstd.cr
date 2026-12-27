@@ -1,4 +1,5 @@
 require "./errors"
+require "./streaming_status"
 require "./constants"
 require "./binary"
 require "./xxhash64"
@@ -164,12 +165,25 @@ module Zstd
   # boundary -- see `end_input` for the accepted/rejected states.
   class StreamingDecoder
     # Outcome of a `feed`/`next_output`/`finish`/`end_input` call.
+    #
+    # See `Zstd::StreamingResult` for the unified predicate vocabulary
+    # shared with `StreamingEncoder::Result`. Every status is paired with
+    # `input_consumed` / `output_produced` counts on `Result`; errors
+    # raise `Zstd::Error` subclasses instead of returning a status.
     enum Status
-      # All produced output was drained; more compressed input is needed.
+      # All produced output was drained; more compressed input is needed
+      # (the drained/rest state). Alias: `NeedMoreInput`.
       NeedsInput
+      # `NeedMoreInput` alias (the `StreamingEncoder::Status` name).
+      # `NeedMoreInput == NeedsInput`.
+      NeedMoreInput = NeedsInput
       # The output buffer filled while decoded output remains. Call again
       # (with empty input) to continue emitting output.
+      # Alias: `NeedMoreOutput`.
       OutputFull
+      # `NeedMoreOutput` alias (the `StreamingEncoder::Status` name).
+      # `NeedMoreOutput == OutputFull`.
+      NeedMoreOutput = OutputFull
       # A standard frame completed and the decoder sits at a clean frame
       # boundary with no pending output.
       FrameComplete
@@ -183,13 +197,35 @@ module Zstd
 
     # Result of a streaming call: input consumed from the caller's slice,
     # output bytes written into the caller's buffer, and the status.
+    # Includes `Zstd::StreamingResult` (uniform `bytes_consumed` /
+    # `bytes_produced`, `need_more_input?`/`need_more_output?`,
+    # `operation_complete?`/`drained?`, `terminal?`, plus the
+    # always-false `flush_complete?`/`closed?` for generic code).
     struct Result
+      include Zstd::StreamingResult
       getter input_consumed : Int32
       getter output_produced : Int32
       getter status : Status
 
       def initialize(@input_consumed : Int32, @output_produced : Int32,
                      @status : Status)
+      end
+
+      # Bytes written into the caller's output buffer (uniform
+      # `StreamingResult` name; equals `output_produced`).
+      def bytes_produced : Int32
+        @output_produced
+      end
+
+      # Uniform `StreamingResult` name for `NeedsInput`.
+      def need_more_input? : Bool
+        @status.needs_input?
+      end
+
+      # Uniform `StreamingResult` name for `OutputFull`: the output
+      # cap filled while decoded output remains pending.
+      def need_more_output? : Bool
+        @status.output_full?
       end
 
       # True when `status` is `NeedsInput`.
@@ -211,6 +247,21 @@ module Zstd
       # stream at a flushed block boundary with no final block.
       def open_ended? : Bool
         @status.open_ended?
+      end
+
+      # The decoder has no flush operation; always false. Present so
+      # generic `StreamingResult` code driving both directions can call
+      # it unconditionally (the decoder's flushed-boundary terminal
+      # state is `open_ended?`).
+      def flush_complete? : Bool
+        false
+      end
+
+      # The decoder is not sealed by `close`/`abandon` in the encoder
+      # sense; always false. Its terminal states are `frame_complete?`
+      # and `open_ended?` (via `finish`/`end_input`).
+      def closed? : Bool
+        false
       end
     end
 
