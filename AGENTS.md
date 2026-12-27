@@ -162,7 +162,8 @@ Hard constraints:
   0 when drained/frame complete; `End` absorbs `src` first under
   backpressure, `Flush` ignores `src`), `Dctx#decompress_stream`
   (`Result` with `Status::{Hint, FrameComplete, OutputFull,
-  OpenEnded}`, `suggested_input_size` 0 at frame completion),
+  OpenEnded}`, `suggested_input_size` 0 for terminal `FrameComplete`/
+  `OpenEnded` and a nonzero parser-specific hint for `Hint`/`OutputFull`),
   `min_clevel`/`max_clevel` (`-131072..22`, no clamping —
   `ArgumentError` outside), `cstream_out_size`/`dstream_out_size`,
   and `is_error`/`get_error_name` mapping `Zstd::Error` subclasses to
@@ -350,8 +351,10 @@ Formatting is enforced separately with `just format-check`.
   absorbs remaining `src` input first under backpressure, while
   `Flush` ignores `src` (re-offer it after). `Dctx#decompress_stream`
   returns a `Result` (`Hint`/`OutputFull`/`FrameComplete`/`OpenEnded`,
-  `suggested_input_size` 0 at frame completion, `FRAME_INPUT_HINT`
-  = 131,075 before input) instead of the C return value. Errors
+  `suggested_input_size` 0 for terminal `FrameComplete` and `OpenEnded`,
+  nonzero parser-specific hints for `Hint`/`OutputFull`, `FRAME_INPUT_HINT`
+  = 131,075 before input or when no precise parser hint exists) instead of
+  the C return value. Errors
   *raise* and are recorded in `ctx.last_error` (query via
   `LibZstd.is_error`/`get_error_name`); `reset` is required after
   `End`/`finish`/errors before reuse, `set_level` refuses mid-frame,

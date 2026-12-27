@@ -538,16 +538,19 @@ module Zstd
       # * `Hint` — more output could be produced / more input is
       #   needed (`StreamingDecoder` `NeedsInput`, i.e.
       #   `need_more_input?` in the unified `Zstd::StreamingResult`
-      #   vocabulary); `suggested_input_size` is the next `src.size`
-      #   hint (the C return value; 0 when a frame just completed —
-      #   see `FrameComplete`).
+      #   vocabulary); `suggested_input_size` is a nonzero input hint
+      #   for the decoder's current parser state.
       # * `FrameComplete` — a frame ended cleanly in this call;
-      #   equivalent to the C return value `0`.
+      #   equivalent to the C return value `0` (`suggested_input_size`
+      #   is 0).
       # * `OutputFull` — the output window filled with decoded output
       #   still pending (`output_full?`/`need_more_output?`); call again
       #   with empty input (or `next_output`) and a fresh window.
+      #   `suggested_input_size` is nonzero (the remaining `src` tail
+      #   if any, else a parser hint).
       # * `OpenEnded` — `end_input` accepted an unterminated frame at
-      #   a flushed block boundary (`open_ended?`).
+      #   a flushed block boundary (`open_ended?`); terminal, so
+      #   `suggested_input_size` is 0 like `FrameComplete`.
       enum Status
         Hint
         FrameComplete
@@ -559,9 +562,10 @@ module Zstd
       struct Result
         getter status : Status
         # Suggested next input size, mirroring the libzstd return
-        # value: bytes of input the decoder would like next (a block
-        # hint, `Dctx::FRAME_INPUT_HINT` before any input), or `0`
-        # when a frame completed (`status.frame_complete?`).
+        # value: nonzero for nonterminal states (`Hint`, `OutputFull`),
+        # a parser-specific input hint (remaining header/block bytes,
+        # or `Dctx::FRAME_INPUT_HINT`), and `0` for terminal states
+        # (`FrameComplete`, `OpenEnded`).
         getter suggested_input_size : Int32
         # Bytes consumed from the input offered to this call.
         getter input_consumed : Int32
@@ -639,10 +643,12 @@ module Zstd
         end
       end
 
-      # Suggested input size before any data has been fed (mirrors
+      # Suggested input size before any data has been fed or when the
+      # parser state has no precise remaining-size hint (mirrors
       # libzstd's `ZSTD_DStreamInSize()` = 131075 bytes: one block
-      # plus header slack). Once feeding, `Result#suggested_input_size`
-      # is the current block's remaining payload hint.
+      # plus header slack). Otherwise `Result#suggested_input_size` is
+      # the parser-specific remaining bytes (header fields, block
+      # payload, checksum) and is nonzero for every nonterminal state.
       FRAME_INPUT_HINT = 131_075
 
       getter last_error : Exception?
@@ -673,7 +679,6 @@ module Zstd
           verify_checksum: verify_checksum, dictionary: dictionary)
         @freed = false
         @last_error = nil
-        @fed_any_input = false
       end
 
       # True once `free` has been called; every operation except
@@ -700,9 +705,11 @@ module Zstd
       # * unconsumed input is left in `src` (`src.pos` stops at the
       #   consumed prefix) and must be re-offered;
       # * on frame completion the status is `FrameComplete` and
-      #   `suggested_input_size` is 0, exactly the C return; while
-      #   streaming it is a hint for the next input size (the
-      #   remaining block payload, or `FRAME_INPUT_HINT`).
+      #   `suggested_input_size` is 0, exactly the C return; terminal
+      #   `OpenEnded` also reports 0; every nonterminal state (`Hint`,
+      #   `OutputFull`) reports a nonzero parser-specific hint (the
+      #   remaining header/block/checksum bytes, remaining `src` tail,
+      #   or `FRAME_INPUT_HINT`).
       #
       # Malformed input raises the `Zstd::Error` subclass *and*
       # records it in `last_error` (query with `LibZstd.is_error` /
@@ -719,7 +726,6 @@ module Zstd
           @last_error = ex
           raise ex
         end
-        @fed_any_input = true if result.input_consumed > 0
         src.pos += result.input_consumed
         dst.pos += result.output_produced
         map_result(result, src)
@@ -796,7 +802,6 @@ module Zstd
       def reset : Nil
         ensure_live!
         @decoder.reset
-        @fed_any_input = false
         @last_error = nil
         @last_input_consumed = 0
         @last_output_written = 0
@@ -852,25 +857,57 @@ module Zstd
           result.output_produced)
       end
 
-      # C return-value hint: 0 at frame completion; the remaining
-      # block payload while streaming (the decoder's buffered input
-      # is internal, so when `src` is a struct buffer the hint is its
-      # remaining tail avoiding a 0-progress spin); `FRAME_INPUT_HINT`
-      # before any input has been fed.
+      # C return-value hint: 0 for terminal states (`FrameComplete` and
+      # `OpenEnded`), and a nonzero parser-specific hint for every
+      # nonterminal state (`Hint` and `OutputFull`) mirroring the
+      # libzstd contract where zero means the frame is complete. When
+      # `src` still holds unconsumed bytes (e.g. output backpressure),
+      # their remaining tail is returned so a caller can re-offer them
+      # without a 0-progress spin.
       private def suggested_input_size(result : StreamingDecoder::Result,
                                        src : InBuffer?) : Int32
-        return 0 if result.frame_complete?
-        if src && src.remaining_size > 0 && result.output_full?
+        return 0 if result.terminal?
+        if src && src.remaining_size > 0
           return src.remaining_size
         end
-        return FRAME_INPUT_HINT unless @fed_any_input
-        block = @decoder.current_block_size
-        if block
-          buffered = @decoder.buffered_input_size
-          remaining = block <= buffered.to_u64 ? 0_u64 : block - buffered.to_u64
-          return remaining.to_i32 if remaining > 0
+        hint = parser_input_hint
+        hint > 0 ? hint : FRAME_INPUT_HINT
+      end
+
+      # Nonzero input hint for the decoder's current parser state.
+      # Partial fixed-size fields report how many bytes remain to
+      # complete them; block payloads report the remaining declared
+      # payload (one byte for RLE blocks); states without a precise
+      # known size fall back to `FRAME_INPUT_HINT`.
+      private def parser_input_hint : Int32
+        buffered = @decoder.buffered_input_size
+        case @decoder.parser_state
+        when StreamingDecoder::ParserState::FrameMagic
+          buffered > 0 ? Math.max(1, 4 - buffered) : FRAME_INPUT_HINT
+        when StreamingDecoder::ParserState::FrameHeader
+          Math.max(1, 14 - buffered)
+        when StreamingDecoder::ParserState::SkippableSize
+          Math.max(1, 4 - buffered)
+        when StreamingDecoder::ParserState::SkippablePayload
+          FRAME_INPUT_HINT
+        when StreamingDecoder::ParserState::BlockHeader
+          Math.max(1, 3 - buffered)
+        when StreamingDecoder::ParserState::BlockPayload
+          block_payload_hint(buffered)
+        when StreamingDecoder::ParserState::Checksum
+          Math.max(1, 4 - buffered)
+        else
+          FRAME_INPUT_HINT
         end
-        src ? src.remaining_size : FRAME_INPUT_HINT
+      end
+
+      private def block_payload_hint(buffered : Int32) : Int32
+        block = @decoder.current_block_size
+        return FRAME_INPUT_HINT unless block
+        needed = @decoder.current_block_type == BlockType::RLE ? 1_u64 : block
+        return FRAME_INPUT_HINT if needed <= buffered.to_u64
+        remaining = needed - buffered.to_u64
+        remaining > Int32::MAX.to_u64 ? Int32::MAX : remaining.to_i32
       end
     end
   end
