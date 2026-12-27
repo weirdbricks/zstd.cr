@@ -2015,23 +2015,21 @@ module Zstd
       table = Huffman::EncodeTable.build(literals, best_size)
       return unless table
       tree = table.tree_description
-      lengths = table.lengths
       if literals.size <= 1023
-        huffman_single_literals_section(literals, table, tree, lengths, best_size)
+        huffman_single_literals_section(literals, table, tree, best_size)
       else
-        huffman_four_stream_literals_section(literals, table, tree, lengths, best_size)
+        huffman_four_stream_literals_section(literals, table, tree, best_size)
       end
     end
 
     private def huffman_single_literals_section(literals : Bytes, table : Huffman::EncodeTable,
-                                                tree : Bytes, lengths : Array(Int32),
-                                                best_size : Int32) : Bytes?
+                                                tree : Bytes, best_size : Int32) : Bytes?
       regen = literals.size
-      stream_size = huffman_stream_size(literals, lengths)
+      stream_size = table.stream_size(literals)
       comp = tree.size + stream_size
       return if comp > 1023
       return if 3 + comp >= best_size
-      stream = table.encode_stream(literals)
+      stream = table.encode_stream(literals, stream_size)
       value = 2_u32 | (regen.to_u32 << 4) | (comp.to_u32 << 14)
       io = IO::Memory.new
       write_u24_le_value(io, value)
@@ -2041,27 +2039,26 @@ module Zstd
     end
 
     private def huffman_four_stream_literals_section(literals : Bytes, table : Huffman::EncodeTable,
-                                                     tree : Bytes, lengths : Array(Int32),
-                                                     best_size : Int32) : Bytes?
+                                                     tree : Bytes, best_size : Int32) : Bytes?
       regen = literals.size
       segment = (regen + 3) // 4
       last_segment = regen - 3 * segment
-      streams = [
-        table.encode_stream(literals[0, segment]),
-        table.encode_stream(literals[segment, segment]),
-        table.encode_stream(literals[2 * segment, segment]),
-        table.encode_stream(literals[3 * segment, last_segment]),
-      ]
-      size0 = streams[0].size
-      size1 = streams[1].size
-      size2 = streams[2].size
-      size3 = streams[3].size
+      size0 = table.stream_size(literals[0, segment])
+      size1 = table.stream_size(literals[segment, segment])
+      size2 = table.stream_size(literals[2 * segment, segment])
+      size3 = table.stream_size(literals[3 * segment, last_segment])
       largest = Math.max(Math.max(size0, size1), Math.max(size2, size3))
       return if largest > 0xFFFF
       comp = tree.size + 6 + size0 + size1 + size2 + size3
       header_size = huffman_four_stream_header_size(regen, comp)
       return if header_size.nil?
       return if header_size + comp >= best_size
+      streams = [
+        table.encode_stream(literals[0, segment], size0),
+        table.encode_stream(literals[segment, segment], size1),
+        table.encode_stream(literals[2 * segment, segment], size2),
+        table.encode_stream(literals[3 * segment, last_segment], size3),
+      ]
       huffman_four_stream_section(regen, tree, streams, comp, header_size)
     end
 
@@ -2085,19 +2082,6 @@ module Zstd
         io.write_byte(((value >> 32) & 0xFF_u64).to_u8)
       end
       write_four_stream_literals(io, tree, streams)
-    end
-
-    private def huffman_stream_size(data : Bytes, lengths : Array(Int32)) : Int32
-      bits = 0
-      data_ptr = data.to_unsafe
-      lengths_ptr = lengths.to_unsafe
-      i = 0
-      size = data.size
-      while i < size
-        bits += lengths_ptr[data_ptr[i]]
-        i += 1
-      end
-      (bits + 8) // 8
     end
 
     private def write_four_stream_literals(io : IO, tree : Bytes,

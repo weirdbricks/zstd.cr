@@ -1392,45 +1392,68 @@ module Zstd
       return unless table
 
       tree = table.tree_description
-      regen = literals.size
-      if regen <= 1023
-        stream = table.encode_stream(literals)
-        comp = tree.size + stream.size
-        return if comp > 1023 || 3 + comp >= best_size
-
-        value = 2_u32 | (regen.to_u32 << 4) | (comp.to_u32 << 14)
-        io = IO::Memory.new
-        write_u24_le_value(io, value)
-        io.write(tree)
-        io.write(stream)
-        io.to_slice.dup
+      if literals.size <= 1023
+        huffman_single_literals_section(literals, table, tree, best_size)
       else
-        segment = (regen + 3) // 4
-        last_segment = regen - 3 * segment
-        streams = [
-          table.encode_stream(literals[0, segment]),
-          table.encode_stream(literals[segment, segment]),
-          table.encode_stream(literals[2 * segment, segment]),
-          table.encode_stream(literals[3 * segment, last_segment]),
-        ]
-        return if streams.any? { |stream| stream.size > 0xFFFF }
-
-        comp = tree.size + 6 + streams.sum(&.size)
-        if regen <= 16383 && comp <= 16383
-          return if 4 + comp >= best_size
-          value = 2_u32 | (2_u32 << 2) | (regen.to_u32 << 4) | (comp.to_u32 << 18)
-          io = IO::Memory.new
-          write_u32_le_value(io, value)
-          write_four_stream_literals(io, tree, streams)
-        elsif regen <= 262143 && comp <= 262143
-          return if 5 + comp >= best_size
-          value = 2_u64 | (3_u64 << 2) | (regen.to_u64 << 4) | (comp.to_u64 << 22)
-          io = IO::Memory.new
-          write_u32_le_value(io, (value & 0xFFFF_FFFF_u64).to_u32)
-          io.write_byte(((value >> 32) & 0xFF_u64).to_u8)
-          write_four_stream_literals(io, tree, streams)
-        end
+        huffman_four_stream_literals_section(literals, table, tree, best_size)
       end
+    end
+
+    private def huffman_single_literals_section(literals : Bytes, table : Huffman::EncodeTable,
+                                                tree : Bytes, best_size : Int32) : Bytes?
+      regen = literals.size
+      stream_size = table.stream_size(literals)
+      comp = tree.size + stream_size
+      return if comp > 1023 || 3 + comp >= best_size
+
+      stream = table.encode_stream(literals, stream_size)
+      value = 2_u32 | (regen.to_u32 << 4) | (comp.to_u32 << 14)
+      io = IO::Memory.new
+      write_u24_le_value(io, value)
+      io.write(tree)
+      io.write(stream)
+      io.to_slice.dup
+    end
+
+    private def huffman_four_stream_literals_section(literals : Bytes, table : Huffman::EncodeTable,
+                                                     tree : Bytes, best_size : Int32) : Bytes?
+      regen = literals.size
+      segment = (regen + 3) // 4
+      last_segment = regen - 3 * segment
+      size0 = table.stream_size(literals[0, segment])
+      size1 = table.stream_size(literals[segment, segment])
+      size2 = table.stream_size(literals[2 * segment, segment])
+      size3 = table.stream_size(literals[3 * segment, last_segment])
+      largest = Math.max(Math.max(size0, size1), Math.max(size2, size3))
+      return if largest > 0xFFFF
+
+      comp = tree.size + 6 + size0 + size1 + size2 + size3
+      if regen <= 16383 && comp <= 16383
+        return if 4 + comp >= best_size
+        header_size = 4
+      elsif regen <= 262143 && comp <= 262143
+        return if 5 + comp >= best_size
+        header_size = 5
+      else
+        return
+      end
+
+      streams = [
+        table.encode_stream(literals[0, segment], size0),
+        table.encode_stream(literals[segment, segment], size1),
+        table.encode_stream(literals[2 * segment, segment], size2),
+        table.encode_stream(literals[3 * segment, last_segment], size3),
+      ]
+      io = IO::Memory.new
+      if header_size == 4
+        value = 2_u32 | (2_u32 << 2) | (regen.to_u32 << 4) | (comp.to_u32 << 18)
+        write_u32_le_value(io, value)
+      else
+        value = 2_u64 | (3_u64 << 2) | (regen.to_u64 << 4) | (comp.to_u64 << 22)
+        write_u32_le_value(io, (value & 0xFFFF_FFFF_u64).to_u32)
+        io.write_byte(((value >> 32) & 0xFF_u64).to_u8)
+      end
+      write_four_stream_literals(io, tree, streams)
     end
 
     private def write_u16_le_value(io : IO, value : UInt16) : Nil

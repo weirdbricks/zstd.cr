@@ -241,12 +241,32 @@ module Zstd::Huffman
       @tree_description_bytes.dup
     end
 
+    # Exact encoded byte size of *data* under this table, including
+    # the end-marker bit and rounding up to a whole byte.
+    def stream_size(data : Bytes) : Int32
+      data_ptr = data.to_unsafe
+      lengths_ptr = @lengths.to_unsafe
+      bits = 0
+      i = 0
+      size = data.size
+      while i < size
+        nb_bits = lengths_ptr[data_ptr[i]]
+        raise CorruptionError.new("symbol absent from Huffman table") if nb_bits <= 0
+        bits += nb_bits
+        i += 1
+      end
+      (bits + 8) // 8
+    end
+
     def encode_stream(data : Bytes) : Bytes
-      writer = BitWriter.new
-      # One allocation up front: the stream is at most 11 bits per
-      # symbol plus the end marker, and growing by doubling would copy
-      # the buffer log-many times.
-      writer.reserve((data.size * MAX_BITS + 8) // 8 + 2)
+      encode_stream(data, stream_size(data))
+    end
+
+    # Encodes with a precomputed exact *encoded_size* (from
+    # `stream_size`): the writer allocates the final-sized buffer once
+    # and hands it over without the copy `finish` would make.
+    def encode_stream(data : Bytes, encoded_size : Int32) : Bytes
+      writer = BitWriter.new(encoded_size)
       data_ptr = data.to_unsafe
       lengths_ptr = @lengths.to_unsafe
       codes_ptr = @codes.to_unsafe
@@ -258,7 +278,7 @@ module Zstd::Huffman
         writer.write_bits_fast(codes_ptr[symbol].to_u64, nb_bits)
         i -= 1
       end
-      writer.finish
+      writer.finish_slice
     end
 
     private def self.unlimited_huffman_cost(freqs : Array(Int32), last_symbol : Int32) : Int64
