@@ -13,6 +13,66 @@ human-readable record and is not read by the workflow.
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-27
+
+Performance, correctness, and benchmark-tooling release on top of v0.1.2.
+No public API or wire-format changes; emitted bytes are unchanged from
+v0.1.2 on the encoder fixtures, and frames remain interoperable with the
+`zstd` CLI/libzstd.
+
+### Added
+
+- Cross-library benchmark suite under `benchmarks/`: shared fixtures and
+  timing (`support.cr`), in-process harnesses for zstd.cr and
+  didactic-drunk/zstd.cr, a reusable-preallocated-buffer libzstd variant,
+  and a Crystal CSV aggregator (`aggregate.cr`) producing Markdown
+  reports.
+- README performance comparison against didactic-drunk/zstd.cr (libzstd
+  1.5.7): level 3 sizes/throughput table, level 1/3/9 geometric-mean
+  ratios, and preallocated-buffer comparison.
+
+### Changed
+
+- Performance: text-like compression ~14% faster (145 -> 166 MB/s at
+  16 MiB, level 3) and decompression ~3% faster (645 -> 665 MB/s) with
+  byte-identical output. Per-sequence `Array#<<` replaced by a reused
+  buffer, sequence-code computation rewritten without tuple returns or
+  overflow traps, FSE planning short-circuits RLE plans and uses compact
+  encode matrices, XXH64 has a faster one-shot/streaming loop (+12%),
+  and checksum verification updates incrementally as blocks decode.
+- Removed ~250 lines of dead per-sequence decoder code.
+
+### Fixed
+
+- Dictionary/window offset validation in both decoders: matches whose
+  offset points into recent decoded output remain legal after decoded
+  output passes the frame window (RFC 8878 restricts only offsets
+  beyond the window). Regression spec added.
+- `LibZstd::CCtx#set_level` refuses mid-frame changes after a fully
+  consumed block instead of corrupting a half-emitted frame.
+- Frame buffer growth raises `LimitError` instead of bare
+  `OverflowError` for legal 1-2 GiB frames.
+- Formatted dictionaries with zero repeat offsets are rejected at parse
+  time; repeat-offset error gating is aligned across both decoders.
+
+### Limitations
+
+- Known performance gaps versus the faster of stock `zstd` CLI and
+  in-process libzstd remain on text-like compression/decompression and
+  16 MiB repetitive compression; tracked in issues #27, #28, and #29.
+- Pure Crystal only: no C bindings or `libzstd` linkage. Benchmarks that
+  compare with didactic-drunk/zstd.cr require a local system libzstd
+  and a git-ignored clone of that shard (`benchmarks/README.md`).
+
+### Consumer pin
+
+```yaml
+dependencies:
+  zstd:
+    github: weirdbricks/zstd.cr
+    tag: v0.1.3
+```
+
 ## [0.1.2] - 2026-12-27
 
 Performance improvements and tooling changes on top of v0.1.1. No API
@@ -199,5 +259,6 @@ dependencies:
 
 (or `version: ~> 0.1.1`; then `shards install`).
 
+[0.1.3]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.1.3
 [0.1.1]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.1.1
 [0.1.0]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.1.0
