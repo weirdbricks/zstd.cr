@@ -157,5 +157,40 @@ describe "Zstd::BitWriter" do
     assert_raises(Zstd::Error) do
       writer.write_bits(0x1_u64, 1)
     end
+    assert_raises(Zstd::Error) do
+      writer.finish_slice
+    end
+  end
+
+  it "keeps finish_slice idempotent and final" do
+    writer = Zstd::BitWriter.new
+    writer.write_bits(0x2A_u64, 7)
+    first = writer.finish_slice
+    expected = first.dup
+    assert_equal 1, first.size
+    4.times do
+      again = writer.finish_slice
+      assert_equal expected, again
+      assert_equal first.to_unsafe, again.to_unsafe
+      assert_equal first.size, again.size
+    end
+    assert_raises(Zstd::Error) { writer.write_bits(0x1_u64, 1) }
+    assert_raises(Zstd::Error) { writer.write_bits(0x1_u32, 1) }
+    assert_raises(Zstd::Error) { writer.write_bit(true) }
+    assert_raises(Zstd::Error) { writer.finish }
+    assert_equal expected, first
+    assert_equal expected, writer.finish_slice
+  end
+
+  it "resets finalization state after finish_slice" do
+    writer = Zstd::BitWriter.new
+    writer.write_bits(0x2A_u64, 7)
+    first = writer.finish_slice
+    assert_equal Bytes[0xAA_u8], first
+    writer.reset
+    writer.write_bits(0x15_u64, 5)
+    second = writer.finish_slice
+    assert_equal Bytes[0x35_u8], second
+    assert_raises(Zstd::Error) { writer.write_bits(0x1_u64, 1) }
   end
 end
