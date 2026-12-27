@@ -377,6 +377,81 @@ describe "Zstd::FSE encode planning" do
     assert_equal Zstd::FSE::MODE_PREDEFINED, plan.mode, "uniform stream uses predefined"
   end
 
+  it "selects predefined at and around the large-stream threshold" do
+    predefined = Zstd::FSE::DecodeTable.predefined_literals_length
+    counts = [4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1,
+              2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
+              -1, -1, -1, -1]
+    cycle = [] of Int32
+    counts.each_with_index do |count, symbol|
+      (count == -1 ? 1 : count).times { cycle << symbol }
+    end
+    threshold = Zstd::FSE::LARGE_STREAM_THRESHOLD
+    [threshold - 1, threshold, 5000].each do |size|
+      codes = Array(Int32).new(size) { |i| cycle[i % cycle.size] }
+      codes_slice = Slice.new(codes.to_unsafe, codes.size)
+      updates = Slice(UInt32).new(size + 1, 0xCAFEBABE_u32)
+      plan = Zstd::FSE.plan_encoding(codes_slice, 35, 9, predefined, nil, updates)
+      assert_equal Zstd::FSE::MODE_PREDEFINED, plan.mode, "size=#{size}"
+      assert_nil plan.description, "size=#{size} predefined has no description"
+      codec = Zstd::FSE::EncodeCodec.for(predefined)
+      expected_state, expected_bits = codec.encode_into(codes_slice, Slice(UInt32).new(size))
+      assert_equal expected_state, plan.initial_state, "size=#{size} initial state"
+      assert_equal predefined.accuracy_log + expected_bits, plan.cost_bits, "size=#{size} cost"
+      assert_equal size - 1, plan.packed_updates.size, "size=#{size} update count"
+      assert_equal updates[0, size - 1], plan.packed_updates, "size=#{size} updates"
+      assert_equal 0xCAFEBABE_u32, updates[size], "size=#{size} backing untouched"
+    end
+  end
+
+  it "keeps predefined validity checks on large streams with custom fallback" do
+    predefined = Zstd::FSE::DecodeTable.predefined_offset
+    threshold = Zstd::FSE::LARGE_STREAM_THRESHOLD
+    codes = Array(Int32).new(threshold) { |i| 29 + (i % 3) }
+    plan = Zstd::FSE.plan_encoding(codes, 31, 8, predefined, nil)
+    assert_equal Zstd::FSE::MODE_FSE, plan.mode,
+      "predefined offset table cannot encode codes above 28"
+    refute plan.description.nil?, "custom fallback carries a description"
+  end
+
+  it "plans fused encoder candidates with predefined and custom tables" do
+    predefined = Zstd::FSE::DecodeTable.predefined_literals_length
+    counts = [4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1,
+              2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
+              -1, -1, -1, -1]
+    cycle = [] of Int32
+    counts.each_with_index do |count, symbol|
+      (count == -1 ? 1 : count).times { cycle << symbol }
+    end
+    size = 5000
+    frequencies = Array(Int32).new(36, 0)
+    size.times { |i| frequencies[cycle[i % cycle.size]] += 1 }
+    frequencies_slice = Slice.new(frequencies.to_unsafe, frequencies.size)
+    [Zstd::FSE.plan_for_encoder(size, 35, 9, nil, frequencies_slice),
+     Zstd::FSE.plan_for_encoder(size, 35, 9, nil, frequencies_slice, predefined),
+     Zstd::FSE.plan_for_encoder(size, 35, 9, predefined, nil, frequencies_slice)].each do |plan|
+      refute_nil plan, "fused plan exists"
+      chosen = plan.as(Zstd::FSE::EncodePlan)
+      assert_equal Zstd::FSE::MODE_PREDEFINED, chosen.mode, "predefined wins for matching frequencies"
+      assert chosen.table.same_as?(predefined), "chosen table is predefined"
+      assert_nil chosen.description, "predefined carries no description"
+    end
+    repeat_plan = Zstd::FSE.plan_for_encoder(size, 35, 9, predefined, frequencies_slice, predefined)
+    refute_nil repeat_plan, "repeat fused plan exists"
+    assert_equal Zstd::FSE::MODE_REPEAT, repeat_plan.as(Zstd::FSE::EncodePlan).mode,
+      "ties prefer repeat over predefined"
+
+    of_frequencies = Array(Int32).new(32, 0)
+    of_frequencies[29] = 100
+    of_frequencies[30] = 50
+    of_slice = Slice.new(of_frequencies.to_unsafe, of_frequencies.size)
+    of_plan = Zstd::FSE.plan_for_encoder(150, 31, 8, nil, of_slice,
+      Zstd::FSE::DecodeTable.predefined_offset)
+    refute_nil of_plan, "custom fused plan exists"
+    assert_equal Zstd::FSE::MODE_FSE, of_plan.as(Zstd::FSE::EncodePlan).mode,
+      "invalid predefined offset table falls back to custom"
+  end
+
   it "rejects empty and out of range planning inputs" do
     assert_raises(ArgumentError) do
       Zstd::FSE.plan_encoding([] of Int32, 35, 9,

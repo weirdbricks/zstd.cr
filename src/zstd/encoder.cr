@@ -1898,21 +1898,21 @@ module Zstd
       ll_plan = if tables.ll_table.nil? && (cached = @ll_plan_cache) && cached.matches?(ll_s.freq)
                   cached.plan
                 else
-                  plan = FSE.plan_for_encoder(n, 35, 9, tables.ll_table, ll_s.freq)
+                  plan = FSE.plan_for_encoder(n, 35, 9, tables.ll_table, ll_s.freq, FSE::DecodeTable.predefined_literals_length)
                   @ll_plan_cache = CachedFsePlan.new(plan, ll_s.freq) if plan && tables.ll_table.nil?
                   plan
                 end
       of_plan = if tables.of_table.nil? && (cached = @of_plan_cache) && cached.matches?(of_s.freq)
                   cached.plan
                 else
-                  plan = FSE.plan_for_encoder(n, 31, 8, tables.of_table, of_s.freq)
+                  plan = FSE.plan_for_encoder(n, 31, 8, tables.of_table, of_s.freq, FSE::DecodeTable.predefined_offset)
                   @of_plan_cache = CachedFsePlan.new(plan, of_s.freq) if plan && tables.of_table.nil?
                   plan
                 end
       ml_plan = if tables.ml_table.nil? && (cached = @ml_plan_cache) && cached.matches?(ml_s.freq)
                   cached.plan
                 else
-                  plan = FSE.plan_for_encoder(n, 52, 9, tables.ml_table, ml_s.freq)
+                  plan = FSE.plan_for_encoder(n, 52, 9, tables.ml_table, ml_s.freq, FSE::DecodeTable.predefined_match_length)
                   @ml_plan_cache = CachedFsePlan.new(plan, ml_s.freq) if plan && tables.ml_table.nil?
                   plan
                 end
