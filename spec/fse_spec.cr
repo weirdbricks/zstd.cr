@@ -19,6 +19,39 @@ module FseSpecHelpers
       assert_equal other.baseline, entry.baseline, "baseline at #{i}"
     end
   end
+
+  def assert_entries_from(slice : Slice(Zstd::FSE::Entry), start : Int32,
+                          symbol : Int32, nb_bits : Int32, baseline : Int32) : Nil
+    i = start
+    while i < slice.size
+      entry = slice[i]
+      assert_equal symbol, entry.symbol, "sentinel symbol at #{i}"
+      assert_equal nb_bits, entry.nb_bits, "sentinel nb_bits at #{i}"
+      assert_equal baseline, entry.baseline, "sentinel baseline at #{i}"
+      i += 1
+    end
+  end
+
+  def assert_int_values_from(slice : Slice(Int32), start : Int32, value : Int32) : Nil
+    i = start
+    while i < slice.size
+      assert_equal value, slice[i], "sentinel int at #{i}"
+      i += 1
+    end
+  end
+
+  def assert_u32_values_from(slice : Slice(UInt32), start : Int32, value : UInt32) : Nil
+    i = start
+    while i < slice.size
+      assert_equal value, slice[i], "sentinel u32 at #{i}"
+      i += 1
+    end
+  end
+
+  def entry_buffer(size : Int32, symbol : Int32 = 0, nb_bits : Int32 = 0,
+                   baseline : Int32 = 0) : Slice(Zstd::FSE::Entry)
+    Slice(Zstd::FSE::Entry).new(size) { Zstd::FSE::Entry.new(symbol, nb_bits, baseline) }
+  end
 end
 
 class Minitest::Spec
@@ -376,5 +409,234 @@ describe "Zstd::FSE encode planning" do
       state = entry.baseline + read_value
     end
     assert_equal codes, decoded, "backward encode inverts forward decode"
+  end
+end
+
+describe "Zstd::FSE buffer capacity validation" do
+  it "accepts exact table-sized buffers for from_normalized_into" do
+    counts = [
+      4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1,
+      2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
+      -1, -1, -1, -1,
+    ] of Int32
+    expected = Zstd::FSE::DecodeTable.predefined_literals_length
+    entries_buf = entry_buffer(64)
+    symbol_buf = Slice(Int32).new(64)
+    next_buf = Slice(Int32).new(36)
+    table = Zstd::FSE::DecodeTable.from_normalized_into(
+      counts.to_unsafe, counts.size, 6, entries_buf, symbol_buf, next_buf)
+    assert_equal 6, table.accuracy_log
+    assert_equal 64, table.entries.size
+    assert_same_entries(table, expected)
+  end
+
+  it "rejects short buffers for from_normalized_into without clobbering backing stores" do
+    counts = [
+      4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1,
+      2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
+      -1, -1, -1, -1,
+    ] of Int32
+    entries_backing = entry_buffer(70, 7, 3, 99)
+    symbol_backing = Slice(Int32).new(70, 0x12345678)
+    next_backing = Slice(Int32).new(40, 0x0ABCDEF)
+    # charnum is 36 but the table size is 64: a charnum-sized symbol
+    # view must not be accepted.
+    assert_raises(ArgumentError) do
+      Zstd::FSE::DecodeTable.from_normalized_into(counts.to_unsafe, counts.size, 6,
+        entries_backing[0, 64], symbol_backing[0, 36], next_backing[0, 36])
+    end
+    assert_entries_from(entries_backing, 0, 7, 3, 99)
+    assert_int_values_from(symbol_backing, 0, 0x12345678)
+    assert_int_values_from(next_backing, 0, 0x0ABCDEF)
+
+    assert_raises(ArgumentError) do
+      Zstd::FSE::DecodeTable.from_normalized_into(counts.to_unsafe, counts.size, 6,
+        entries_backing[0, 63], symbol_backing[0, 64], next_backing[0, 36])
+    end
+    assert_raises(ArgumentError) do
+      Zstd::FSE::DecodeTable.from_normalized_into(counts.to_unsafe, counts.size, 6,
+        entries_backing[0, 64], symbol_backing[0, 63], next_backing[0, 36])
+    end
+    assert_raises(ArgumentError) do
+      Zstd::FSE::DecodeTable.from_normalized_into(counts.to_unsafe, counts.size, 6,
+        entries_backing[0, 64], symbol_backing[0, 64], next_backing[0, 35])
+    end
+    assert_raises(ArgumentError) do
+      Zstd::FSE::DecodeTable.from_normalized_into(counts.to_unsafe, counts.size, 6,
+        Slice(Zstd::FSE::Entry).new(0) { Zstd::FSE::Entry.new(0, 0, 0) }, symbol_backing[0, 64], next_backing[0, 36])
+    end
+    assert_raises(ArgumentError) do
+      Zstd::FSE::DecodeTable.from_normalized_into(counts.to_unsafe, counts.size, 6,
+        entries_backing[0, 64], Slice(Int32).empty, next_backing[0, 36])
+    end
+    assert_raises(ArgumentError) do
+      Zstd::FSE::DecodeTable.from_normalized_into(counts.to_unsafe, counts.size, 6,
+        entries_backing[0, 64], symbol_backing[0, 64], Slice(Int32).empty)
+    end
+    assert_entries_from(entries_backing, 0, 7, 3, 99)
+    assert_int_values_from(symbol_backing, 0, 0x12345678)
+    assert_int_values_from(next_backing, 0, 0x0ABCDEF)
+  end
+
+  it "accepts oversized buffers for from_normalized_into without writing past the table" do
+    counts = [
+      4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1,
+      2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
+      -1, -1, -1, -1,
+    ] of Int32
+    expected = Zstd::FSE::DecodeTable.predefined_literals_length
+    entries_backing = entry_buffer(72, 7, 3, 99)
+    symbol_backing = Slice(Int32).new(72, 0x12345678)
+    next_backing = Slice(Int32).new(44, 0x0ABCDEF)
+    table = Zstd::FSE::DecodeTable.from_normalized_into(counts.to_unsafe, counts.size, 6,
+      entries_backing, symbol_backing, next_backing)
+    assert_same_entries(table, expected)
+    assert_entries_from(entries_backing, 64, 7, 3, 99)
+    assert_int_values_from(symbol_backing, 64, 0x12345678)
+    assert_int_values_from(next_backing, 36, 0x0ABCDEF)
+  end
+
+  it "validates buffers on read_table_description_into" do
+    counts = [
+      4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1,
+      2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
+      -1, -1, -1, -1,
+    ] of Int32
+    description = Zstd::FSE.write_table_description(counts, 6)
+    expected = Zstd::FSE::DecodeTable.predefined_literals_length
+    entries_buf = entry_buffer(64)
+    symbol_buf = Slice(Int32).new(64)
+    next_buf = Slice(Int32).new(36)
+    table, consumed = Zstd::FSE.read_table_description_into(description, 35, 6,
+      entries_buf, symbol_buf, next_buf)
+    assert_equal description.size, consumed
+    assert_same_entries(table, expected)
+
+    symbol_backing = Slice(Int32).new(70, 0x12345678)
+    assert_raises(ArgumentError) do
+      Zstd::FSE.read_table_description_into(description, 35, 6,
+        entry_buffer(64), symbol_backing[0, 36], Slice(Int32).new(36))
+    end
+    assert_raises(ArgumentError) do
+      Zstd::FSE.read_table_description_into(description, 35, 6,
+        Slice(Zstd::FSE::Entry).new(0) { Zstd::FSE::Entry.new(0, 0, 0) }, symbol_backing[0, 64], Slice(Int32).new(36))
+    end
+    assert_raises(ArgumentError) do
+      Zstd::FSE.read_table_description_into(description, 35, 6,
+        entry_buffer(64), Slice(Int32).empty, Slice(Int32).new(36))
+    end
+    assert_raises(ArgumentError) do
+      Zstd::FSE.read_table_description_into(description, 35, 6,
+        entry_buffer(64), symbol_backing[0, 64], Slice(Int32).empty)
+    end
+    assert_int_values_from(symbol_backing, 0, 0x12345678)
+  end
+
+  it "rejects short updates and preserves backing stores on direct encode_into" do
+    codec = Zstd::FSE::EncodeCodec.new(Zstd::FSE::DecodeTable.predefined_literals_length)
+    assert codec.direct?, "predefined LL table uses direct rows"
+    codes = [1, 2, 3, 1, 0] of Int32
+    codes_slice = Slice.new(codes.to_unsafe, codes.size)
+    updates_backing = Slice(UInt32).new(8, 0xDEADBEEF_u32)
+    assert_raises(ArgumentError) { codec.encode_into(codes_slice, updates_backing[0, 0]) }
+    assert_u32_values_from(updates_backing, 0, 0xDEADBEEF_u32)
+    assert_raises(ArgumentError) { codec.encode_into(codes_slice, updates_backing[0, 3]) }
+    assert_u32_values_from(updates_backing, 0, 0xDEADBEEF_u32)
+
+    state, bits = codec.encode_into(codes_slice, updates_backing[0, 4])
+    assert bits >= 0
+    assert_u32_values_from(updates_backing, 4, 0xDEADBEEF_u32)
+    updates_backing.fill(0xCAFEBABE_u32)
+    state2, bits2 = codec.encode_into(codes_slice, updates_backing)
+    assert_equal state, state2
+    assert_equal bits, bits2
+    assert_u32_values_from(updates_backing, 4, 0xCAFEBABE_u32)
+  end
+
+  it "validates updates on fallback encode_into without clobbering backing stores" do
+    table = Zstd::FSE::DecodeTable.from_normalized([1024, 1024], 11)
+    codec = Zstd::FSE::EncodeCodec.new(table)
+    refute codec.direct?, "accuracy log 11 uses predecessor search"
+    codes = [0, 1, 0, 1] of Int32
+    codes_slice = Slice.new(codes.to_unsafe, codes.size)
+    updates_backing = Slice(UInt32).new(6, 0xFFFFFFFF_u32)
+    assert_raises(ArgumentError) { codec.encode_into(codes_slice, updates_backing[0, 0]) }
+    assert_u32_values_from(updates_backing, 0, 0xFFFFFFFF_u32)
+    assert_raises(ArgumentError) { codec.encode_into(codes_slice, updates_backing[0, 2]) }
+    assert_u32_values_from(updates_backing, 0, 0xFFFFFFFF_u32)
+
+    state, bits = codec.encode_into(codes_slice, updates_backing[0, 3])
+    assert bits >= 0
+    assert_u32_values_from(updates_backing, 3, 0xFFFFFFFF_u32)
+    updates_backing.fill(0x7F7F7F7F_u32)
+    state2, bits2 = codec.encode_into(codes_slice, updates_backing)
+    assert_equal state, state2
+    assert_equal bits, bits2
+    assert_u32_values_from(updates_backing, 3, 0x7F7F7F7F_u32)
+  end
+
+  it "accepts minimum zero-length updates for a one-symbol stream" do
+    predefined = Zstd::FSE::DecodeTable.predefined_literals_length
+    codes = Slice[5]
+    updates = Slice(UInt32).empty
+    codec = Zstd::FSE::EncodeCodec.new(predefined)
+    state, bits = codec.encode_into(codes, updates)
+    assert bits >= 0
+    plan = Zstd::FSE.plan_encoding(codes, 35, 9, predefined, nil, updates)
+    assert_equal state, plan.initial_state
+    assert_equal 0, plan.packed_updates.size
+  end
+
+  it "validates updates on ordinary plan_encoding before candidate fallbacks" do
+    predefined = Zstd::FSE::DecodeTable.predefined_literals_length
+    codes = [0, 1, 0, 1] of Int32
+    codes_slice = Slice.new(codes.to_unsafe, codes.size)
+    updates_backing = Slice(UInt32).new(6, 0x5A5A5A5A_u32)
+    assert_raises(ArgumentError) do
+      Zstd::FSE.plan_encoding(codes_slice, 35, 9, predefined, nil, updates_backing[0, 0])
+    end
+    assert_u32_values_from(updates_backing, 0, 0x5A5A5A5A_u32)
+    assert_raises(ArgumentError) do
+      Zstd::FSE.plan_encoding(codes_slice, 35, 9, predefined, nil, updates_backing[0, 2])
+    end
+    assert_u32_values_from(updates_backing, 0, 0x5A5A5A5A_u32)
+
+    plan = Zstd::FSE.plan_encoding(codes_slice, 35, 9, predefined, nil, updates_backing[0, 3])
+    assert_equal 3, plan.packed_updates.size
+    assert_u32_values_from(updates_backing, 3, 0x5A5A5A5A_u32)
+    updates_backing.fill(0x6B6B6B6B_u32)
+    plan2 = Zstd::FSE.plan_encoding(codes_slice, 35, 9, predefined, nil, updates_backing)
+    assert_equal 3, plan2.packed_updates.size
+    assert_equal plan.initial_state, plan2.initial_state
+    assert_u32_values_from(updates_backing, 3, 0x6B6B6B6B_u32)
+  end
+
+  it "validates updates on large all-equal RLE planning without writes" do
+    predefined = Zstd::FSE::DecodeTable.predefined_literals_length
+    threshold = Zstd::FSE::LARGE_STREAM_THRESHOLD
+    codes = Array(Int32).new(threshold, 7)
+    codes_slice = Slice.new(codes.to_unsafe, codes.size)
+    need = codes.size - 1
+    updates_backing = Slice(UInt32).new(threshold + 2, 0xA5A5A5A5_u32)
+    assert_raises(ArgumentError) do
+      Zstd::FSE.plan_encoding(codes_slice, 35, 9, predefined, nil, updates_backing[0, 0])
+    end
+    assert_u32_values_from(updates_backing, 0, 0xA5A5A5A5_u32)
+    assert_raises(ArgumentError) do
+      Zstd::FSE.plan_encoding(codes_slice, 35, 9, predefined, nil, updates_backing[0, need - 1])
+    end
+    assert_u32_values_from(updates_backing, 0, 0xA5A5A5A5_u32)
+
+    plan = Zstd::FSE.plan_encoding(codes_slice, 35, 9, predefined, nil, updates_backing[0, need])
+    assert_equal Zstd::FSE::MODE_RLE, plan.mode
+    assert_equal 7, plan.rle_symbol
+    assert_equal need, plan.packed_updates.size
+    assert_equal 0_u32, plan.packed_updates[0]
+    assert_equal 0_u32, plan.packed_updates[need - 1]
+    assert_equal 0xA5A5A5A5_u32, updates_backing[need]
+    updates_backing.fill(0xA5A5A5A5_u32)
+    plan2 = Zstd::FSE.plan_encoding(codes_slice, 35, 9, predefined, nil, updates_backing)
+    assert_equal need, plan2.packed_updates.size
+    assert_equal 0xA5A5A5A5_u32, updates_backing[need]
   end
 end
