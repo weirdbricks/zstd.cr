@@ -488,6 +488,13 @@ The script runs `crystal spec spec/interop_spec.cr`. If the `zstd` CLI is not
 installed it prints a warning and the CLI-dependent specs report as skipped.
 CI installs the `zstd` package before running specs.
 
+`spec/streaming_differential_spec.cr` adds differential streaming tests
+against the `zstd` CLI (flush/open-frame byte oracles, arbitrary chunk splits,
+large windows); they skip when the CLI is absent and can be disabled
+explicitly with `ZSTD_SKIP_CLI=1`. Tests that would require calling libzstd
+directly are deliberately skipped and documented, since the library has no
+C bindings.
+
 ## Development
 
 ```sh
