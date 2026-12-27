@@ -154,7 +154,10 @@ module Zstd
   # flags and content sizes) verify independently. Open
   # (unterminated) frames accepted by `end_input`/`close` carry no
   # final block, so neither a checksum nor FCS equality is required
-  # for them (see `end_input`).
+  # for them (see `end_input`); actual output is still capped
+  # incrementally against `max_size`, and a declared FCS above the
+  # remaining budget is only rejected once a final block completes the
+  # frame.
   #
   # For ergonomic one-shot streaming of a chunk, see `decompress_chunk`.
   #
@@ -593,6 +596,22 @@ module Zstd
         done
       end
 
+      # Deferred header check: a declared frame content size larger than
+      # the remaining `max_size` budget is only an error once the frame is
+      # known to be complete (its final block arrived or strict
+      # completion is validated). Open prefixes may declare any FCS while
+      # actual decoded output stays within budget.
+      def check_declared_fcs_budget : Nil
+        if frame_size = @fcs
+          if limit = @budget
+            if frame_size > limit
+              raise LimitError.new(
+                "frame content size #{frame_size} exceeds max_size")
+            end
+          end
+        end
+      end
+
       def check_additional(additional : Int64) : Nil
         new_frame_size = decoded_in_frame.to_i64 + additional
         if frame_size = @fcs
@@ -1017,12 +1036,15 @@ module Zstd
     # header's checksum flag is set, and a declared FCS is *not*
     # enforced against the bytes decoded so far (an open frame is a
     # prefix of a frame still in progress; a truncated stream would
-    # have the same shape). FCS/*max_size* bounds are still enforced
-    # incrementally while blocks decode (decoding *more* than the
-    # declared FCS is `CorruptionError` as soon as it happens). When a
-    # final block *is* present the frame completed normally and both
-    # checksum (if flagged and `verify_checksum`) and FCS are validated
-    # exactly as with `finish`.
+    # have the same shape). Actual decoded output is still capped
+    # incrementally: decoding *more* than the declared FCS raises
+    # `CorruptionError`, and decoding *more* than the remaining
+    # `max_size` budget raises `LimitError`, as soon as it happens. A
+    # declared FCS above the remaining `max_size` budget is accepted
+    # for an open prefix and only raises `LimitError` once a final
+    # block makes the frame complete. When a final block *is* present
+    # the frame completed normally and both checksum (if flagged and
+    # `verify_checksum`) and FCS are validated exactly as with `finish`.
     #
     # After successful return `feed`/`next_output` raise `Error` until
     # `reset`; `reset` clears `finished?`/`open_ended?` for reuse.
@@ -1483,6 +1505,10 @@ module Zstd
       if block_size > frame.block_max
         raise CorruptionError.new("block size exceeds block maximum")
       end
+      # A final block makes the frame complete; only then does a declared
+      # FCS above the remaining max_size budget raise LimitError. Open
+      # prefixes (non-final blocks) may over-declare their FCS.
+      frame.check_declared_fcs_budget if last
       consume_input(3)
       @block_last = last
       @block_type = block_type
@@ -1550,6 +1576,10 @@ module Zstd
 
     private def finish_frame(frame : FrameState) : Nil
       if expected_fcs = frame.fcs
+        # Declared FCS above the remaining budget is rejected before the
+        # actual-vs-declared mismatch check, matching the header-time
+        # LimitError complete frames raised previously.
+        frame.check_declared_fcs_budget
         if frame.frame_decoded != expected_fcs
           raise CorruptionError.new(
             "decoded frame size does not match frame content size")
@@ -1581,11 +1611,10 @@ module Zstd
         if fcs > Int32::MAX.to_u64
           raise LimitError.new("frame content size #{fcs} is too large")
         end
-        if remaining = budget
-          if fcs > remaining
-            raise LimitError.new("frame content size #{fcs} exceeds max_size")
-          end
-        end
+        # The declared-FCS-versus-budget check is deferred until the
+        # frame's final block is seen (or strict completion validates the
+        # frame): an open prefix need not satisfy its declared FCS, and
+        # actual decoded output is capped incrementally against `budget`.
       end
       max_block = MAX_BLOCK_SIZE.to_u64
       block_max = window_size < max_block ? window_size : max_block
