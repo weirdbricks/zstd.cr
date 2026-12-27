@@ -13,6 +13,13 @@ human-readable record and is not read by the workflow.
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-27
+
+Performance improvements and tooling changes on top of v0.1.1. No API
+or wire-format changes; frames remain spec-conformant and
+interoperable (emitted sequences may differ where the matcher picks
+different matches).
+
 ### Added
 
 - Crystal tooling: `bench/compare.cr` benchmarks zstd.cr against the
@@ -22,6 +29,8 @@ human-readable record and is not read by the workflow.
   `scripts/interop.cr` replaces the shell interop runner, and
   `.githooks/pre-commit` is now a stdlib-only Crystal script; no
   bash/python helper scripts remain.
+- Documentation: README rewritten for readability; unrelated
+  consumer-specific material removed.
 
 ### Changed
 
