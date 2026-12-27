@@ -72,6 +72,11 @@ adds the multithreaded comparison table. The stock-CLI comparison
 scripts (`bench/compare.cr`, `bench/throughput.cr`) report both
 single-threaded and multithreaded zstd.cr columns alongside the stock
 CLI's `-T1` and default-worker columns (`--workers N`, default 4).
+They compare in-process zstd.cr calls with full end-to-end CLI
+invocations (stock includes process startup and stdin/stdout transport),
+subtract no process overhead, and report means over reps for
+`bench/compare.cr` and best-of-reps for `bench/throughput.cr`;
+negative levels are passed to the CLI as `--fast=N`.
 
 Pass explicit levels to the harnesses if needed (for example
 `/tmp/bench_zstd_cr 3`). `aggregate.cr` takes the minimum time per

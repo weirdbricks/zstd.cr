@@ -1,5 +1,6 @@
 #!/usr/bin/env crystal
 require "../src/zstd"
+require "./cli_level"
 
 module ZstdCompare
   PATTERNS = ["text-like", "repetitive", "random", "zeros"]
@@ -55,7 +56,7 @@ module ZstdCompare
                           threads : String = "-T1") : Bytes
     output = IO::Memory.new
     error = IO::Memory.new
-    args = ["-#{level}", "-q", "-c"]
+    args = [ZstdCliLevel.flag(level), "-q", "-c"]
     args.insert(1, threads) unless threads.empty?
     status = Process.run(exe, args, input: IO::Memory.new(data),
       output: output, error: error)
@@ -170,7 +171,9 @@ module ZstdCompare
         all_ok = false unless report_row(exe, name, generate(name, size), level, reps, workers)
       end
     end
-    STDOUT.puts "timings include zstd CLI process startup for stock; -d columns omit compression"
+    STDOUT.puts "timings are means over reps; stock columns include zstd CLI process " \
+                "startup and stdin/stdout transport, zstd.cr columns are in-process calls; " \
+                "-d columns omit compression"
     all_ok
   end
 end
