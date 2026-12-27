@@ -7,11 +7,10 @@ require "./spec_helper"
 # Crystal only). The CLI is the only external oracle used, via the
 # existing subprocess helpers in spec_helper.cr.
 #
-# Set `ZSTD_SKIP_CLI=1` to skip every test in this file on hosts
-# where the CLI must not be invoked (or where it is absent); the
-# tests also skip cleanly when no `zstd` executable is on PATH, so
-# CI can run them after installing `zstd` (Alpine) or mark them
-# skipped when absent.
+# CLI-dependent specs skip when no `zstd` executable is on PATH, and
+# `ZSTD_SKIP_CLI=1` disables all CLI use across the suite through the
+# `zstd_cli` helper in spec_helper.cr, so CI can run them after
+# installing `zstd` (Alpine) or mark them skipped when absent.
 #
 # What the CLI can and cannot cover:
 #
@@ -43,12 +42,9 @@ require "./spec_helper"
 module StreamingDifferentialSpecHelpers
   DIFF_CHUNK_SIZES = [1, 17, 4095, 16_383]
 
-  # `ZSTD_SKIP_CLI=1` disables all external CLI use in this file;
-  # otherwise skip when no `zstd` executable is available.
+  # Skip when no `zstd` executable is available or `ZSTD_SKIP_CLI=1`
+  # disables CLI use (see `zstd_cli` in spec_helper.cr).
   def diff_skip_unavailable : Nil
-    if ENV["ZSTD_SKIP_CLI"]? == "1"
-      skip "ZSTD_SKIP_CLI=1: CLI differential tests disabled"
-    end
     skip "zstd CLI not installed" unless zstd_cli
     nil
   end

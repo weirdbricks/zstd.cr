@@ -14,7 +14,10 @@ module SpecHelpers
     Bytes.new(size) { rng.rand(256).to_u8 }
   end
 
+  # Returns the path to the `zstd` CLI, or nil when it is not installed or
+  # CLI-dependent specs are disabled with `ZSTD_SKIP_CLI=1`.
   def zstd_cli : String?
+    return if ENV["ZSTD_SKIP_CLI"]? == "1"
     Process.find_executable("zstd")
   end
 
