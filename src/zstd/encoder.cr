@@ -279,17 +279,7 @@ module Zstd
     # concatenated under one frame header/checksum. Output is valid for
     # any decoder and deterministic for a given worker count.
     private def compress_parallel(data : Bytes) : Bytes
-      total_blocks = (data.size + MAX_BLOCK_SIZE - 1) // MAX_BLOCK_SIZE
-      jobs = Math.min(@workers, total_blocks)
-      blocks_per_job = (total_blocks + jobs - 1) // jobs
-      ranges = [] of Tuple(Int32, Int32, Bool)
-      block = 0
-      while block < total_blocks
-        start = block * MAX_BLOCK_SIZE
-        stop = Math.min(data.size, (block + blocks_per_job) * MAX_BLOCK_SIZE)
-        ranges << {start, stop - start, stop >= data.size}
-        block += blocks_per_job
-      end
+      ranges = parallel_chunk_ranges(data)
 
       results = Array(Bytes?).new(ranges.size, nil)
       errors = Array(Exception?).new(ranges.size, nil)
@@ -303,7 +293,7 @@ module Zstd
         raise ex if ex
       end
 
-      io = IO::Memory.new(data.size + 64 + total_blocks * 3)
+      io = IO::Memory.new(data.size + 64 + ((data.size + MAX_BLOCK_SIZE - 1) // MAX_BLOCK_SIZE) * 3)
       @frame_total_input = data.size.to_u64
       write_frame_header(io, data.size)
       results.each do |chunk_blocks|
@@ -315,6 +305,30 @@ module Zstd
       io.to_slice
     ensure
       @frame_total_input = nil
+    end
+
+    # Deterministic block-aligned partition of *data* into exactly
+    # `min(workers, total_blocks)` contiguous ranges, each spanning
+    # whole 128 KiB blocks. Quotient blocks go to every range and the
+    # remainder is handed one extra block at a time to the leading
+    # ranges, so no job is dropped when `total_blocks` is not divisible
+    # by the job count. Returns `{start, length, is_last}` tuples in
+    # input order; only the final range ends at the input end.
+    protected def parallel_chunk_ranges(data : Bytes) : Array(Tuple(Int32, Int32, Bool))
+      total_blocks = (data.size + MAX_BLOCK_SIZE - 1) // MAX_BLOCK_SIZE
+      jobs = Math.min(@workers, total_blocks)
+      base = total_blocks // jobs
+      remainder = total_blocks % jobs
+      ranges = [] of Tuple(Int32, Int32, Bool)
+      block = 0
+      jobs.times do |idx|
+        count = base + (idx < remainder ? 1 : 0)
+        start = block * MAX_BLOCK_SIZE
+        block += count
+        stop = Math.min(data.size, block * MAX_BLOCK_SIZE)
+        ranges << {start, stop - start, stop >= data.size}
+      end
+      ranges
     end
 
     # Worker entrypoint; the helper method gives each thread its own

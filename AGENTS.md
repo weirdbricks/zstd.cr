@@ -75,8 +75,9 @@ Hard constraints:
   (issue #39): `Encoder.new(workers:)` / `Zstd.compress(..., workers:)`
   default 1 (unchanged single-thread path); for inputs >= 256 KiB and
   workers > 1, input is split deterministically into contiguous chunks
-  of whole 128 KiB blocks (`min(workers, total_blocks)` chunks of
-  `ceil(total_blocks / workers)` blocks), each chunk encoded by a
+  of whole 128 KiB blocks (exactly `min(workers, total_blocks)` chunks:
+  each gets `total_blocks / jobs` blocks, and the first
+  `total_blocks % jobs` chunks get one extra block), each chunk encoded by a
   Crystal `Thread` using standalone blocks (raw offset values, no
   repeat FSE tables, fresh history; first chunk may seed dictionary),
   block streams concatenated under one standard frame header with total

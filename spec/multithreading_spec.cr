@@ -25,6 +25,12 @@ module MultithreadingSpecHelpers
   end
 end
 
+class MultithreadingParallelRangeProbe < Zstd::Encoder
+  def ranges(data : Bytes) : Array(Tuple(Int32, Int32, Bool))
+    parallel_chunk_ranges(data)
+  end
+end
+
 describe "zstd multithreaded compression" do
   include MultithreadingSpecHelpers
 
@@ -122,5 +128,124 @@ describe "zstd multithreaded compression" do
     compressed = Zstd.compress(data, level: 1, checksum: true, workers: 4)
     assert_equal(data, zstd_cli_decompress(compressed),
       "zstd CLI decodes the parallel frame")
+  end
+
+  it "partitions non-divisible block counts into exactly min(workers, total_blocks) chunks" do
+    cases = [
+      {2, 8, [1, 1]},
+      {5, 4, [2, 1, 1, 1]},
+      {6, 4, [2, 2, 1, 1]},
+      {7, 3, [3, 2, 2]},
+      {9, 8, [2, 1, 1, 1, 1, 1, 1, 1]},
+      {12, 4, [3, 3, 3, 3]},
+      {16, 15, [2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]},
+      {17, 8, [3, 2, 2, 2, 2, 2, 2, 2]},
+    ]
+    cases.each do |blocks, workers, counts|
+      size = blocks * Zstd::MAX_BLOCK_SIZE - 17
+      data = Bytes.new(size)
+      probe = MultithreadingParallelRangeProbe.new(workers: workers)
+      ranges = probe.ranges(data)
+      assert_equal(counts.size, ranges.size,
+        "blocks=#{blocks} workers=#{workers} job count")
+      expected_start = 0
+      ranges.each_with_index do |(start, length, is_last), idx|
+        assert_equal(expected_start, start,
+          "blocks=#{blocks} workers=#{workers} range #{idx} start")
+        assert_equal(idx == counts.size - 1, is_last,
+          "blocks=#{blocks} workers=#{workers} range #{idx} last flag")
+        expected_length = if idx == counts.size - 1
+                            size - start
+                          else
+                            counts[idx] * Zstd::MAX_BLOCK_SIZE
+                          end
+        assert_equal(expected_length, length,
+          "blocks=#{blocks} workers=#{workers} range #{idx} length")
+        assert_equal(0, start % Zstd::MAX_BLOCK_SIZE,
+          "blocks=#{blocks} workers=#{workers} range #{idx} block aligned")
+        expected_start += length
+      end
+      assert_equal(size, expected_start,
+        "blocks=#{blocks} workers=#{workers} ranges cover all input")
+    end
+  end
+
+  it "roundtrips non-divisible parallel partitions with one final block and checksum" do
+    [{655_360, 4}, {1_179_648, 8}, {2_228_224, 8}].each do |size, workers|
+      data = mt_fixture("text-like", size)
+      compressed = Zstd.compress(data, level: 1, checksum: true, workers: workers)
+      assert_equal(data, Zstd.decompress(compressed),
+        "size=#{size} workers=#{workers} roundtrip")
+      info = Zstd.frame_info(compressed)
+      assert_equal(size.to_u64, info.frame_content_size,
+        "size=#{size} workers=#{workers} frame content size")
+      assert(info.content_checksum?,
+        "size=#{size} workers=#{workers} checksum flag")
+      pos = info.header_size
+      blocks = 0
+      loop do
+        header = Zstd.read_u24_le(compressed, pos)
+        pos += 3
+        block_type = ((header >> 1) & 3_u32).to_u8
+        block_size = (header >> 3).to_i32
+        blocks += 1
+        pos += block_type == 1_u8 ? 1 : block_size
+        if (header & 1_u32) != 0
+          break
+        end
+      end
+      assert_equal((size + Zstd::MAX_BLOCK_SIZE - 1) // Zstd::MAX_BLOCK_SIZE,
+        blocks, "size=#{size} workers=#{workers} block count")
+      assert_equal(compressed.size - 4, pos,
+        "size=#{size} workers=#{workers} only the final block ends the frame")
+    end
+  end
+
+  it "switches from single-threaded to parallel at exactly two 128 KiB blocks" do
+    rng = Random.new(0x5154_u64)
+    block = Bytes.new(Zstd::MAX_BLOCK_SIZE) { rng.rand(256).to_u8 }
+    below = block + block[0, Zstd::MAX_BLOCK_SIZE - 1]
+    assert_equal(262_143, below.size)
+    single_below = Zstd.compress(below, level: 1, workers: 1)
+    many_below = Zstd.compress(below, level: 1, workers: 8)
+    assert_equal(single_below, many_below,
+      "262,143 bytes stays on the single-threaded path")
+    assert_equal(below, Zstd.decompress(many_below))
+
+    at = block + block
+    assert_equal(262_144, at.size)
+    probe = MultithreadingParallelRangeProbe.new(workers: 8)
+    ranges = probe.ranges(at)
+    assert_equal(2, ranges.size, "262,144 bytes plans two jobs")
+    assert_equal({0, Zstd::MAX_BLOCK_SIZE, false}, ranges[0])
+    assert_equal({Zstd::MAX_BLOCK_SIZE, Zstd::MAX_BLOCK_SIZE, true}, ranges[1])
+    single_at = Zstd.compress(at, level: 1, workers: 1)
+    many_at = Zstd.compress(at, level: 1, workers: 8)
+    assert_equal(at, Zstd.decompress(many_at), "262,144 bytes parallel roundtrip")
+    assert(many_at.size > single_at.size,
+      "262,144 bytes takes the parallel path with fresh chunk history")
+  end
+
+  it "roundtrips parallel frames above eight MiB with the default 8 MiB window" do
+    size = 8 * 1024 * 1024 + 17
+    data = mt_fixture("repetitive", size)
+    probe = MultithreadingParallelRangeProbe.new(workers: 8)
+    ranges = probe.ranges(data)
+    assert_equal(8, ranges.size, "65 blocks use all 8 workers")
+    assert_equal(9, ranges[0][1] // Zstd::MAX_BLOCK_SIZE,
+      "first job gets the remainder block")
+    compressed = Zstd.compress(data, level: 1, checksum: true, workers: 8)
+    info = Zstd.frame_info(compressed)
+    refute(info.single_segment?, "frame above 8 MiB is not single-segment")
+    assert_equal(8_u64 * 1024_u64 * 1024_u64, info.window_size,
+      "default window is 8 MiB")
+    assert_equal(size.to_u64, info.frame_content_size,
+      "frame content size covers the whole input")
+    assert(info.content_checksum?, "checksum flag is set")
+    assert_equal(data, Zstd.decompress(compressed),
+      "8 MiB+ parallel frame roundtrips with checksum")
+    assert_equal(compressed,
+      Zstd.compress(data, level: 1, checksum: true, workers: 8),
+      "8 MiB+ parallel output is deterministic")
   end
 end

@@ -1007,6 +1007,43 @@ describe "zstd formatted dictionary encoder and LibZstd" do
       "raw dictionary roundtrip unchanged")
     assert_raises(Zstd::CorruptionError) { Zstd.decompress(frame) }
   end
+
+  it "uses the full worker count with a formatted dictionary on non-divisible inputs" do
+    content = bytes_of("the quick brown fox zstandard compression dictionary " * 40)
+    id = 0x5A5A_1234_u32
+    dict = fd_hand_dict(content, id: id)
+    words = ["the", "quick", "brown", "fox", "jumps", "over", "lazy",
+             "dog", "zstandard", "compression", "frame", "sequence"]
+    rng = Random.new(0x1234_u64)
+    io = IO::Memory.new
+    while io.pos < 1_179_648
+      io << words[rng.rand(words.size)]
+      io << ' '
+    end
+    data = io.to_slice[0, 1_179_648].dup
+    [{655_360, 4}, {1_179_648, 8}].each do |size, workers|
+      input = data[0, size]
+      compressed = Zstd.compress(input, level: 1, checksum: true,
+        dictionary: dict, workers: workers)
+      header = Zstd.frame_info(compressed)
+      assert_equal(id, header.dictionary_id,
+        "size=#{size} workers=#{workers} emits formatted dictionary id")
+      assert_equal(size.to_u64, header.frame_content_size,
+        "size=#{size} workers=#{workers} frame content size")
+      assert(header.content_checksum?,
+        "size=#{size} workers=#{workers} checksum flag")
+      assert_equal(input, Zstd.decompress(compressed, dictionary: dict),
+        "size=#{size} workers=#{workers} formatted dictionary roundtrip")
+      assert_equal(compressed,
+        Zstd.compress(input, level: 1, checksum: true,
+          dictionary: dict, workers: workers),
+        "size=#{size} workers=#{workers} deterministic parallel output")
+    end
+    with_dict = Zstd.compress(data, level: 1, dictionary: dict, workers: 8)
+    without = Zstd.compress(data, level: 1, workers: 8)
+    assert(with_dict.size < without.size,
+      "formatted dictionary helps parallel compression: #{with_dict.size} < #{without.size}")
+  end
 end
 
 describe "zstd formatted dictionary streaming multi-block lifecycle" do
