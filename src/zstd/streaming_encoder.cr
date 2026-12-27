@@ -12,7 +12,13 @@ module Zstd
   # A `StreamingEncoder` keeps long-lived state across calls: the LZ77
   # match history (a sliding window spanning block boundaries), repeat
   # offset history, the incremental xxHash64 checksum state, and the frame
-  # header state. Input can be fed in arbitrary-sized chunks and output is
+  # header state. After each encoded block the retained LZ77 history is
+  # trimmed to the last `window_size` bytes (at most the declared window,
+  # 8 MiB by default), so memory stays bounded by the window; the hash
+  # chains for a block are built over that retained history, so matches
+  # can reference earlier blocks and earlier `feed` calls, but emitted
+  # offsets never exceed the declared window. History is per frame:
+  # `reset` (and sealing via `close`/`abandon`) clears it. Input can be fed in arbitrary-sized chunks and output is
   # written into caller-provided buffers (or an `IO`) under a bounded cap:
   # a call never produces more output than the supplied buffer holds, and
   # it reports how much input it consumed and output it produced.
@@ -451,6 +457,16 @@ module Zstd
       @pending_output.size - @pending_output_pos
     end
 
+    # Bytes of LZ77 match history currently retained for the current
+    # frame. Never exceeds the declared `window_size`: after each block
+    # the history is trimmed to the most recent `window_size` bytes, so
+    # matches may reach back across `feed` calls and block boundaries
+    # but never further than the window advertised in the frame header.
+    # Zero at the start of a frame and after `reset`/`abandon`/`close`.
+    def history_size : Int32
+      @history.size
+    end
+
     # Repeat-offset history (three slots) maintained across blocks of
     # the current frame, following the decoder's update rules. This
     # encoder emits explicit offsets rather than repeat-offset codes,
@@ -823,6 +839,7 @@ module Zstd
 
     private def seal_closed : Nil
       @pending_input = IO::Memory.new
+      @history = Bytes.empty
       @closed = true
       @finished = true
       nil

@@ -1254,3 +1254,217 @@ describe "zstd streaming encoder output cap and resume cursor" do
     assert_equal data[0, 5000], zstd_cli_decompress(one_byte), "CLI decodes 1 byte capped frame"
   end
 end
+
+describe "zstd streaming encoder lz77 history across boundaries" do
+  # Deterministic incompressible pattern of `size` bytes from `seed`
+  # (the shared helper is `random_bytes`, already seed-deterministic).
+  # Joining parts keeps repeated-pattern fixtures explicit.
+  it "finds a match for a pattern separated by a feed boundary" do
+    pattern = random_bytes(4096, 444_u64)
+    filler = random_bytes(4096, 555_u64)
+    joined = IO::Memory.new
+    joined.write(pattern)
+    joined.write(filler)
+    joined.write(pattern)
+    data = joined.to_slice.dup
+
+    # Small feed chunks, and a flush right before the repeat: the
+    # repeat lands in a later block whose only way to compress is
+    # history retained across the feed/flush boundary.
+    frame_bytes = streaming_compress(data, input_chunk: 1024, flush_at: [8192])
+    assert_equal data, Zstd.decompress(frame_bytes), "feed-boundary roundtrip"
+    assert_equal data, streaming_decode_complete(frame_bytes, 1024, 1024), "feed-boundary streaming roundtrip"
+
+    # Baseline: identical layout with an unrelated second pattern has
+    # nothing to match, so it must be at least ~3 KiB larger. 4096
+    # bytes of incompressible repeats compress to a handful of
+    # sequences when the finder reaches back across the boundary.
+    baseline_io = IO::Memory.new
+    baseline_io.write(pattern)
+    baseline_io.write(filler)
+    baseline_io.write(random_bytes(4096, 666_u64))
+    baseline = streaming_compress(baseline_io.to_slice.dup, input_chunk: 1024, flush_at: [8192])
+    assert baseline.size - frame_bytes.size >= 3072,
+      "repeat across feed/flush boundary is matched (compressed=#{frame_bytes.size} baseline=#{baseline.size})"
+  end
+
+  it "finds a match for a pattern separated by a 128 KiB block boundary" do
+    pattern = random_bytes(16_384, 111_u64)
+    filler = random_bytes(120_000, 222_u64)
+    joined = IO::Memory.new
+    joined.write(pattern)
+    joined.write(filler)
+    joined.write(pattern)
+    data = joined.to_slice.dup
+
+    # 16 KiB pattern + 120 KiB filler puts the repeat start past the
+    # first 128 KiB block; the second block (and the final partial
+    # block) can only exploit it via retained history. The match
+    # distance (~136 KiB) is well inside the default 8 MiB window.
+    frame_bytes = streaming_compress(data, input_chunk: 4096)
+    assert_equal data, Zstd.decompress(frame_bytes), "block-boundary roundtrip"
+    assert block_headers(frame_bytes).size >= 2, "multiple blocks emitted"
+
+    baseline_io = IO::Memory.new
+    baseline_io.write(pattern)
+    baseline_io.write(filler)
+    baseline_io.write(random_bytes(16_384, 333_u64))
+    baseline = streaming_compress(baseline_io.to_slice.dup, input_chunk: 4096)
+    assert baseline.size - frame_bytes.size >= 12_288,
+      "repeat across block boundary is matched (compressed=#{frame_bytes.size} baseline=#{baseline.size})"
+  end
+
+  it "does not match a pattern separated by more than one window" do
+    pattern = random_bytes(8192, 777_u64)
+    filler = random_bytes(100_000, 888_u64)
+    joined = IO::Memory.new
+    joined.write(pattern)
+    joined.write(filler)
+    joined.write(pattern)
+    data = joined.to_slice.dup
+
+    # Declared window is 64 KiB; the repeat starts 108 KiB after the
+    # original, so no offset reaching it is legal. The frame must
+    # still roundtrip (the decoder would reject an over-window
+    # offset) and gain nothing from the repeat.
+    frame_bytes = streaming_compress(data, input_chunk: 4096, window_size: 65_536_u64)
+    assert_equal 65_536_u64, Zstd.frame_info(frame_bytes).window_size, "declared 64 KiB window"
+    assert_equal data, Zstd.decompress(frame_bytes), "over-window roundtrip"
+    assert_equal data, streaming_decode_complete(frame_bytes, 4096, 1024), "over-window streaming roundtrip"
+
+    baseline_io = IO::Memory.new
+    baseline_io.write(pattern)
+    baseline_io.write(filler)
+    baseline_io.write(random_bytes(8192, 999_u64))
+    baseline = streaming_compress(baseline_io.to_slice.dup, input_chunk: 4096, window_size: 65_536_u64)
+    assert baseline.size - frame_bytes.size < 1024,
+      "repeat beyond window is not matched (compressed=#{frame_bytes.size} baseline=#{baseline.size})"
+  end
+
+  it "matches a pattern at exactly one window distance" do
+    pattern = random_bytes(8192, 777_u64)
+    filler = random_bytes(57_344, 1212_u64)
+    joined = IO::Memory.new
+    joined.write(pattern)
+    joined.write(filler)
+    joined.write(pattern)
+    data = joined.to_slice.dup
+
+    # Repeat starts exactly window_size (64 KiB) after the original
+    # pattern start: offset == window is legal and must be found.
+    frame_bytes = streaming_compress(data, input_chunk: 4096, window_size: 65_536_u64)
+    assert_equal data, Zstd.decompress(frame_bytes), "exact-window roundtrip"
+
+    baseline_io = IO::Memory.new
+    baseline_io.write(pattern)
+    baseline_io.write(filler)
+    baseline_io.write(random_bytes(8192, 1313_u64))
+    baseline = streaming_compress(baseline_io.to_slice.dup, input_chunk: 4096, window_size: 65_536_u64)
+    assert baseline.size - frame_bytes.size >= 4096,
+      "repeat at exactly window distance is matched (compressed=#{frame_bytes.size} baseline=#{baseline.size})"
+  end
+
+  it "retains long-distance repeats within the window as a ratio regression" do
+    pattern = random_bytes(16_384, 2025_u64)
+    filler = random_bytes(60_000, 2026_u64)
+    joined = IO::Memory.new
+    joined.write(pattern)
+    joined.write(filler)
+    joined.write(pattern)
+    data = joined.to_slice.dup
+    assert_equal 16_384 + 60_000 + 16_384, data.size, "regression fixture size"
+
+    # ~200 KiB-scale fixture (92 KiB data): storing both copies of
+    # the incompressible 16 KiB pattern costs ~32 KiB; retaining the
+    # first copy in history makes the second copy nearly free.
+    frame_bytes = streaming_compress(data, input_chunk: 8192)
+    assert_equal data, Zstd.decompress(frame_bytes), "ratio regression roundtrip"
+    assert frame_bytes.size < data.size - 12_288,
+      "second pattern copy matched from history (compressed=#{frame_bytes.size} data=#{data.size})"
+
+    baseline_io = IO::Memory.new
+    baseline_io.write(pattern)
+    baseline_io.write(filler)
+    baseline_io.write(random_bytes(16_384, 2027_u64))
+    baseline = streaming_compress(baseline_io.to_slice.dup, input_chunk: 8192)
+    assert baseline.size - frame_bytes.size >= 12_288,
+      "history saves at least 12 KiB vs unrelated repeat (compressed=#{frame_bytes.size} baseline=#{baseline.size})"
+  end
+
+  it "keeps retained history bounded by the declared window" do
+    encoder = Zstd::StreamingEncoder.new(window_size: 65_536_u64)
+    assert_equal 0, encoder.history_size, "no history at frame start"
+    data = random_bytes(300_000, 3030_u64)
+    buffer = Bytes.new(8192)
+    offset = 0
+    while offset < data.size
+      result = encoder.feed(data[offset, Math.min(4096, data.size - offset)], buffer)
+      offset += result.input_consumed
+      assert encoder.history_size <= 65_536, "retained history <= window at offset #{offset}"
+      break if result.input_consumed == 0 && result.output_written == 0
+    end
+    assert_equal 65_536, encoder.history_size, "history saturates at exactly the window"
+    fin = encoder.finish(buffer)
+    assert fin.frame_complete? || fin.needs_more_output?, "finish started"
+  end
+
+  it "clears history on reset so the next frame matches a fresh encoder" do
+    data = compressible_pattern(20_000)
+    fresh = streaming_compress(data, input_chunk: 4096)
+
+    encoder = Zstd::StreamingEncoder.new
+    buffer = Bytes.new(8192)
+    collected = IO::Memory.new
+    encoder.feed(data, buffer)
+    encoder.flush(buffer)
+    encoder.reset
+    assert_equal 0, encoder.history_size, "history cleared by reset"
+    assert_equal({1, 4, 8}, encoder.repeat_offsets, "repeat offsets cleared by reset")
+
+    # Recompress the same data on the reset encoder: if history from
+    # the abandoned frame leaked, matches could reference bytes the
+    # new frame's decoder never saw (corruption), and the bytes
+    # would differ from a fresh encoder.
+    offset = 0
+    while offset < data.size
+      result = encoder.feed(data[offset, data.size - offset], buffer)
+      collected.write(buffer[0, result.output_written]) if result.output_written > 0
+      offset += result.input_consumed
+      flunk "no progress after reset" if result.input_consumed == 0 && result.output_written == 0
+    end
+    loop do
+      result = encoder.finish(buffer)
+      collected.write(buffer[0, result.output_written]) if result.output_written > 0
+      break if result.frame_complete?
+      flunk "finish stalled after reset" if result.output_written == 0
+    end
+    assert_equal fresh, collected.to_slice.dup, "post-reset frame identical to fresh encoder"
+    assert_equal data, Zstd.decompress(collected.to_slice.dup), "post-reset roundtrip"
+  end
+
+  it "clears history on abandon and close before reset" do
+    data = random_bytes(5000, 4040_u64)
+    buffer = Bytes.new(8192)
+
+    abandoned = Zstd::StreamingEncoder.new(window_size: 65_536_u64, checksum: false)
+    abandoned.feed(data, buffer)
+    abandoned.flush(buffer)
+    assert abandoned.history_size > 0, "history retained mid-frame"
+    abandoned.abandon
+    assert_equal 0, abandoned.history_size, "abandon clears history"
+    abandoned.reset
+    assert_equal 0, abandoned.history_size, "history still empty after reset following abandon"
+
+    closed = Zstd::StreamingEncoder.new(window_size: 65_536_u64, checksum: false)
+    closed.feed(data, buffer)
+    result = closed.close(buffer)
+    loop do
+      break if result.closed?
+      result = closed.close(buffer)
+      flunk "close stalled" if result.output_written == 0
+    end
+    assert_equal 0, closed.history_size, "close clears history"
+    closed.reset
+    assert_equal 0, closed.history_size, "history still empty after reset following close"
+  end
+end

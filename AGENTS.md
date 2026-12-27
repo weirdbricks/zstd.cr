@@ -68,12 +68,30 @@ Hard constraints:
   `window_log:` (1 KiB..8 MiB, rounded up to a representable
   descriptor value, exposed as `#window_size`/`#window_descriptor`;
   match history and emitted offsets are bounded by the declared
-  window). `flush` and `close` write
+  window). Match-finder history policy: the hash chains for each block
+  are built over `_history` retained from previous blocks/`feed` calls
+  (so repeats across feed and 128 KiB block boundaries match), then
+  `_history` is trimmed to the most recent `window_size` bytes
+  (`#history_size` exposes the retained count, always `<= window_size`;
+  `find_match` also rejects offsets `> window_size`, offset == window
+  is legal). History is per frame: `reset` clears it (and repeat
+  offsets), and `close`/`abandon` clear it when sealing, so a reused
+  encoder never matches into a previous frame. `flush` and `close` write
   non-final blocks only (`Last_Block = 0`); `close` drains pending flushed
   output before sealing with `Status::Closed` (no final block/checksum),
   `abandon` discards buffered input/pending output immediately, and
   `finish` alone writes the final block + checksum. Self-contained block/FSE/
   Huffman emission duplicated from `encoder.cr`.
+- `src/zstd/streaming_decoder.cr` incremental streaming decoder
+  (`StreamingDecoder` feed/next_output/finish/end_input/close state
+  machine): resumable frame/header/block parsing, bounded sliding
+  history window, incremental xxHash64/FCS checks, `Status::{NeedsInput,
+  OutputFull, FrameComplete, OpenEnded}`, header getters (`frame_header`,
+  `frame_info`, `parser_state`), and history getters (`history_size`,
+  `buffered_history_size`, `current_window_size`, `current_frame_decoded`).
+  `finish` requires complete frames; `end_input`/`close` accept an open
+  frame ending after a flushed non-final block (`OpenEnded`) while still
+  rejecting truncated headers/blocks/bitstreams.
 - `spec/spec_helper.cr` minitest setup and helpers (`bytes_of`,
   `random_bytes`, `zstd_cli`, `zstd_cli_compress`, `zstd_cli_decompress`).
 - `spec/interop_spec.cr`, `spec/roundtrip_spec.cr`, `spec/error_spec.cr`

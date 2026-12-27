@@ -175,9 +175,17 @@ encoder.close(out) # => Closed once drained (see `result.closed?`)
 encoder.abandon
 ```
 
-The encoder keeps LZ77 history (a window spanning blocks), repeat-offset,
+The encoder keeps LZ77 history (a sliding window spanning blocks and
+`feed` calls), repeat-offset,
 checksum, and frame-header state across calls, so feeding one byte at a
-time produces byte-identical output to feeding large chunks. Frame
+time produces byte-identical output to feeding large chunks. Matches
+may reach back across 128 KiB block boundaries into earlier blocks,
+but the retained history is trimmed after each block to the most
+recent `window_size` bytes — never more than the declared window
+(memory stays bounded by the window; see `encoder.history_size`) —
+and emitted offsets never exceed that window. History is per frame:
+`reset` clears it (as do `close`/`abandon` when sealing), so matches
+never reference a previous frame. Frame
 headers use an unknown content size (non-single-segment with a window
 descriptor; FCS flag 0 and no Frame_Content_Size field). By default the
 window descriptor declares an 8 MiB (8388608-byte) window, the largest
@@ -188,6 +196,37 @@ window-descriptor value and exposed as `encoder.window_size`. Match
 emission never exceeds the declared window. IO overloads (`feed(input, io)`,
 `flush(io)`, `finish(io)`, `close(io)`) and `compress_to_io(input, output, chunk_size:)` stream
 without holding either side in memory.
+
+Streaming decompression with arbitrary input chunks and bounded output:
+
+```crystal
+decoder = Zstd::StreamingDecoder.new(verify_checksum: true)
+out = Bytes.new(4096)
+
+# Feed arbitrary compressed chunks; output fits the caller slice.
+# Each result reports input_consumed, output_produced, and status:
+#   NeedsInput (drain pending, feed more), OutputFull (call
+#   next_output(out) or feed(Bytes.empty, out)), FrameComplete.
+result = decoder.feed(chunk, out)
+result.output_produced # => bytes written into `out`
+result.status         # => Zstd::StreamingDecoder::Status
+
+# End of input:
+decoder.finish(out)    # strict: complete frames only; raises
+                       # CorruptionError on unterminated/truncated input
+decoder.end_input(out) # or close(out): accepts an open frame that ended
+                       # after a flushed non-final block (Status::OpenEnded),
+                       # matching StreamingEncoder#close/flush output; still
+                       # rejects truncated headers/blocks/bitstreams.
+decoder.reset          # reuse for a new stream
+```
+
+Headers, block payloads, and output are handled incrementally
+(byte-at-a-time input and tiny output buffers work), history is
+bounded by the frame window (`decoder.history_size`,
+`decoder.current_window_size`, `decoder.current_frame_decoded`),
+and checksums/FCS limits are tracked per frame. `frame_header` /
+`frame_info` expose the in-progress frame's parsed header fields.
 
 Errors derive from `Zstd::Error`:
 

@@ -35,6 +35,8 @@ module Zstd
   # drain more output. `Status::NeedsInput` means all produced output was
   # drained and more compressed bytes are required. `Status::FrameComplete`
   # means a standard frame just completed cleanly at a frame boundary.
+  # `Status::OpenEnded` is returned only by `end_input`/`close` when an
+  # unterminated frame ends at a flushed block boundary.
   # Malformed input raises `CorruptionError`, `UnsupportedError`, or
   # `LimitError` instead of returning a status.
   #
@@ -102,8 +104,14 @@ module Zstd
   # declared window.
   #
   # For ergonomic one-shot streaming of a chunk, see `decompress_chunk`.
+  #
+  # Some streaming senders (e.g. openrsync's encoder) never end a frame:
+  # they flush blocks with `Last_Block = 0` and simply stop. `finish`
+  # still rejects such an open stream as truncated, but `end_input` /
+  # `close` accept it when input ends exactly at a flushed block
+  # boundary -- see `end_input` for the accepted/rejected states.
   class StreamingDecoder
-    # Outcome of a `feed`/`next_output`/`finish` call.
+    # Outcome of a `feed`/`next_output`/`finish`/`end_input` call.
     enum Status
       # All produced output was drained; more compressed input is needed.
       NeedsInput
@@ -113,6 +121,12 @@ module Zstd
       # A standard frame completed and the decoder sits at a clean frame
       # boundary with no pending output.
       FrameComplete
+      # `end_input` accepted an open (unterminated) frame at a flushed
+      # block boundary (`Last_Block = 0`): all complete blocks were
+      # decoded, but no final block, content checksum, or complete
+      # frame content size was present (or required). Only returned by
+      # `end_input`/`close`, never by `feed`/`next_output`/`finish`.
+      OpenEnded
     end
 
     # Result of a streaming call: input consumed from the caller's slice,
@@ -139,6 +153,12 @@ module Zstd
       # True when `status` is `FrameComplete`.
       def frame_complete? : Bool
         @status.frame_complete?
+      end
+
+      # True when `status` is `OpenEnded`: `end_input` accepted the
+      # stream at a flushed block boundary with no final block.
+      def open_ended? : Bool
+        @status.open_ended?
       end
     end
 
@@ -215,6 +235,15 @@ module Zstd
                1, 1, 1, 1, 2, 2, 3, 3,
                4, 4, 5, 7, 8, 9, 10, 11,
                12, 13, 14, 15, 16]
+
+    # How a `drive` call treats end-of-buffered-input: keep streaming,
+    # strict `finish` (complete frames only), or open `end_input`
+    # (complete frames or a flushed block boundary).
+    private enum Mode
+      Continue
+      Strict
+      Open
+    end
 
     # Internal parser states of the resumable frame/block machine.
     private enum State
@@ -457,6 +486,8 @@ module Zstd
     @total_before_frame : UInt64
     @frames_completed : Int32
     @finished : Bool
+    @open_ended : Bool
+    @last_block_non_final : Bool
 
     # Creates a streaming decoder.
     #
@@ -488,12 +519,26 @@ module Zstd
       @total_before_frame = 0_u64
       @frames_completed = 0
       @finished = false
+      @open_ended = false
+      @last_block_non_final = false
       reset_state
     end
 
-    # True after `finish` succeeded at a clean frame boundary.
+    # True after `finish` succeeded at a clean frame boundary, or after
+    # `end_input`/`close` accepted the stream (at a complete frame
+    # boundary or as an open stream ended at a flushed block
+    # boundary). Distinguish the two with `open_ended?` / the returned
+    # `Result#status`. `reset` clears it for reuse.
     def finished? : Bool
       @finished
+    end
+
+    # True when `end_input`/`close` terminated this stream as open
+    # (unterminated): the last decoded block had `Last_Block = 0` and
+    # no final block, checksum, or complete frame followed. False
+    # while streaming, after a normal `finish`, and after `reset`.
+    def open_ended? : Bool
+      @open_ended
     end
 
     # Decoded bytes produced but not yet delivered to a caller buffer.
@@ -634,14 +679,14 @@ module Zstd
     # over-limit input, and `Error` if called after `finish`.
     def feed(input : Bytes, output : Bytes) : Result
       ensure_open
-      drive(input, output, false)
+      drive(input, output, Mode::Continue)
     end
 
     # Delivers pending output without new input. Equivalent to
     # `feed(Bytes.empty, output)`.
     def next_output(output : Bytes) : Result
       ensure_open
-      drive(Bytes.empty, output, false)
+      drive(Bytes.empty, output, Mode::Continue)
     end
 
     # Signals end-of-stream: drains pending output into `output` and, once
@@ -650,9 +695,82 @@ module Zstd
     # `FrameComplete` result. Raises `CorruptionError` when the stream
     # ends mid-frame (truncated input) or when no frame was ever fed.
     # Repeat with a fresh buffer while the status is `OutputFull`.
+    #
+    # This is the strict complete-frame validation: an open frame whose
+    # last block has `Last_Block = 0` is still `CorruptionError` here.
+    # Callers that must accept such flushed-but-unfinalized streams
+    # (e.g. openrsync's encoder, which never sends `ZSTD_e_end`) should
+    # use `end_input` instead.
     def finish(output : Bytes) : Result
-      return Result.new(0, 0, Status::FrameComplete) if @finished
-      drive(Bytes.empty, output, true)
+      if @finished
+        status = @open_ended ? Status::OpenEnded : Status::FrameComplete
+        return Result.new(0, 0, status)
+      end
+      drive(Bytes.empty, output, Mode::Strict)
+    end
+
+    # Signals end-of-input for a possibly *open* (unterminated) stream:
+    # drains pending output into `output`, then accepts end-of-input
+    # when the decoder sits exactly at a flushed block boundary of an
+    # otherwise-valid frame, and returns `Status::OpenEnded`. Repeat
+    # with a fresh buffer while the status is `OutputFull` (the open
+    # end is only accepted once no decoded output remains pending).
+    #
+    # Accepted at end-of-input (decoder marks `finished?` true;
+    # `open_ended?` distinguishes the open case):
+    #
+    # * a clean frame boundary after at least one complete frame
+    #   (`Status::FrameComplete`, `open_ended?` false) -- exactly the
+    #   `finish` case, including checksum/FCS validation of the
+    #   completed frame, which happens when its final block arrives;
+    # * the `BlockHeader` state with no buffered bytes inside a frame
+    #   whose last completed block had `Last_Block = 0`
+    #   (`Status::OpenEnded`, `open_ended?` true): every complete
+    #   block fed so far has been decoded and its output drained.
+    #   This includes a header-only open frame (no block at all) and a
+    #   frame whose content begins with an empty non-final block.
+    #
+    # Rejected with `CorruptionError` at end-of-input:
+    #
+    # * no input was ever fed (an empty stream is not an open frame);
+    # * partial frame magic, frame header, or skippable frame;
+    # * a partial block header (1-2 buffered bytes);
+    # * a block payload shorter than its block header declares
+    #   (including a payload whose compressed bitstream is internally
+    #   truncated -- such a block is only decoded once all of its
+    #   declared payload bytes have arrived, and the per-block decoder
+    #   raises `CorruptionError` for malformed/incomplete bitstreams);
+    # * a partial content checksum after a final block.
+    #
+    # Checksum and frame content size (FCS) on an open end: no final
+    # block was sent, so no checksum is required even when the frame
+    # header's checksum flag is set, and a declared FCS is *not*
+    # enforced against the bytes decoded so far (an open frame is a
+    # prefix of a frame still in progress; a truncated stream would
+    # have the same shape). FCS/*max_size* bounds are still enforced
+    # incrementally while blocks decode (decoding *more* than the
+    # declared FCS is `CorruptionError` as soon as it happens). When a
+    # final block *is* present the frame completed normally and both
+    # checksum (if flagged and `verify_checksum`) and FCS are validated
+    # exactly as with `finish`.
+    #
+    # After successful return `feed`/`next_output` raise `Error` until
+    # `reset`; `reset` clears `finished?`/`open_ended?` for reuse.
+    # Calling `end_input` again once finished returns the same status
+    # (`FrameComplete` or `OpenEnded`) with zero counts.
+    def end_input(output : Bytes) : Result
+      if @finished
+        status = @open_ended ? Status::OpenEnded : Status::FrameComplete
+        return Result.new(0, 0, status)
+      end
+      drive(Bytes.empty, output, Mode::Open)
+    end
+
+    # Alias for `end_input`, mirroring `StreamingEncoder#close`: ends
+    # input at a flushed block boundary for open streams, or at a clean
+    # frame boundary for complete ones. See `end_input`.
+    def close(output : Bytes) : Result
+      end_input(output)
     end
 
     # Ergonomic helper: feeds `input` (which may be a single compressed
@@ -711,6 +829,8 @@ module Zstd
       @total_before_frame = 0_u64
       @frames_completed = 0
       @finished = false
+      @open_ended = false
+      @last_block_non_final = false
       nil
     end
 
@@ -765,7 +885,7 @@ module Zstd
     end
 
     private def drive(input : Bytes, output : Bytes,
-                      finalizing : Bool) : Result
+                      mode : Mode) : Result
       input_copied = 0
       output_written = 0
       completed_frame = false
@@ -779,8 +899,8 @@ module Zstd
         end
         step = attempt_step
         if step.need_input?
-          if finalizing
-            finish_at_boundary_or_raise
+          unless mode.continue?
+            finish_at_boundary_or_raise(mode)
             completed_frame = true
             break
           end
@@ -798,7 +918,7 @@ module Zstd
 
     private def result_status(completed_frame : Bool) : Status
       if @finished
-        Status::FrameComplete
+        @open_ended ? Status::OpenEnded : Status::FrameComplete
       elsif !pending_empty?
         Status::OutputFull
       elsif completed_frame && @state.frame_magic? &&
@@ -809,25 +929,71 @@ module Zstd
       end
     end
 
-    private def finish_at_boundary_or_raise : Nil
-      at_boundary = @state.frame_magic? && buffered_input_size == 0
-      unless at_boundary
-        raise CorruptionError.new(truncated_message)
+    # Accepts end-of-input at a boundary appropriate for `mode`:
+    # strict `finish` needs a clean frame boundary; open `end_input`
+    # additionally accepts the `BlockHeader` state with no buffered
+    # bytes when the last completed block was non-final (a flushed
+    # block boundary) or no block has arrived yet in a parsed frame.
+    # Anything else is truncation. Raises `CorruptionError`.
+    private def finish_at_boundary_or_raise(mode : Mode) : Nil
+      at_frame_boundary = @state.frame_magic? && buffered_input_size == 0
+      at_open_boundary = at_open_flush_boundary?(mode)
+      unless at_frame_boundary || at_open_boundary
+        raise CorruptionError.new(truncated_message(mode))
       end
-      if @frames_completed == 0
-        raise CorruptionError.new("empty zstd input")
+      raise CorruptionError.new("empty zstd input") if empty_stream?(at_open_boundary)
+      if at_open_boundary
+        finish_open_frame
+      else
+        @finished = true
+        @open_ended = false
       end
-      @finished = true
       nil
     end
 
-    private def truncated_message : String
+    private def at_open_flush_boundary?(mode : Mode) : Bool
+      mode.open? && @state.block_header? &&
+        buffered_input_size == 0 && !@frame.nil? &&
+        @last_block_non_final
+    end
+
+    private def empty_stream?(at_open_boundary : Bool) : Bool
+      @frames_completed == 0 && !at_open_boundary &&
+        @total_produced == 0 && @frame.nil?
+    end
+
+    # Terminates an accepted open (unterminated) frame: releases the
+    # frame state -- deliberately without FCS validation and without
+    # requiring a checksum, since no final block was sent (see
+    # `end_input`) -- counts it as produced (not as a completed frame),
+    # and marks the decoder finished/open-ended.
+    private def finish_open_frame : Nil
+      if frame = @frame
+        @total_before_frame += frame.frame_decoded
+        frame.discard_history
+      end
+      @frame = nil
+      @frame_header = nil
+      @current_block_ready = false
+      @finished = true
+      @open_ended = true
+      nil
+    end
+
+    private def truncated_message(mode : Mode = Mode::Strict) : String
       case @state
       when State::FrameMagic  then "truncated zstd frame magic"
       when State::FrameHeader then "truncated zstd frame header"
       when State::SkippableSize, State::SkippablePayload
         "truncated skippable frame"
-      when State::BlockHeader  then "truncated zstd block header"
+      when State::BlockHeader
+        if mode.open? && buffered_input_size > 0
+          "truncated zstd block header"
+        elsif mode.open?
+          "truncated zstd frame: no complete block before end of input"
+        else
+          "truncated zstd block header"
+        end
       when State::BlockPayload then "truncated zstd block"
       else                          "truncated zstd content checksum"
       end
@@ -983,6 +1149,7 @@ module Zstd
       @total_produced += @pending.size.to_u64
       @current_block_ready = false
       if @block_last
+        @last_block_non_final = false
         @state = if @frame_header.try(&.content_checksum?) == true
                    State::Checksum
                  else
@@ -993,6 +1160,7 @@ module Zstd
           return Step::FrameCompleted
         end
       else
+        @last_block_non_final = true
         @state = State::BlockHeader
       end
       Step::Progress
@@ -1033,6 +1201,7 @@ module Zstd
       @frame = nil
       @frame_header = nil
       @current_block_ready = false
+      @last_block_non_final = false
       @state = State::FrameMagic
       nil
     end
@@ -1067,6 +1236,9 @@ module Zstd
       @frame = FrameState.new(block_max, budget, fcs, window_size,
         checksum_state)
       @frame_header = header
+      # A freshly parsed frame with no block yet also ended at its
+      # header's flushed boundary admits an open end (see `end_input`).
+      @last_block_non_final = true
       nil
     end
 

@@ -572,6 +572,120 @@ module StreamingDecoderSpecHelpers
     end
     nil
   end
+
+  # Encodes `parts` through a fresh StreamingEncoder, flushing after
+  # every part except implicitly closing (non-final flush) at the end
+  # when `close` is true. `close: false` stops after the last flush,
+  # i.e. flush-only output. Either way no final block or checksum is
+  # emitted, so the result is an open (unterminated) frame.
+  def sd_encoder_collect(encoder : Zstd::StreamingEncoder,
+                         collected : IO::Memory, out_buffer : Bytes,
+                         result : Zstd::StreamingEncoder::Result) : Nil
+    if result.output_written > 0
+      collected.write(out_buffer[0, result.output_written])
+    end
+    nil
+  end
+
+  def sd_encoder_open_frame(parts : Array(Bytes), checksum : Bool = true,
+                            close : Bool = true) : Bytes
+    encoder = Zstd::StreamingEncoder.new(checksum: checksum)
+    collected = IO::Memory.new
+    out_buffer = Bytes.new(4096)
+    parts.each do |part|
+      offset = 0
+      while offset < part.size
+        result = encoder.feed(part[offset, part.size - offset], out_buffer)
+        sd_encoder_collect(encoder, collected, out_buffer, result)
+        if result.input_consumed == 0 && result.output_written == 0
+          flunk "encoder made no progress feeding"
+        end
+        offset += result.input_consumed
+      end
+      loop do
+        result = encoder.flush(out_buffer)
+        sd_encoder_collect(encoder, collected, out_buffer, result)
+        break unless result.needs_more_output?
+        flunk "encoder made no progress flushing" if result.output_written == 0
+      end
+    end
+    if close
+      loop do
+        result = encoder.close(out_buffer)
+        sd_encoder_collect(encoder, collected, out_buffer, result)
+        break if result.closed? || result.frame_complete?
+        flunk "encoder made no progress closing" if result.output_written == 0
+      end
+    end
+    collected.to_slice.dup
+  end
+
+  # Drains `decoder` through `end_input` (or `close` when `use_close`)
+  # in small buffers until finished, returning the drained bytes.
+  def sd_end_input_collect(decoder : Zstd::StreamingDecoder,
+                           output_size : Int32 = 64,
+                           use_close : Bool = false) : Bytes
+    collected = IO::Memory.new
+    loop do
+      buffer = Bytes.new(output_size)
+      result = if decoder.finished?
+                 decoder.finish(buffer)
+               elsif use_close
+                 decoder.close(buffer)
+               else
+                 decoder.end_input(buffer)
+               end
+      if result.output_produced > 0
+        collected.write(buffer[0, result.output_produced])
+      end
+      break if decoder.finished?
+      if result.needs_input? && result.output_produced == 0 &&
+         decoder.pending_output_size == 0
+        flunk "streaming decoder made no progress ending input"
+      end
+    end
+    collected.to_slice.dup
+  end
+
+  # Feeds all of `compressed`, then ends input via `end_input`,
+  # collecting everything decoded. Returns `{bytes, final_status}`.
+  def sd_decode_open(compressed : Bytes, input_chunk : Int32 = 4096,
+                     output_size : Int32 = 64) : {Bytes, Zstd::StreamingDecoder::Status}
+    decoder = Zstd::StreamingDecoder.new
+    collected = IO::Memory.new
+    collected.write(sd_collect(decoder, compressed, output_size))
+    final_status = Zstd::StreamingDecoder::Status::NeedsInput
+    loop do
+      buffer = Bytes.new(output_size)
+      result = decoder.end_input(buffer)
+      final_status = result.status
+      if result.output_produced > 0
+        collected.write(buffer[0, result.output_produced])
+      end
+      break if decoder.finished?
+      if result.needs_input? && result.output_produced == 0 &&
+         decoder.pending_output_size == 0
+        flunk "streaming decoder made no progress at open end"
+      end
+    end
+    {collected.to_slice.dup, final_status}
+  end
+
+  # `sd_hand_frame` variant ended mid-frame: same single raw/RLE block
+  # but with `Last_Block = 0` and no trailing checksum bytes, i.e. an
+  # open frame ending exactly after one flushed block.
+  def sd_hand_open_frame(payload : Bytes, descriptor : UInt8,
+                         content_size : UInt64? = nil,
+                         rle : Bool = false) : Bytes
+    frame = sd_hand_frame(payload, descriptor,
+      content_size: content_size, rle: rle).dup
+    header_size = Zstd.frame_info(frame).header_size
+    frame[header_size] = frame[header_size] & 0xFE_u8
+    if (descriptor & 0x04_u8) != 0
+      frame = frame[0, frame.size - 4]
+    end
+    frame
+  end
 end
 
 class Minitest::Spec
@@ -2227,5 +2341,329 @@ describe "zstd streaming decoder bounded sliding history" do
     assert_raises(Zstd::CorruptionError) do
       streaming_decode(over, input_chunk: 8192, output_size: 1024)
     end
+  end
+end
+
+describe "zstd streaming decoder open stream end" do
+  it "accepts two flushed encoder blocks with no final block via end_input" do
+    first = ("flush boundary open stream first part " * 40).to_slice.dup
+    second = ("second flushed part with matches " * 40).to_slice.dup
+    expected = first + second
+    open_frame = sd_encoder_open_frame([first, second])
+    # Sanity: the encoder really left the frame unterminated, and the
+    # strict finish still rejects it.
+    decoder = Zstd::StreamingDecoder.new
+    collected = IO::Memory.new
+    collected.write(sd_collect(decoder, open_frame, 128))
+    assert_raises(Zstd::CorruptionError) { decoder.finish(Bytes.new(64)) }
+    refute decoder.finished?, "rejected strict finish must not mark finished"
+    refute decoder.open_ended?, "rejected strict finish must not mark open-ended"
+    # The open-end API accepts the very same flushed stream.
+    collected.write(sd_end_input_collect(decoder, 128))
+    assert_equal expected, collected.to_slice, "two flushed blocks"
+    assert decoder.finished?, "open end must mark finished"
+    assert decoder.open_ended?, "open end at flush boundary must be open-ended"
+  end
+
+  it "accepts flush-only encoder output with no close call" do
+    first = ("flush only first chunk " * 50).to_slice.dup
+    second = ("flush only second chunk " * 50).to_slice.dup
+    open_frame = sd_encoder_open_frame([first, second], close: false)
+    bytes, status = sd_decode_open(open_frame, input_chunk: 7, output_size: 17)
+    assert_equal first + second, bytes, "flush-only output"
+    assert_equal Zstd::StreamingDecoder::Status::OpenEnded, status,
+      "flush-only status"
+  end
+
+  it "accepts header-only and empty-block open frames at end_input" do
+    # Header only: magic + descriptor + window descriptor, no blocks.
+    header_only = Zstd.compress(Bytes.empty)[0, 6]
+    decoder = Zstd::StreamingDecoder.new
+    decoder.feed(header_only, Bytes.new(16))
+    assert_equal Zstd::StreamingDecoder::ParserState::BlockHeader,
+      decoder.parser_state, "header-only parser state"
+    result = decoder.end_input(Bytes.new(16))
+    assert result.open_ended?, "header-only open end"
+    assert decoder.finished?, "header-only finished"
+    assert decoder.open_ended?, "header-only open-ended"
+    # One empty non-final raw block (from an open hand-built frame).
+    empty_block = sd_hand_open_frame(Bytes.empty, 0x00_u8)
+    bytes, status = sd_decode_open(empty_block)
+    assert_equal Bytes.empty, bytes, "empty non-final block output"
+    assert_equal Zstd::StreamingDecoder::Status::OpenEnded, status,
+      "empty non-final block status"
+  end
+
+  it "rejects end mid-frame-header with end_input" do
+    compressed = Zstd.compress(bytes_of("header truncation payload"))
+    header_size = Zstd.frame_info(compressed).header_size
+    decoder = Zstd::StreamingDecoder.new
+    # All but the last frame-header byte.
+    decoder.feed(compressed[0, header_size - 1], Bytes.new(16))
+    assert_raises(Zstd::CorruptionError) { decoder.end_input(Bytes.new(16)) }
+    refute decoder.finished?, "mid-header rejection must not finish"
+  end
+
+  it "rejects end with partial block header bytes with end_input" do
+    open_frame = sd_encoder_open_frame([("partial block header payload " * 20).to_slice.dup])
+    first_payload = 3 + Math.min(open_frame.size - 3, 10)
+    _ = first_payload
+    # Cut the open frame inside its first block header (1-2 bytes).
+    header_size = Zstd.frame_info(open_frame).header_size
+    decoder = Zstd::StreamingDecoder.new
+    decoder.feed(open_frame[0, header_size + 2], Bytes.new(16))
+    assert_equal Zstd::StreamingDecoder::ParserState::BlockHeader,
+      decoder.parser_state, "partial block header state"
+    assert_raises(Zstd::CorruptionError) { decoder.end_input(Bytes.new(16)) }
+    # Also after a complete flushed block, 1 stray header byte rejects.
+    decoder2 = Zstd::StreamingDecoder.new
+    sd_collect(decoder2, open_frame, 64)
+    decoder2.feed(Bytes.new(1) { |i| (0x10 + i).to_u8 }, Bytes.new(16))
+    assert_raises(Zstd::CorruptionError) { decoder2.end_input(Bytes.new(16)) }
+  end
+
+  it "rejects end mid-block payload with end_input" do
+    payload = ("mid block payload truncation " * 100).to_slice.dup
+    open_frame = sd_encoder_open_frame([payload])
+    header_size = Zstd.frame_info(open_frame).header_size
+    cut = header_size + 3 + 2
+    decoder = Zstd::StreamingDecoder.new
+    assert cut < open_frame.size, "cut must land inside the block payload"
+    decoder.feed(open_frame[0, cut], Bytes.new(64))
+    assert_equal Zstd::StreamingDecoder::ParserState::BlockPayload,
+      decoder.parser_state, "mid-block parser state"
+    assert_raises(Zstd::CorruptionError) { decoder.end_input(Bytes.new(64)) }
+    # Strict finish rejects the same truncation too.
+    assert_raises(Zstd::CorruptionError) { decoder.finish(Bytes.new(64)) }
+  end
+
+  it "rejects a complete non-final block whose bitstream is malformed" do
+    data = ("malformed flushed compressed block payload " * 120).to_slice.dup
+    open_frame = sd_encoder_open_frame([data], close: false)
+    bounds = sd_compressed_section_bounds(open_frame, 0)
+    # Zeroing the tail of the compressed payload (inside the backward
+    # sequence bitstream) keeps the block size/flags intact, so the
+    # failure is an incomplete/malformed bitstream inside a block
+    # whose header claims a complete payload -- corruption, not a
+    # flushed boundary.
+    if bounds[:block_end] - 1 > bounds[:seq_tables_end]
+      corrupted = open_frame.dup
+      tail = bounds[:block_end] - 1
+      corrupted[tail] = 0_u8
+      if corrupted[tail - 1] != 0_u8
+        corrupted[tail - 1] = 0_u8
+      end
+      assert_raises(Zstd::CorruptionError) do
+        sd_decode_open(corrupted, output_size: 128)
+      end
+    else
+      skip "encoder emitted a block too small to corrupt its bitstream tail"
+    end
+  end
+
+  it "still rejects a truncated compressed payload presented as complete" do
+    # Block header declares N payload bytes but the bitstream inside
+    # is cut short: shrink the payload in the block header and keep
+    # only that many bytes, so exactly the declared (but internally
+    # truncated) payload arrives.
+    payload = ("declared complete but internally cut " * 100).to_slice.dup
+    open_frame = sd_encoder_open_frame([payload], close: false)
+    header_size = Zstd.frame_info(open_frame).header_size
+    value = Zstd.read_u24_le(open_frame, header_size)
+    block_size = (value >> 3).to_i32
+    assert block_size > 16, "fixture needs a multi-byte compressed block"
+    truncated_size = block_size - 8
+    truncated_header = (value & 0x7_u32) | (truncated_size.to_u32 << 3)
+    broken = IO::Memory.new
+    broken.write(open_frame[0, header_size])
+    broken.write(sd_le_bytes(truncated_header, 3))
+    broken.write(open_frame[header_size + 3, truncated_size])
+    assert_raises(Zstd::CorruptionError) do
+      sd_decode_open(broken.to_slice, output_size: 128)
+    end
+  end
+
+  it "validates checksum and FCS after a complete final block via end_input" do
+    data = ("final block validation payload " * 100).to_slice.dup
+    compressed = Zstd.compress(data)
+    # Corrupt the content checksum: end_input must not wave it through.
+    corrupted = compressed.dup
+    last = corrupted.size - 1
+    corrupted[last] = (corrupted[last] ^ 0xFF_u8)
+    decoder = Zstd::StreamingDecoder.new
+    assert_raises(Zstd::CorruptionError) do
+      sd_collect(decoder, corrupted, 128)
+      sd_end_input_collect(decoder, 128)
+    end
+    # Clean complete frame: end_input reports FrameComplete, not open.
+    bytes, status = sd_decode_open(compressed, output_size: 128)
+    assert_equal data, bytes, "complete final block via end_input"
+    assert_equal Zstd::StreamingDecoder::Status::FrameComplete, status,
+      "complete final block status"
+    # Partial checksum after a final block is still truncation.
+    partial = Zstd.compress(data)
+    decoder2 = Zstd::StreamingDecoder.new
+    sd_collect(decoder2, partial[0, partial.size - 2], 128)
+    assert_raises(Zstd::CorruptionError) { decoder2.end_input(Bytes.new(64)) }
+    assert_raises(Zstd::CorruptionError) { decoder2.finish(Bytes.new(64)) }
+  end
+
+  it "accepts open end when checksum flag set but no final block sent" do
+    first = ("checksum flagged open first " * 60).to_slice.dup
+    second = ("checksum flagged open second " * 60).to_slice.dup
+    open_frame = sd_encoder_open_frame([first, second], checksum: true)
+    info = Zstd.frame_info(open_frame)
+    assert info.content_checksum?, "fixture must set the checksum flag"
+    bytes, status = sd_decode_open(open_frame, output_size: 128)
+    assert_equal first + second, bytes, "checksum-flagged open frame"
+    assert_equal Zstd::StreamingDecoder::Status::OpenEnded, status,
+      "checksum-flagged open status"
+    # Hand-built variant: checksum flag, non-final raw block, and
+    # deliberately no checksum bytes.
+    hand = sd_hand_open_frame(bytes_of("hand checksum flagged open"), 0x04_u8)
+    bytes2, status2 = sd_decode_open(hand)
+    assert_equal bytes_of("hand checksum flagged open"), bytes2,
+      "hand-built checksum-flagged open frame"
+    assert_equal Zstd::StreamingDecoder::Status::OpenEnded, status2,
+      "hand-built open status"
+  end
+
+  it "does not enforce declared FCS on open end but enforces it on final block" do
+    payload = bytes_of("declared larger than flushed payload here")
+    # FCS declares more than the flushed payload: open end accepts the
+    # prefix (documented behavior), strict finish rejects it.
+    open_frame = sd_hand_open_frame(payload, 0x80_u8,
+      content_size: (payload.size + 100).to_u64)
+    bytes, status = sd_decode_open(open_frame)
+    assert_equal payload, bytes, "open end with larger declared FCS"
+    assert_equal Zstd::StreamingDecoder::Status::OpenEnded, status,
+      "larger declared FCS open status"
+    decoder = Zstd::StreamingDecoder.new
+    sd_collect(decoder, open_frame, 64)
+    assert_raises(Zstd::CorruptionError) { decoder.finish(Bytes.new(64)) }
+    # Declared FCS smaller than decoded data is corruption as soon as
+    # it is exceeded, even in an open frame.
+    over = sd_hand_open_frame(payload, 0x80_u8,
+      content_size: (payload.size - 1).to_u64)
+    assert_raises(Zstd::CorruptionError) { sd_decode_open(over) }
+    # A complete final block with a mismatched FCS is rejected by
+    # both finish and end_input.
+    finished = sd_hand_frame(payload, 0x80_u8,
+      content_size: (payload.size + 5).to_u64)
+    assert_raises(Zstd::CorruptionError) { sd_decode_open(finished) }
+  end
+
+  it "rejects empty input and partial magic or skippable frames at end_input" do
+    assert_raises(Zstd::CorruptionError) do
+      Zstd::StreamingDecoder.new.end_input(Bytes.new(8))
+    end
+    decoder = Zstd::StreamingDecoder.new
+    decoder.feed(Bytes.new(2) { |i| [0x28_u8, 0xB5_u8][i] }, Bytes.new(8))
+    assert_raises(Zstd::CorruptionError) { decoder.end_input(Bytes.new(8)) }
+    skip_frame = skippable_frame(bytes_of("skip me please"))
+    decoder2 = Zstd::StreamingDecoder.new
+    decoder2.feed(skip_frame[0, skip_frame.size - 3], Bytes.new(8))
+    assert_raises(Zstd::CorruptionError) { decoder2.end_input(Bytes.new(8)) }
+    # A complete skippable-only stream ends as FrameComplete.
+    bytes, status = sd_decode_open(skip_frame)
+    assert_equal Bytes.empty, bytes, "skippable-only output"
+    assert_equal Zstd::StreamingDecoder::Status::FrameComplete, status,
+      "skippable-only status"
+  end
+
+  it "drains pending output across small buffers before opening the end" do
+    payload = ("tiny drain open stream payload " * 200).to_slice.dup
+    open_frame = sd_encoder_open_frame([payload], close: false)
+    decoder = Zstd::StreamingDecoder.new
+    collected = IO::Memory.new
+    collected.write(sd_collect(decoder, open_frame, 3))
+    # Pending decoded output may remain; end_input must drain it over
+    # repeated tiny buffers and only then report OpenEnded.
+    statuses = [] of Zstd::StreamingDecoder::Status
+    loop do
+      before = decoder.pending_output_size
+      result = decoder.end_input(Bytes.new(3))
+      statuses << result.status
+      _ = before
+      break if decoder.finished?
+      flunk "end_input made no progress" if result.output_produced == 0 &&
+                                            decoder.pending_output_size == 0
+    end
+    assert statuses.all? { |status| status.output_full? || status.open_ended? },
+      "intermediate statuses must be OutputFull, got #{statuses}"
+    assert_equal Zstd::StreamingDecoder::Status::OpenEnded, statuses.last,
+      "final tiny-drain status"
+    assert decoder.open_ended?, "tiny-drain open-ended"
+    # Full byte-exact check with a collecting tiny drain on a fresh
+    # decoder (the loop above only exercised the status sequence).
+    decoder2 = Zstd::StreamingDecoder.new
+    collected2 = IO::Memory.new
+    collected2.write(sd_collect(decoder2, open_frame, 3))
+    collected2.write(sd_end_input_collect(decoder2, 3))
+    assert_equal payload, collected2.to_slice, "tiny drain bytes"
+  end
+
+  it "aliases close to end_input for open streams" do
+    first = ("close alias first part " * 50).to_slice.dup
+    second = ("close alias second part " * 50).to_slice.dup
+    open_frame = sd_encoder_open_frame([first, second])
+    decoder = Zstd::StreamingDecoder.new
+    collected = IO::Memory.new
+    collected.write(sd_collect(decoder, open_frame, 97))
+    collected.write(sd_end_input_collect(decoder, 97, use_close: true))
+    assert_equal first + second, collected.to_slice, "close alias bytes"
+    assert decoder.finished?, "close alias finished"
+    assert decoder.open_ended?, "close alias open-ended"
+    # Mid-block close is still corruption.
+    cut = Zstd.frame_info(open_frame).header_size + 5
+    decoder2 = Zstd::StreamingDecoder.new
+    decoder2.feed(open_frame[0, cut], Bytes.new(32))
+    assert_raises(Zstd::CorruptionError) { decoder2.close(Bytes.new(32)) }
+  end
+
+  it "rejects feeding after open end and supports reuse after reset" do
+    first = ("reuse after open end payload " * 40).to_slice.dup
+    open_frame = sd_encoder_open_frame([first], close: false)
+    decoder = Zstd::StreamingDecoder.new
+    collected = IO::Memory.new
+    collected.write(sd_collect(decoder, open_frame, 64))
+    collected.write(sd_end_input_collect(decoder, 64))
+    assert_equal first, collected.to_slice, "first open stream"
+    assert decoder.finished?, "finished after open end"
+    assert decoder.open_ended?, "open-ended after open end"
+    assert_raises(Zstd::Error) { decoder.feed(open_frame, Bytes.new(64)) }
+    assert_raises(Zstd::Error) { decoder.next_output(Bytes.new(64)) }
+    # Re-ending a finished open stream is a no-op status echo.
+    echo = decoder.end_input(Bytes.new(64))
+    assert echo.open_ended?, "repeated end_input echoes OpenEnded"
+    assert_equal 0, echo.output_produced, "repeated end_input produces nothing"
+    decoder.reset
+    refute decoder.finished?, "reset clears finished"
+    refute decoder.open_ended?, "reset clears open-ended"
+    assert_equal 0, decoder.frames_completed, "reset clears frame count"
+    # Reused decoder decodes a complete frame strictly.
+    data = bytes_of("second life complete frame payload")
+    assert_equal data, streaming_via(decoder, Zstd.compress(data)),
+      "reused decoder complete frame"
+    # And accepts another open stream.
+    decoder.reset
+    second = ("second open stream after reset " * 40).to_slice.dup
+    open2 = sd_encoder_open_frame([second], close: false)
+    collected2 = IO::Memory.new
+    collected2.write(sd_collect(decoder, open2, 64))
+    collected2.write(sd_end_input_collect(decoder, 64))
+    assert_equal second, collected2.to_slice,
+      "reused decoder open stream"
+  end
+
+  it "keeps strict finish rejecting open streams while end_input accepts" do
+    payload = ("strict versus open payload " * 60).to_slice.dup
+    open_frame = sd_encoder_open_frame([payload], close: false)
+    decoder = Zstd::StreamingDecoder.new
+    sd_collect(decoder, open_frame, 128)
+    assert_raises(Zstd::CorruptionError) { decoder.finish(Bytes.new(64)) }
+    result = decoder.end_input(Bytes.new(64))
+    assert result.open_ended?, "end_input after rejected finish"
+    assert decoder.finished?, "finished via end_input"
   end
 end
