@@ -191,8 +191,9 @@ Hard constraints:
   chunking, `flush` after each file, never-finalized open frames,
   arbitrary wire re-chunking, tiny-cap backpressure, native *and*
   `LibZstd` adapter forms, reset reuse between transfers. Needs no
-  CLI. Documented in README's "openrsync-compatible wire contract";
-  keep both in sync when the streaming contract changes.
+  CLI. Its open-frame contract is documented in README's "Streaming"
+  and "Ending a stream" sections; keep them in sync when the streaming
+  contract changes.
 - `spec/capabilities_spec.cr` capability helpers (`available?`,
   level range, `version`, `SUPPORTS_*`); `spec/libzstd_compat_spec.cr`
   the `LibZstd` adapter specs (see that bullet above).
@@ -289,7 +290,7 @@ Formatting is enforced separately with `just format-check`.
   must skip verification only when `verify_checksum: false`.
 - Skippable frames (`0x184D2A50`..`0x184D2A5F`) carry a 4-byte little-endian
   payload size and are skipped; concatenated standard frames decode in order.
-- Streaming state machines (README "Frame lifecycle" is the consumer
+- Streaming state machines (README "Ending a stream" is the consumer
   contract; keep it and the specs in sync): encoder
   `feed`/`flush`/`finish`/`close`/`abandon` map to continue / flush
   (`Last_Block = 0`) / finish (`Last_Block = 1` + optional checksum) /
@@ -341,7 +342,7 @@ Formatting is enforced separately with `just format-check`.
   `end_input`/`close` expecting `OpenEnded`. Pinned by
   `spec/openrsync_wire_spec.cr` (native and `LibZstd` forms) and
   documented in README. When changing streaming semantics, update
-  that spec, the README lifecycle/contract sections, and the
+  that spec, the README "Streaming"/"Ending a stream" sections, and the
   `Zstd::LibZstd` adapter (`Continue`/`Flush`/`End` ->
   `feed`/`flush`/`finish`; `Dctx#end_input`/`close` -> decoder
   `end_input`) together.
@@ -418,4 +419,4 @@ release, and generates its release notes from commits
 4. Verify: `gh run list --workflow Release` (or `gh run watch`), then
    `gh release view v0.1.0`. A consumer can then resolve the tag via
    `shards install` with `tag: v0.1.0` in its `shard.yml` (see README
-   "Installation" / "openrsync migration notes").
+   "Installation").

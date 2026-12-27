@@ -29,7 +29,8 @@ module Zstd
   # libzstd dynamically (e.g. openrsync-crystal-core's loader), which
   # can gate on `Zstd.available?` instead of a load-probe result and
   # drop libzstd-missing skip conditions entirely. See the
-  # "Migrating from a dynamic libzstd loader" section of the README.
+  # "Levels and capabilities" and "libzstd-shaped streaming adapter"
+  # sections of the README.
   def self.available? : Bool
     true
   end
@@ -62,7 +63,7 @@ module Zstd
   end
 
   # Capability constants for compile-time-style negotiation; see the
-  # README's capability section. These are `true` by construction:
+  # README's "Levels and capabilities" section. These are `true` by construction:
   # streaming encoding/decoding are part of this library itself, not
   # optional add-ons that could be missing at runtime.
   SUPPORTS_STREAMING = true
