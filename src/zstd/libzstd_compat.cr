@@ -292,7 +292,7 @@ module Zstd
         @parsed_dictionary = Dictionary.parse(dictionary)
         @dictionary = @parsed_dictionary.try(&.content)
         @encoder = StreamingEncoder.new(level: level, checksum: checksum,
-          dictionary: dictionary)
+          parsed_dictionary: @parsed_dictionary)
         @freed = false
         @last_error = nil
         @end_in_progress = false
@@ -339,7 +339,7 @@ module Zstd
         @level = level
         @encoder = StreamingEncoder.new(level: level,
           checksum: @checksum_enabled,
-          dictionary: @parsed_dictionary.try(&.bytes))
+          parsed_dictionary: @parsed_dictionary)
         @end_in_progress = false
         nil
       end
@@ -732,7 +732,8 @@ module Zstd
         @dictionary = @parsed_dictionary.try(&.content)
         @decoder = StreamingDecoder.new(max_size: max_size,
           max_window_size: max_window_size,
-          verify_checksum: verify_checksum, dictionary: dictionary)
+          verify_checksum: verify_checksum,
+          parsed_dictionary: @parsed_dictionary)
         @freed = false
         @last_error = nil
       end

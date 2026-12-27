@@ -492,7 +492,9 @@ module Zstd
                      dictionary : Bytes? = nil,
                      dict_tables : Dictionary? = nil)
         @checksum_state = checksum_state
-        @dictionary = dictionary ? dictionary.dup : nil
+        # Shared immutable dictionary bytes owned by the decoder; no
+        # per-frame copy.
+        @dictionary = dictionary
         @output = Bytes.empty
         @output_size = 0
         # Formatted dictionaries seed initial entropy/repeat state
@@ -944,6 +946,7 @@ module Zstd
     @predefined_of : FSE::DecodeTable?
     @predefined_ml : FSE::DecodeTable?
     @bitstream_scratch : Bytes
+    @chunk_scratch : Bytes
     @table_symbols_buf : Slice(Int32)
     @table_next_buf : Slice(Int32)
     @ll_cache : TableCache(FSE::DecodeTable)
@@ -983,13 +986,15 @@ module Zstd
     def initialize(@max_size : Int32? = nil,
                    @max_window_size : UInt64 = DEFAULT_MAX_WINDOW_SIZE,
                    @verify_checksum : Bool = true,
-                   dictionary : Bytes? = nil)
-      @parsed_dictionary = Dictionary.parse(dictionary)
+                   dictionary : Bytes? = nil,
+                   parsed_dictionary : Dictionary? = nil)
+      @parsed_dictionary = parsed_dictionary || Dictionary.parse(dictionary)
       @dictionary = @parsed_dictionary.try(&.content)
       @predefined_ll = nil
       @predefined_of = nil
       @predefined_ml = nil
       @bitstream_scratch = Bytes.empty
+      @chunk_scratch = Bytes.empty
       @table_symbols_buf = Slice(Int32).empty
       @table_next_buf = Slice(Int32).empty
       @ll_cache = TableCache(FSE::DecodeTable).new
@@ -1299,7 +1304,7 @@ module Zstd
       ensure_open
       collected = IO::Memory.new
       remaining = input
-      buffer = Bytes.new(max_output)
+      buffer = chunk_scratch(max_output)
       loop do
         result = feed(remaining, buffer)
         if result.input_consumed > 0
@@ -1319,7 +1324,16 @@ module Zstd
           next
         end
       end
-      collected.to_slice.dup
+      collected.to_slice
+    end
+
+    private def chunk_scratch(size : Int32) : Bytes
+      scratch = @chunk_scratch
+      if scratch.size < size
+        scratch = Bytes.new(size)
+        @chunk_scratch = scratch
+      end
+      scratch[0, size]
     end
 
     private def reset_state : Nil

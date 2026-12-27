@@ -271,6 +271,8 @@ module Zstd
     @literal_io : IO::Memory
     @sequences : Array(Sequence)
     @block_build_io : IO::Memory
+    @io_scratch : Bytes
+    @io_input_scratch : Bytes
 
     HASH_LOG          = 16
     HASH_SIZE         = 1 << HASH_LOG
@@ -380,8 +382,9 @@ module Zstd
     # `reset`.
     def initialize(@level : Int32 = DEFAULT_LEVEL, @checksum : Bool = true,
                    window_size : UInt64? = nil, window_log : Int32? = nil,
-                   dictionary : Bytes? = nil)
-      @parsed_dictionary = Dictionary.parse(dictionary)
+                   dictionary : Bytes? = nil,
+                   parsed_dictionary : Dictionary? = nil)
+      @parsed_dictionary = parsed_dictionary || Dictionary.parse(dictionary)
       @dictionary = @parsed_dictionary.try(&.content)
       if @level < MIN_LEVEL || @level > MAX_LEVEL
         raise ArgumentError.new("invalid zstd compression level #{@level}")
@@ -415,6 +418,8 @@ module Zstd
       @literal_io = IO::Memory.new
       @sequences = Array(Sequence).new
       @block_build_io = IO::Memory.new
+      @io_scratch = Bytes.empty
+      @io_input_scratch = Bytes.empty
       reset_frame_history
       @repeat_offsets = initial_repeats
       @sequence_tables = SequencesState.new
@@ -471,9 +476,9 @@ module Zstd
       cap = effective_max_offset
       return Bytes.empty if cap <= 0
       if dict.size <= cap
-        dict.dup
+        dict
       else
-        dict[dict.size - cap, cap].dup
+        dict[dict.size - cap, cap]
       end
     end
 
@@ -702,7 +707,7 @@ module Zstd
       raise Error.new("streaming encoder is finished; call reset") if @finished
       raise Error.new("streaming encoder is finalizing; call finish or reset") if @frame_tail_emitted
 
-      scratch = Bytes.new(IO_CHUNK_SIZE)
+      scratch = io_scratch
       total_consumed = 0
       total_written = 0
       loop do
@@ -784,7 +789,7 @@ module Zstd
       raise Error.new("streaming encoder is finished; call reset") if @finished
       raise Error.new("streaming encoder is finalizing; call finish or reset") if @frame_tail_emitted
 
-      scratch = Bytes.new(IO_CHUNK_SIZE)
+      scratch = io_scratch
       total_written = 0
       loop do
         step = flush(scratch)
@@ -846,7 +851,7 @@ module Zstd
       raise Error.new("streaming encoder is closed; call reset") if @closed
       return result(Status::FrameComplete, 0, 0) if @finished
 
-      scratch = Bytes.new(IO_CHUNK_SIZE)
+      scratch = io_scratch
       total_written = 0
       loop do
         step = finish(scratch)
@@ -929,7 +934,7 @@ module Zstd
       return result(Status::FrameComplete, 0, 0) if @finished
       return finish(output) if @frame_tail_emitted
 
-      scratch = Bytes.new(IO_CHUNK_SIZE)
+      scratch = io_scratch
       total_written = 0
       loop do
         step = close(scratch)
@@ -990,7 +995,7 @@ module Zstd
       raise Error.new("streaming encoder is finished; call reset") if @finished
       raise Error.new("streaming encoder is finalizing; call finish or reset") if @frame_tail_emitted
 
-      buffer = Bytes.new(chunk_size)
+      buffer = io_input_scratch(chunk_size)
       total = 0_u64
       loop do
         read = input.read(buffer)
@@ -1000,6 +1005,27 @@ module Zstd
       end
       finish(output)
       total
+    end
+
+    # Reusable bounded output scratch for the IO overloads, so each
+    # call does not allocate a fresh chunk buffer.
+    private def io_scratch : Bytes
+      scratch = @io_scratch
+      if scratch.empty?
+        scratch = Bytes.new(IO_CHUNK_SIZE)
+        @io_scratch = scratch
+      end
+      scratch
+    end
+
+    # Reusable input chunk buffer for `compress_to_io`; grown on demand.
+    private def io_input_scratch(size : Int32) : Bytes
+      scratch = @io_input_scratch
+      if scratch.size < size
+        scratch = Bytes.new(size)
+        @io_input_scratch = scratch
+      end
+      scratch[0, size]
     end
 
     private def seal_closed : Nil

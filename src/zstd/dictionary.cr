@@ -90,7 +90,15 @@ module Zstd
     # existing `dictionary: Bytes?` semantics.
     def self.parse(data : Bytes?) : Dictionary?
       return if data.nil? || data.empty?
-      bytes = data.dup
+      parse_owned(data.dup)
+    end
+
+    # Parses *bytes* that are already an immutable, owned allocation
+    # (for example another `Dictionary`'s `bytes`). Unlike `parse`,
+    # this shares the backing store instead of copying it, so callers
+    # must not expose a mutable caller slice here.
+    def self.parse_owned(bytes : Bytes) : Dictionary?
+      return if bytes.empty?
       if formatted_magic?(bytes)
         parse_formatted(bytes)
       else
@@ -184,7 +192,9 @@ module Zstd
                  Zstd.read_u32_le(bytes, pos + 4),
                  Zstd.read_u32_le(bytes, pos + 8)}
       pos += 12
-      content = bytes[pos, bytes.size - pos].dup
+      # View into the dictionary's owned immutable bytes; no second
+      # copy of the content is needed.
+      content = bytes[pos, bytes.size - pos]
       # Repeat offsets are match distances into the dictionary content
       # (RFC 8878 section 5): zero, values above the content size, and
       # values above Int32::MAX are malformed. Rejecting here keeps the
