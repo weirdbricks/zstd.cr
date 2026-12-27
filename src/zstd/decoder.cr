@@ -1,22 +1,22 @@
 module Zstd
   class Decoder
-    LL_BASE = [0_i64, 1_i64, 2_i64, 3_i64, 4_i64, 5_i64, 6_i64, 7_i64,
-               8_i64, 9_i64, 10_i64, 11_i64, 12_i64, 13_i64, 14_i64, 15_i64,
-               16_i64, 18_i64, 20_i64, 22_i64, 24_i64, 28_i64, 32_i64, 40_i64,
-               48_i64, 64_i64, 128_i64, 256_i64, 512_i64, 1024_i64, 2048_i64,
-               4096_i64, 8192_i64, 16384_i64, 32768_i64, 65536_i64]
+    LL_BASE = [0, 1, 2, 3, 4, 5, 6, 7,
+               8, 9, 10, 11, 12, 13, 14, 15,
+               16, 18, 20, 22, 24, 28, 32, 40,
+               48, 64, 128, 256, 512, 1024, 2048,
+               4096, 8192, 16384, 32768, 65536]
     LL_BITS = [0, 0, 0, 0, 0, 0, 0, 0,
                0, 0, 0, 0, 0, 0, 0, 0,
                1, 1, 1, 1, 2, 2, 3, 3,
                4, 6, 7, 8, 9, 10, 11, 12,
                13, 14, 15, 16]
-    ML_BASE = [3_i64, 4_i64, 5_i64, 6_i64, 7_i64, 8_i64, 9_i64, 10_i64,
-               11_i64, 12_i64, 13_i64, 14_i64, 15_i64, 16_i64, 17_i64, 18_i64,
-               19_i64, 20_i64, 21_i64, 22_i64, 23_i64, 24_i64, 25_i64, 26_i64,
-               27_i64, 28_i64, 29_i64, 30_i64, 31_i64, 32_i64, 33_i64, 34_i64,
-               35_i64, 37_i64, 39_i64, 41_i64, 43_i64, 47_i64, 51_i64, 59_i64,
-               67_i64, 83_i64, 99_i64, 131_i64, 259_i64, 515_i64, 1027_i64,
-               2051_i64, 4099_i64, 8195_i64, 16387_i64, 32771_i64, 65539_i64]
+    ML_BASE = [3, 4, 5, 6, 7, 8, 9, 10,
+               11, 12, 13, 14, 15, 16, 17, 18,
+               19, 20, 21, 22, 23, 24, 25, 26,
+               27, 28, 29, 30, 31, 32, 33, 34,
+               35, 37, 39, 41, 43, 47, 51, 59,
+               67, 83, 99, 131, 259, 515, 1027,
+               2051, 4099, 8195, 16387, 32771, 65539]
     ML_BITS = [0, 0, 0, 0, 0, 0, 0, 0,
                0, 0, 0, 0, 0, 0, 0, 0,
                0, 0, 0, 0, 0, 0, 0, 0,
@@ -29,6 +29,7 @@ module Zstd
       getter bits_remaining : Int32
       getter? overread : Bool
 
+      @ptr : Pointer(UInt8)
       @buffer : Bytes
       @data_size : Int32
 
@@ -40,6 +41,7 @@ module Zstd
         @data_size = bitstream.size
         padded = Bytes.new(bitstream.size + 8)
         padded[0, bitstream.size].copy_from(bitstream)
+        @ptr = padded.to_unsafe
         @buffer = padded
         @overread = false
       end
@@ -48,30 +50,49 @@ module Zstd
       def read_bits_fast(count : Int32) : UInt32
         return 0_u32 if count == 0
         cursor = @bits_remaining
-        ptr = @buffer.to_unsafe
         if count <= cursor
           start = cursor - count
-          word = (ptr + (start >> 3)).as(UInt64*)[0]
-          value = ((word >> (start & 7)) & ((1_u64 << count) - 1_u64)).to_u32
-          @bits_remaining = cursor - count
+          word = (((@ptr + (start >> 3)).as(UInt64*)[0] >> (start & 7)) & 0xFFFF_FFFF_u64).to_u32
+          value = word & ((1_u32 << count) - 1_u32)
+          @bits_remaining = start
           value
         else
-          available = cursor
-          raw = 0_u64
-          if available > 0
-            bytes = (available + 7) >> 3
-            k = 0
-            while k < bytes && k < @data_size
-              raw |= ptr[k].to_u64 << (8 * k)
-              k += 1
-            end
-            raw &= (1_u64 << available) - 1_u64
-          end
-          value = (raw << (count - available)).to_u32
-          @overread = true
-          @bits_remaining = 0
-          value
+          read_bits_overrun(count)
         end
+      end
+
+      @[AlwaysInline]
+      def read_bits_nz(count : Int32) : UInt32
+        cursor = @bits_remaining
+        if count <= cursor
+          start = cursor - count
+          word = (((@ptr + (start >> 3)).as(UInt64*)[0] >> (start & 7)) & 0xFFFF_FFFF_u64).to_u32
+          @bits_remaining = start
+          word & ((1_u32 << count) - 1_u32)
+        else
+          read_bits_overrun(count)
+        end
+      end
+
+      @[NoInline]
+      private def read_bits_overrun(count : Int32) : UInt32
+        cursor = @bits_remaining
+        ptr = @ptr
+        available = cursor
+        raw = 0_u64
+        if available > 0
+          bytes = (available + 7) >> 3
+          k = 0
+          while k < bytes && k < @data_size
+            raw |= ptr[k].to_u64 << (8 * k)
+            k += 1
+          end
+          raw &= (1_u64 << available) - 1_u64
+        end
+        value = (raw << (count - available)).to_u32
+        @overread = true
+        @bits_remaining = 0
+        value
       end
 
       @[AlwaysInline]
@@ -116,7 +137,7 @@ module Zstd
           reserve = fcs > 16_777_216_u64 ? 16_777_216 : fcs.to_i32
           initial += reserve
         end
-        @buffer = Bytes.new(initial + 8)
+        @buffer = self.class.allocate_output_buffer(initial + 32)
         @buffer[0, @seed_size].copy_from(seed) if @seed_size > 0
         @size = @seed_size
         @dictionary = dictionary ? dictionary.dup : nil
@@ -137,6 +158,11 @@ module Zstd
 
       def output : Bytes
         @buffer[@seed_size, @size - @seed_size]
+      end
+
+      def self.allocate_output_buffer(size : Int32) : Bytes
+        return Bytes.empty if size <= 0
+        Slice(UInt8).new(GC.malloc_atomic(size.to_u64).as(UInt8*), size)
       end
 
       def self.bounded_dictionary_tail(dictionary : Bytes?, window_size : UInt64) : Bytes
@@ -188,6 +214,52 @@ module Zstd
       end
 
       @[AlwaysInline]
+      def prepare_output(additional : Int32) : Nil
+        ensure_capacity(additional)
+      end
+
+      @[AlwaysInline]
+      def raw_pointer : Pointer(UInt8)
+        @buffer.to_unsafe
+      end
+
+      @[AlwaysInline]
+      def output_size : Int32
+        @size
+      end
+
+      @[AlwaysInline]
+      def output_size=(size : Int32) : Nil
+        @size = size
+      end
+
+      def block_output_limit : UInt64
+        limit = @block_start.to_u64 &+ @block_max
+        if fcs = @fcs
+          limit = fcs if fcs < limit
+        end
+        if budget = @budget
+          limit = budget if budget < limit
+        end
+        limit
+      end
+
+      def raise_limit_exceeded(frame_decoded : Int32, additional : Int64) : NoReturn
+        new_frame_size = frame_decoded.to_i64 + additional
+        if frame_size = @fcs
+          if new_frame_size.to_u64 > frame_size
+            raise CorruptionError.new("decoded data exceeds frame content size")
+          end
+        end
+        if limit = @budget
+          if new_frame_size.to_u64 > limit
+            raise LimitError.new("decompressed size exceeds max_size")
+          end
+        end
+        raise CorruptionError.new("block decompressed size exceeds block maximum")
+      end
+
+      @[AlwaysInline]
       def check_additional(additional : Int64) : Nil
         new_frame_size = decoded_in_frame.to_i64 + additional
         if frame_size = @fcs
@@ -207,7 +279,7 @@ module Zstd
 
       @[AlwaysInline]
       private def ensure_capacity(additional : Int32) : Nil
-        needed = @size.to_i64 + additional.to_i64 + 8
+        needed = @size.to_i64 + additional.to_i64 + 32
         return if needed <= @buffer.size
         if needed > Int32::MAX.to_i64
           raise LimitError.new("decompressed size is too large")
@@ -396,6 +468,9 @@ module Zstd
     @predefined_ll : FSE::DecodeTable?
     @predefined_of : FSE::DecodeTable?
     @predefined_ml : FSE::DecodeTable?
+    @ll_info : Slice(UInt64)
+    @of_info : Slice(UInt32)
+    @ml_info : Slice(UInt64)
 
     def initialize(@max_size : Int32? = nil,
                    @max_window_size : UInt64 = DEFAULT_MAX_WINDOW_SIZE,
@@ -406,6 +481,9 @@ module Zstd
       @predefined_ll = nil
       @predefined_of = nil
       @predefined_ml = nil
+      @ll_info = Slice(UInt64).empty
+      @of_info = Slice(UInt32).empty
+      @ml_info = Slice(UInt64).empty
     end
 
     # Dictionary ID this decoder expects/supplies (0 for raw or no
@@ -919,6 +997,24 @@ module Zstd
       state.ml_table = ml_table
       bitstream = sequence_bitstream(seq_data, cursor)
       reader = SequenceBitReader.new(bitstream)
+      if state.dictionary?
+        decode_sequences_dictionary(reader, nb_seq, literals, state,
+          ll_table, of_table, ml_table)
+      elsif ll_table.accuracy_log == 0 && ll_table.entries[0].symbol == 0
+        decode_sequences_plain_ll_rle0(reader, nb_seq, literals, state,
+          of_table, ml_table)
+      else
+        decode_sequences_plain(reader, nb_seq, literals, state,
+          ll_table, of_table, ml_table)
+      end
+    end
+
+    @[NoInline]
+    private def decode_sequences_dictionary(reader : SequenceBitReader, nb_seq : Int32,
+                                            literals : Bytes, state : FrameState,
+                                            ll_table : FSE::DecodeTable,
+                                            of_table : FSE::DecodeTable,
+                                            ml_table : FSE::DecodeTable) : Nil
       ll_state, of_state, ml_state = reader.read_initial_states(ll_table.accuracy_log, of_table.accuracy_log, ml_table.accuracy_log)
       ll_entries = ll_table.entries.to_unsafe
       of_entries = of_table.entries.to_unsafe
@@ -943,15 +1039,15 @@ module Zstd
         of_symbol = of_entry.symbol
         offset_value = (1_u64 << of_symbol) + reader.read_bits_fast(of_symbol).to_u64
         ml_symbol = ml_entry.symbol
-        ml_len = (ml_base[ml_symbol] + reader.read_bits_fast(ml_bits[ml_symbol]).to_i64).to_i32
+        ml_len = ml_base[ml_symbol] &+ reader.read_bits_fast(ml_bits[ml_symbol]).to_i32!
         ll_symbol = ll_entry.symbol
-        ll_len = (ll_base[ll_symbol] + reader.read_bits_fast(ll_bits[ll_symbol]).to_i64).to_i32
+        ll_len = ll_base[ll_symbol] &+ reader.read_bits_fast(ll_bits[ll_symbol]).to_i32!
         if reader.overread?
-          raise CorruptionError.new("sequence bitstream overread")
+          raise_sequence_overread
         end
         offset, r1, r2, r3 = resolve_offset(offset_value, ll_len == 0, r1, r2, r3)
         if ll_len < 0 || lit_cursor + ll_len > literals_size
-          raise CorruptionError.new("literals length exceeds literals buffer")
+          raise_literals_overflow
         end
         ll_count = ll_len
         check_sequence_offset(offset, state, has_dict, window_size, ll_count)
@@ -963,13 +1059,13 @@ module Zstd
           ml_state = ml_entry.baseline + reader.read_bits_fast(ml_entry.nb_bits).to_i32
           of_state = of_entry.baseline + reader.read_bits_fast(of_entry.nb_bits).to_i32
           if reader.overread?
-            raise CorruptionError.new("sequence bitstream overread")
+            raise_sequence_overread
           end
         end
         i += 1
       end
       unless sequence_bitstream_consumed?(reader)
-        raise CorruptionError.new("sequence bitstream not fully consumed")
+        raise_bitstream_not_consumed
       end
       remaining = literals_size - lit_cursor
       if remaining > 0
@@ -980,9 +1076,489 @@ module Zstd
       state.r3 = r3
     end
 
+    @[NoInline]
+    private def build_ll_info(table : FSE::DecodeTable) : Pointer(UInt64)
+      entries = table.entries
+      n = entries.size
+      info = @ll_info
+      if info.size < n
+        info = Slice(UInt64).new(n)
+        @ll_info = info
+      end
+      base_tab = LL_BASE
+      bits_tab = LL_BITS
+      i = 0
+      while i < n
+        e = entries[i]
+        sym = e.symbol
+        info[i] = base_tab[sym].to_u64 | (bits_tab[sym].to_u64 << 17) |
+                  (e.nb_bits.to_u64 << 22) | (e.baseline.to_u64 << 26)
+        i += 1
+      end
+      info.to_unsafe
+    end
+
+    @[NoInline]
+    private def build_ml_info(table : FSE::DecodeTable) : Pointer(UInt64)
+      entries = table.entries
+      n = entries.size
+      info = @ml_info
+      if info.size < n
+        info = Slice(UInt64).new(n)
+        @ml_info = info
+      end
+      base_tab = ML_BASE
+      bits_tab = ML_BITS
+      i = 0
+      while i < n
+        e = entries[i]
+        sym = e.symbol
+        info[i] = base_tab[sym].to_u64 | (bits_tab[sym].to_u64 << 17) |
+                  (e.nb_bits.to_u64 << 22) | (e.baseline.to_u64 << 26)
+        i += 1
+      end
+      info.to_unsafe
+    end
+
+    @[NoInline]
+    private def build_of_info(table : FSE::DecodeTable) : Pointer(UInt32)
+      entries = table.entries
+      n = entries.size
+      info = @of_info
+      if info.size < n
+        info = Slice(UInt32).new(n)
+        @of_info = info
+      end
+      i = 0
+      while i < n
+        e = entries[i]
+        info[i] = e.symbol.to_u32 | (e.nb_bits.to_u32 << 5) | (e.baseline.to_u32 << 9)
+        i += 1
+      end
+      info.to_unsafe
+    end
+
+    @[NoInline]
+    private def decode_sequences_plain(reader : SequenceBitReader, nb_seq : Int32, # ameba:disable Metrics/CyclomaticComplexity
+                                       literals : Bytes, state : FrameState,
+                                       ll_table : FSE::DecodeTable,
+                                       of_table : FSE::DecodeTable,
+                                       ml_table : FSE::DecodeTable) : Nil
+      ll_state, of_state, ml_state = reader.read_initial_states(ll_table.accuracy_log, of_table.accuracy_log, ml_table.accuracy_log)
+      ll_info_ptr = build_ll_info(ll_table)
+      of_info_ptr = build_of_info(of_table)
+      ml_info_ptr = build_ml_info(ml_table)
+      r1 = state.r1
+      r2 = state.r2
+      r3 = state.r3
+      lit_cursor = 0
+      literals_size = literals.size
+      lit_ptr = literals.to_unsafe
+      window_cap = state.window_size
+      window_cap = Int32::MAX.to_u64 if window_cap > Int32::MAX.to_u64
+      limit = state.block_output_limit
+      out_size = state.output_size
+      remaining = (limit.to_i64 - out_size.to_i64).to_i32!
+      state.prepare_output(remaining > 0 ? remaining : 0)
+      buf = state.raw_pointer
+      last_index = nb_seq - 1
+      long_matches = state.block_max.to_u64 >= nb_seq.to_u64 * 13_u64
+      i = 0
+      while i < nb_seq
+        of_data = of_info_ptr[of_state]
+        of_symbol = (of_data & 0x1F_u32).to_i32
+        offset_value = (1_u64 << of_symbol) &+ reader.read_bits_fast(of_symbol).to_u64
+        ml_data = ml_info_ptr[ml_state]
+        ml_len = (ml_data & 0x1FFFF_u64).to_i32! &+ reader.read_bits_fast(((ml_data >> 17) & 0x1F_u64).to_i32!).to_i32!
+        ll_data = ll_info_ptr[ll_state]
+        ll_len = (ll_data & 0x1FFFF_u64).to_i32! &+ reader.read_bits_fast(((ll_data >> 17) & 0x1F_u64).to_i32!).to_i32!
+        if reader.overread?
+          raise_sequence_overread
+        end
+        if offset_value > 3_u64
+          offset = offset_value &- 3_u64
+          r3 = r2
+          r2 = r1
+          r1 = offset
+        elsif ll_len == 0
+          if offset_value == 1_u64
+            offset = r2
+            r2 = r1
+            r1 = offset
+          elsif offset_value == 2_u64
+            offset = r3
+            r3 = r2
+            r2 = r1
+            r1 = offset
+          else
+            if r1 <= 1_u64
+              raise_invalid_repeat_offset
+            end
+            offset = r1 &- 1_u64
+            r3 = r2
+            r2 = r1
+            r1 = offset
+          end
+        else
+          if offset_value == 1_u64
+            offset = r1
+          elsif offset_value == 2_u64
+            offset = r2
+            r2 = r1
+            r1 = offset
+          else
+            offset = r3
+            r3 = r2
+            r2 = r1
+            r1 = offset
+          end
+        end
+        if (lit_cursor &+ ll_len) > literals_size
+          raise_literals_overflow
+        end
+        available = out_size.to_u64 &+ ll_len.to_u64
+        max_off = window_cap < available ? window_cap : available
+        if offset > max_off
+          raise_plain_offset(offset, state, out_size, window_cap, ll_len)
+        end
+        total = ll_len &+ ml_len
+        if total > remaining
+          state.raise_limit_exceeded(out_size, total.to_i64)
+        end
+        remaining = remaining &- total
+        if ll_len > 0
+          (buf + out_size).copy_from(lit_ptr + lit_cursor, ll_len)
+          lit_cursor &+= ll_len
+          out_size &+= ll_len
+        end
+        offset_i = offset.to_i32!
+        dst = buf + out_size
+        src = dst - offset_i
+        copy_match_words(dst, src, offset_i, ml_len, long_matches)
+        out_size &+= ml_len
+        unless i == last_index
+          ll_state = (ll_data >> 26).to_i32! &+ reader.read_bits_nz(((ll_data >> 22) & 0xF_u64).to_i32!).to_i32!
+          ml_state = (ml_data >> 26).to_i32! &+ reader.read_bits_nz(((ml_data >> 22) & 0xF_u64).to_i32!).to_i32!
+          of_state = (of_data >> 9).to_i32 &+ reader.read_bits_nz(((of_data >> 5) & 0xF_u32).to_i32).to_i32
+        end
+        i &+= 1
+      end
+      unless sequence_bitstream_consumed?(reader)
+        raise_bitstream_not_consumed
+      end
+      state.output_size = out_size
+      remaining_lits = literals_size - lit_cursor
+      if remaining_lits > 0
+        state.append_slice(lit_ptr + lit_cursor, remaining_lits)
+      end
+      state.r1 = r1
+      state.r2 = r2
+      state.r3 = r3
+    end
+
+    @[NoInline]
+    private def decode_sequences_plain_ll_rle0(reader : SequenceBitReader, nb_seq : Int32, # ameba:disable Metrics/CyclomaticComplexity
+                                               literals : Bytes, state : FrameState,
+                                               of_table : FSE::DecodeTable,
+                                               ml_table : FSE::DecodeTable) : Nil
+      of_state = reader.read_bits_fast(of_table.accuracy_log).to_i32
+      if reader.overread?
+        raise_sequence_overread
+      end
+      ml_state = reader.read_bits_fast(ml_table.accuracy_log).to_i32
+      if reader.overread?
+        raise_sequence_overread
+      end
+      of_info_ptr = build_of_info(of_table)
+      ml_info_ptr = build_ml_info(ml_table)
+      r1 = state.r1
+      r2 = state.r2
+      r3 = state.r3
+      window_cap = state.window_size
+      window_cap = Int32::MAX.to_u64 if window_cap > Int32::MAX.to_u64
+      limit = state.block_output_limit
+      out_size = state.output_size
+      remaining = (limit.to_i64 - out_size.to_i64).to_i32!
+      state.prepare_output(remaining > 0 ? remaining : 0)
+      buf = state.raw_pointer
+      last_index = nb_seq - 1
+      long_matches = state.block_max.to_u64 >= nb_seq.to_u64 * 13_u64
+      i = 0
+      while i < last_index
+        of_data = of_info_ptr[of_state]
+        of_symbol = (of_data & 0x1F_u32).to_i32
+        offset_value = (1_u64 << of_symbol) &+ reader.read_bits_fast(of_symbol).to_u64
+        ml_data = ml_info_ptr[ml_state]
+        ml_len = (ml_data & 0x1FFFF_u64).to_i32! &+ reader.read_bits_fast(((ml_data >> 17) & 0x1F_u64).to_i32!).to_i32!
+        if reader.overread?
+          raise_sequence_overread
+        end
+        if offset_value > 3_u64
+          offset = offset_value &- 3_u64
+          r3 = r2
+          r2 = r1
+          r1 = offset
+        elsif offset_value == 1_u64
+          offset = r2
+          r2 = r1
+          r1 = offset
+        elsif offset_value == 2_u64
+          offset = r3
+          r3 = r2
+          r2 = r1
+          r1 = offset
+        else
+          if r1 <= 1_u64
+            raise_invalid_repeat_offset
+          end
+          offset = r1 &- 1_u64
+          r3 = r2
+          r2 = r1
+          r1 = offset
+        end
+        max_off = window_cap < out_size.to_u64 ? window_cap : out_size.to_u64
+        if offset > max_off
+          raise_plain_offset(offset, state, out_size, window_cap, 0)
+        end
+        if ml_len > remaining
+          state.raise_limit_exceeded(out_size, ml_len.to_i64)
+        end
+        remaining = remaining &- ml_len
+        offset_i = offset.to_i32!
+        dst = buf + out_size
+        src = dst - offset_i
+        copy_match_words(dst, src, offset_i, ml_len, long_matches)
+        out_size &+= ml_len
+        ml_state = (ml_data >> 26).to_i32! &+ reader.read_bits_nz(((ml_data >> 22) & 0xF_u64).to_i32!).to_i32!
+        of_state = (of_data >> 9).to_i32 &+ reader.read_bits_nz(((of_data >> 5) & 0xF_u32).to_i32).to_i32
+        i &+= 1
+      end
+      of_data = of_info_ptr[of_state]
+      of_symbol = (of_data & 0x1F_u32).to_i32
+      offset_value = (1_u64 << of_symbol) &+ reader.read_bits_fast(of_symbol).to_u64
+      ml_data = ml_info_ptr[ml_state]
+      ml_len = (ml_data & 0x1FFFF_u64).to_i32! &+ reader.read_bits_fast(((ml_data >> 17) & 0x1F_u64).to_i32!).to_i32!
+      if reader.overread?
+        raise_sequence_overread
+      end
+      if offset_value > 3_u64
+        offset = offset_value &- 3_u64
+        r3 = r2
+        r2 = r1
+        r1 = offset
+      elsif offset_value == 1_u64
+        offset = r2
+        r2 = r1
+        r1 = offset
+      elsif offset_value == 2_u64
+        offset = r3
+        r3 = r2
+        r2 = r1
+        r1 = offset
+      else
+        if r1 <= 1_u64
+          raise_invalid_repeat_offset
+        end
+        offset = r1 &- 1_u64
+        r3 = r2
+        r2 = r1
+        r1 = offset
+      end
+      max_off = window_cap < out_size.to_u64 ? window_cap : out_size.to_u64
+      if offset > max_off
+        raise_plain_offset(offset, state, out_size, window_cap, 0)
+      end
+      if ml_len > remaining
+        state.raise_limit_exceeded(out_size, ml_len.to_i64)
+      end
+      offset_i = offset.to_i32!
+      dst = buf + out_size
+      src = dst - offset_i
+      copy_match_words(dst, src, offset_i, ml_len, long_matches)
+      out_size &+= ml_len
+      unless sequence_bitstream_consumed?(reader)
+        raise_bitstream_not_consumed
+      end
+      state.output_size = out_size
+      unless literals.empty?
+        state.append_slice(literals)
+      end
+      state.r1 = r1
+      state.r2 = r2
+      state.r3 = r3
+    end
+
+    @[AlwaysInline]
+    private def copy_match_words(dst : Pointer(UInt8), src : Pointer(UInt8),
+                                 offset : Int32, length : Int32, long_matches : Bool) : Nil
+      if offset >= 8
+        if long_matches
+          if length <= 32
+            dst.as(UInt64*)[0] = src.as(UInt64*)[0]
+            (dst + 8).as(UInt64*)[0] = (src + 8).as(UInt64*)[0]
+            (dst + 16).as(UInt64*)[0] = (src + 16).as(UInt64*)[0]
+            (dst + 24).as(UInt64*)[0] = (src + 24).as(UInt64*)[0]
+            return
+          end
+        else
+          if length <= 16
+            dst.as(UInt64*)[0] = src.as(UInt64*)[0]
+            (dst + 8).as(UInt64*)[0] = (src + 8).as(UInt64*)[0]
+            return
+          end
+        end
+        copy_match_wide(dst, src, offset, length)
+        return
+      end
+      copy_match_overlap(dst, src, offset, length)
+    end
+
+    @[AlwaysInline]
+    private def copy_match_wide(dst : Pointer(UInt8), src : Pointer(UInt8),
+                                offset : Int32, length : Int32) : Nil
+      if length <= 32
+        dst.as(UInt64*)[0] = src.as(UInt64*)[0]
+        (dst + 8).as(UInt64*)[0] = (src + 8).as(UInt64*)[0]
+        (dst + 16).as(UInt64*)[0] = (src + 16).as(UInt64*)[0]
+        (dst + 24).as(UInt64*)[0] = (src + 24).as(UInt64*)[0]
+        return
+      end
+      if length <= 64
+        dst.as(UInt64*)[0] = src.as(UInt64*)[0]
+        (dst + 8).as(UInt64*)[0] = (src + 8).as(UInt64*)[0]
+        (dst + 16).as(UInt64*)[0] = (src + 16).as(UInt64*)[0]
+        (dst + 24).as(UInt64*)[0] = (src + 24).as(UInt64*)[0]
+        (dst + 32).as(UInt64*)[0] = (src + 32).as(UInt64*)[0]
+        (dst + 40).as(UInt64*)[0] = (src + 40).as(UInt64*)[0]
+        (dst + 48).as(UInt64*)[0] = (src + 48).as(UInt64*)[0]
+        (dst + 56).as(UInt64*)[0] = (src + 56).as(UInt64*)[0]
+        return
+      end
+      if offset >= 32
+        i = 0
+        while i < length
+          w0 = (src + i).as(UInt64*)[0]
+          w1 = (src + i + 8).as(UInt64*)[0]
+          w2 = (src + i + 16).as(UInt64*)[0]
+          w3 = (src + i + 24).as(UInt64*)[0]
+          (dst + i).as(UInt64*)[0] = w0
+          (dst + i + 8).as(UInt64*)[0] = w1
+          (dst + i + 16).as(UInt64*)[0] = w2
+          (dst + i + 24).as(UInt64*)[0] = w3
+          i &+= 32
+        end
+        return
+      end
+      if offset >= 16
+        i = 0
+        while i < length
+          w0 = (src + i).as(UInt64*)[0]
+          w1 = (src + i + 8).as(UInt64*)[0]
+          (dst + i).as(UInt64*)[0] = w0
+          (dst + i + 8).as(UInt64*)[0] = w1
+          i &+= 16
+        end
+        return
+      end
+      i = 0
+      while i < length
+        (dst + i).as(UInt64*)[0] = (src + i).as(UInt64*)[0]
+        i &+= 8
+      end
+    end
+
+    @[AlwaysInline]
+    private def copy_match_overlap(dst : Pointer(UInt8), src : Pointer(UInt8), # ameba:disable Metrics/CyclomaticComplexity
+                                   offset : Int32, length : Int32) : Nil
+      if offset >= length
+        i = 0
+        while i &+ 8 <= length
+          (dst + i).as(UInt64*)[0] = (src + i).as(UInt64*)[0]
+          i &+= 8
+        end
+        if i &+ 4 <= length
+          (dst + i).as(UInt32*)[0] = (src + i).as(UInt32*)[0]
+          i &+= 4
+        end
+        if i &+ 2 <= length
+          (dst + i).as(UInt16*)[0] = (src + i).as(UInt16*)[0]
+          i &+= 2
+        end
+        dst[i] = src[i] if i < length
+        return
+      end
+      if offset == 1
+        Slice.new(dst, length).fill(src[0])
+        return
+      end
+      if offset == 2 || offset == 4
+        word = if offset == 2
+                 v = src.as(UInt16*)[0].to_u64
+                 v | (v << 16) | (v << 32) | (v << 48)
+               else
+                 v = src.as(UInt32*)[0].to_u64
+                 v | (v << 32)
+               end
+        i = 0
+        while i &+ 8 <= length
+          (dst + i).as(UInt64*)[0] = word
+          i &+= 8
+        end
+        while i < length
+          dst[i] = dst[i &- offset]
+          i &+= 1
+        end
+        return
+      end
+      i = 0
+      while i &+ 8 <= length
+        (dst + i).as(UInt64*)[0] = (src + i).as(UInt64*)[0]
+        j = i &+ offset
+        limit = i &+ 8
+        while j < limit
+          dst[j] = dst[j &- offset]
+          j &+= 1
+        end
+        i &+= 8
+      end
+      while i < length
+        dst[i] = src[i]
+        i &+= 1
+      end
+    end
+
     @[AlwaysInline]
     private def sequence_bitstream_consumed?(reader : SequenceBitReader) : Bool
       reader.bits_remaining == 0 && !reader.overread?
+    end
+
+    @[NoInline]
+    private def raise_sequence_overread : NoReturn
+      raise CorruptionError.new("sequence bitstream overread")
+    end
+
+    @[NoInline]
+    private def raise_literals_overflow : NoReturn
+      raise CorruptionError.new("literals length exceeds literals buffer")
+    end
+
+    @[NoInline]
+    private def raise_invalid_repeat_offset : NoReturn
+      raise CorruptionError.new("invalid repeat offset")
+    end
+
+    @[NoInline]
+    private def raise_bitstream_not_consumed : NoReturn
+      raise CorruptionError.new("sequence bitstream not fully consumed")
+    end
+
+    @[NoInline]
+    private def raise_plain_offset(offset : UInt64, state : FrameState,
+                                   out_size : Int32, window_size : UInt64,
+                                   pending : Int32) : NoReturn
+      state.output_size = out_size
+      check_plain_offset(offset, state, window_size, pending)
+      raise CorruptionError.new("invalid match offset #{offset}")
     end
 
     @[AlwaysInline]
@@ -1019,7 +1595,7 @@ module Zstd
       else
         if ll_zero
           if r1 <= 1
-            raise CorruptionError.new("invalid repeat offset")
+            raise_invalid_repeat_offset
           end
           offset = r1 - 1
           {offset, offset, r1, r2}

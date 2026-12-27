@@ -1,23 +1,23 @@
 module Zstd::FSE
   struct Entry
-    @packed : UInt64
+    @packed : UInt32
 
     def initialize(symbol : Int32, nb_bits : Int32, baseline : Int32)
-      @packed = (symbol.to_u64 & 0xFF) |
-                ((nb_bits.to_u64 & 0xFF) << 8) |
-                ((baseline.to_u64! & 0xFFFF_FFFF_u64) << 16)
+      @packed = (symbol.to_u32 & 0xFF_u32) |
+                ((nb_bits.to_u32 & 0xF_u32) << 8) |
+                ((baseline.to_u32 & 0x7FFF_u32) << 12)
     end
 
     def symbol : Int32
-      (@packed & 0xFF).to_i32
+      (@packed & 0xFF_u32).to_i32
     end
 
     def nb_bits : Int32
-      ((@packed >> 8) & 0xFF).to_i32
+      ((@packed >> 8) & 0xF_u32).to_i32
     end
 
     def baseline : Int32
-      ((@packed >> 16) & 0xFFFF_FFFF_u64).to_i32!
+      (@packed >> 12).to_i32
     end
   end
 
