@@ -947,3 +947,56 @@ describe "Zstd::Encoder fast-path reuse state isolation" do
     assert_equal second, Zstd.decompress(reused), "second frame roundtrip"
   end
 end
+
+describe "Zstd::Encoder match-chain ring and incompressibility probe bounds" do
+  it "finds long matches at offsets beyond the old hash-chain ring size" do
+    block_size = 200_000
+    rng = Random.new(0x72_u64)
+    # A 32-symbol alphabet stays below the high-entropy flat-scan gate so
+    # the hash-chain matcher runs, while 8-byte keys stay unique enough
+    # that the only long match for the second copy is across 200,000 bytes.
+    block = Bytes.new(block_size) { rng.rand(32).to_u8 }
+    data = Bytes.new(block_size * 2)
+    data[0, block_size].copy_from(block)
+    data[block_size, block_size].copy_from(block)
+
+    # Level 9 takes the hash-chain matcher; the second copy repeats at
+    # offset 200,000, larger than the old 131,072-entry `prev` ring.
+    compressed = Zstd::Encoder.new(level: 9, checksum: true).compress(data)
+    assert compressed.size < data.size * 5 // 8,
+      "second copy should compress via a match beyond the old ring size"
+    assert_equal data, Zstd.decompress(compressed), "roundtrip"
+    assert_equal data, zstd_cli_decompress(compressed), "CLI roundtrip" if zstd_cli
+  end
+
+  it "caps collision probes in the incompressibility gate and falls back safely" do
+    size = 524_288
+    samples = 8192
+    step = size // samples
+    data = Bytes.new(size, 0_u8)
+
+    # Construct 8,192 distinct 64-bit keys that all map to hash slot 0
+    # under the encoder's multiplicative hash, with uniform low bytes
+    # so the byte-entropy test passes. The zero gap after each key makes
+    # the input compressible via ordinary length-56 zero matches.
+    mult = 0x9E37_79B1_85EB_CA87_u64
+    inv = 1_u64
+    6.times { inv &*= 2_u64 &- mult &* inv }
+    samples.times do |i|
+      low_byte = (i % 256).to_u64
+      k_low = (low_byte * (mult & 0xFF_u64)) & 0xFF_u64
+      k = k_low &+ (256_u64 * ((i // 256) + 1).to_u64)
+      key = k &* inv
+      IO::ByteFormat::LittleEndian.encode(key, data[i * step, 8])
+    end
+
+    # A probe bound abandons fast-raw classification, so the normal
+    # matcher sees the zero runs and compresses well. Unbounded probing
+    # would accept this input as incompressible and emit raw blocks.
+    compressed = Zstd::Encoder.new(level: 9, checksum: true).compress(data)
+    assert compressed.size < size // 2,
+      "excess probe displacement should fall back to normal compression"
+    assert_equal data, Zstd.decompress(compressed), "roundtrip"
+    assert_equal data, zstd_cli_decompress(compressed), "CLI roundtrip" if zstd_cli
+  end
+end
