@@ -163,6 +163,12 @@ module Zstd
       @finished = nil
     end
 
+    # Grows the internal buffer up front so per-flush capacity checks
+    # always pass (avoids growth copies on hot encode paths).
+    def reserve(bytes : Int32) : Nil
+      ensure_capacity(bytes)
+    end
+
     def write_bits(value : UInt64, count : Int32) : Nil
       raise Error.new("bit writer already finished") if @finished
       raise ArgumentError.new("negative bit count") if count < 0
@@ -233,6 +239,7 @@ module Zstd
       nil
     end
 
+    @[AlwaysInline]
     private def ensure_capacity(additional : Int32) : Nil
       needed = @length + additional
       return if needed <= @buffer.size
@@ -279,6 +286,17 @@ module Zstd
       @buffer[0, final_size].copy_to(result)
       @finished = result
       result
+    end
+
+    # Like `finish` but returns a view of the internal buffer with no
+    # copy; valid only until the next `reset`, `finish`, or write.
+    def finish_slice : Bytes
+      write_bits(1_u64, 1)
+      flush_full_bytes
+      extra = @bit_count > 0 ? 1 : 0
+      ensure_capacity(extra) if extra > 0
+      @buffer[@length] = (@bit_buf & 0xFF_u64).to_u8 if extra > 0
+      @buffer[0, @length + extra]
     end
 
     def bits_written : Int32

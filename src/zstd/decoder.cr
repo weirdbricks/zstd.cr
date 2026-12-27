@@ -229,8 +229,28 @@ module Zstd
         return if n <= 0
         check_additional(n.to_i64)
         ensure_capacity(n)
-        (@buffer.to_unsafe + @size).copy_from(src, n)
+        dst = @buffer.to_unsafe + @size
+        copy_run(dst, src, n)
         @size += n
+      end
+
+      # Copies *n* bytes reading only within [src, src + n).
+      @[AlwaysInline]
+      def copy_run(dst : Pointer(UInt8), src : Pointer(UInt8), n : Int32) : Nil
+        i = 0
+        while i + 8 <= n
+          (dst + i).as(UInt64*)[0] = (src + i).as(UInt64*)[0]
+          i += 8
+        end
+        if i + 4 <= n
+          (dst + i).as(UInt32*)[0] = (src + i).as(UInt32*)[0]
+          i += 4
+        end
+        if i + 2 <= n
+          (dst + i).as(UInt16*)[0] = (src + i).as(UInt16*)[0]
+          i += 2
+        end
+        dst[i] = src[i] if i < n
       end
 
       @[AlwaysInline]
@@ -248,31 +268,101 @@ module Zstd
         check_additional(length.to_i64)
         ensure_capacity(length)
         if offset <= @size
-          dest = @size
-          src = dest - offset
-          buf = @buffer.to_unsafe
-          if offset >= 8
-            i = 0
-            while i < length
-              (buf + dest + i).as(UInt64*)[0] = (buf + src + i).as(UInt64*)[0]
-              i += 8
-            end
-          elsif length <= 32
-            copy_short_match(dest, src, offset, length)
-          elsif offset >= length
-            (buf + dest).copy_from(buf + src, length)
-          else
-            (buf + dest).copy_from(buf + src, offset)
-            filled = offset
-            while filled < length
-              take = Math.min(filled, length - filled)
-              (buf + dest + filled).copy_from(buf + dest, take)
-              filled += take
-            end
-          end
+          copy_match(offset, length)
           @size += length
           return
         end
+        append_from_history(offset, length)
+      end
+
+      # Copies *length* bytes of a match at *offset* (already validated
+      # against `@size`) writing exactly *length* bytes at `@size`.
+      @[AlwaysInline]
+      private def copy_match(offset : Int32, length : Int32) : Nil
+        dest = @size
+        src = dest - offset
+        buf = @buffer.to_unsafe
+        dst_ptr = buf + dest
+        src_ptr = buf + src
+        if offset >= 8
+          i = 0
+          while i < length
+            (dst_ptr + i).as(UInt64*)[0] = (src_ptr + i).as(UInt64*)[0]
+            i += 8
+          end
+          return
+        end
+        if offset >= length
+          copy_run(dst_ptr, src_ptr, length)
+          return
+        end
+        copy_match_small(offset, length, dst_ptr, src_ptr)
+      end
+
+      @[AlwaysInline]
+      private def copy_match_small(offset : Int32, length : Int32,
+                                   dst_ptr : Pointer(UInt8), src_ptr : Pointer(UInt8)) : Nil
+        if offset == 1
+          Slice.new(dst_ptr, length).fill(src_ptr[0])
+          return
+        end
+        if offset == 2 || offset == 4
+          word = if offset == 2
+                   v = src_ptr.as(UInt16*)[0].to_u64
+                   v | (v << 16) | (v << 32) | (v << 48)
+                 else
+                   v = src_ptr.as(UInt32*)[0].to_u64
+                   v | (v << 32)
+                 end
+          i = 0
+          while i + 8 <= length
+            (dst_ptr + i).as(UInt64*)[0] = word
+            i += 8
+          end
+          while i < length
+            dst_ptr[i] = dst_ptr[i - offset]
+            i += 1
+          end
+          return
+        end
+        i = 0
+        while i + 8 <= length
+          (dst_ptr + i).as(UInt64*)[0] = (src_ptr + i).as(UInt64*)[0]
+          j = i + offset
+          limit = i + 8
+          while j < limit
+            dst_ptr[j] = dst_ptr[j - offset]
+            j += 1
+          end
+          i += 8
+        end
+        while i < length
+          dst_ptr[i] = src_ptr[i]
+          i += 1
+        end
+      end
+
+      @[AlwaysInline]
+      def append_literal_and_match(src : Pointer(UInt8), lit_len : Int32,
+                                   offset : Int32, match_len : Int32) : Nil
+        total = lit_len + match_len
+        return if total <= 0
+        check_additional(total.to_i64)
+        ensure_capacity(total)
+        if lit_len > 0
+          (@buffer.to_unsafe + @size).copy_from(src, lit_len)
+          @size += lit_len
+        end
+        return if match_len <= 0
+        if offset <= @size
+          copy_match(offset, match_len)
+          @size += match_len
+        else
+          append_from_history(offset, match_len)
+        end
+      end
+
+      private def append_from_history(offset : Int32, length : Int32) : Nil
         length.times do
           byte = history_byte_at(offset)
           unless byte
@@ -281,25 +371,6 @@ module Zstd
           end
           @buffer[@size] = byte
           @size += 1
-        end
-      end
-
-      @[AlwaysInline]
-      private def copy_short_match(dest : Int32, src : Int32, offset : Int32,
-                                   length : Int32) : Nil
-        buf = @buffer.to_unsafe
-        src_ptr = buf + src
-        dst_ptr = buf + dest
-        i = 0
-        if offset >= length
-          while i + 8 <= length
-            (dst_ptr + i).as(UInt64*)[0] = (src_ptr + i).as(UInt64*)[0]
-            i += 8
-          end
-        end
-        while i < length
-          dst_ptr[i] = src_ptr[i]
-          i += 1
         end
       end
     end
@@ -892,12 +963,10 @@ module Zstd
           raise CorruptionError.new("literals length exceeds literals buffer")
         end
         ll_count = ll_len
-        if ll_count > 0
-          state.append_slice(literals.to_unsafe + lit_cursor, ll_count)
-          lit_cursor += ll_count
-        end
-        check_sequence_offset(offset, state, has_dict, window_size)
-        state.append_match(offset.to_i32, ml_len)
+        check_sequence_offset(offset, state, has_dict, window_size, ll_count)
+        state.append_literal_and_match(literals.to_unsafe + lit_cursor, ll_count,
+          offset.to_i32, ml_len)
+        lit_cursor += ll_count
         unless i == last_index
           ll_state = ll_entry.baseline + reader.read_bits_fast(ll_entry.nb_bits).to_i32
           ml_state = ml_entry.baseline + reader.read_bits_fast(ml_entry.nb_bits).to_i32
@@ -927,10 +996,11 @@ module Zstd
 
     @[AlwaysInline]
     private def check_sequence_offset(offset : UInt64, state : FrameState,
-                                      has_dict : Bool, window_size : UInt64) : Nil
+                                      has_dict : Bool, window_size : UInt64,
+                                      pending : Int32 = 0) : Nil
       if has_dict
-        validate_offset(offset, state)
-        available = state.available_history_size
+        validate_offset(offset, state, pending)
+        available = state.available_history_size + pending.to_u64
         if offset > available
           raise CorruptionError.new(
             "match offset #{offset} exceeds dictionary and decoded data " \
@@ -938,7 +1008,7 @@ module Zstd
             "missing or wrong dictionary")
         end
       else
-        check_plain_offset(offset, state, window_size)
+        check_plain_offset(offset, state, window_size, pending)
       end
     end
 
@@ -1051,11 +1121,12 @@ module Zstd
     end
 
     @[AlwaysInline]
-    private def check_plain_offset(offset : UInt64, state : FrameState, window_size : UInt64) : Nil
+    private def check_plain_offset(offset : UInt64, state : FrameState, window_size : UInt64,
+                                   pending : Int32 = 0) : Nil
       if offset == 0 || offset > Int32::MAX.to_u64 || offset > window_size
         raise CorruptionError.new("invalid match offset #{offset}")
       end
-      available = state.decoded_in_frame
+      available = state.decoded_in_frame + pending.to_u64
       if offset > available
         raise CorruptionError.new(
           "match offset #{offset} exceeds decoded data " \
@@ -1065,7 +1136,8 @@ module Zstd
     end
 
     @[AlwaysInline]
-    private def validate_offset(offset : UInt64, state : FrameState) : Nil
+    private def validate_offset(offset : UInt64, state : FrameState,
+                                pending : Int32 = 0) : Nil
       if offset == 0 || offset > Int32::MAX.to_u64
         raise CorruptionError.new("invalid match offset #{offset}")
       end
@@ -1074,16 +1146,16 @@ module Zstd
       # (RFC 8878 section 5); see module docs. Without a dictionary
       # the classic `offset <= window_size` bound applies unchanged.
       if state.dictionary?
-        if state.decoded_in_frame > state.window_size
+        if state.decoded_in_frame + pending.to_u64 > state.window_size
           raise CorruptionError.new(
             "match offset #{offset} references dictionary bytes after " \
             "decoded output surpassed window size #{state.window_size}")
         end
         if offset > state.window_size &&
-           offset > state.available_history_size
+           offset > state.available_history_size + pending.to_u64
           raise CorruptionError.new(
             "match offset #{offset} exceeds dictionary and decoded data " \
-            "(#{state.available_history_size} bytes available); " \
+            "(#{state.available_history_size + pending.to_u64} bytes available); " \
             "missing or wrong dictionary")
         end
       elsif offset > state.window_size

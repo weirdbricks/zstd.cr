@@ -7,3 +7,4 @@
 /.crystal-build-cache/
 /spec/tmp/
 /.minitest_all.*
+*REVIEW*.md

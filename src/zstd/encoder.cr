@@ -70,29 +70,29 @@ module Zstd
 
     CODE_SMALL_LIMIT = 256
 
-    LL_CODE_SMALL = begin
-      table = StaticArray(Int32, CODE_SMALL_LIMIT).new(0)
+    LL_PACKED = begin
+      table = StaticArray(UInt32, CODE_SMALL_LIMIT).new(0_u32)
       code = 0
       i = 0
       while i < CODE_SMALL_LIMIT
         while code + 1 < LL_BASE.size && LL_BASE[code + 1] <= i
           code += 1
         end
-        table[i] = code
+        table[i] = code.to_u32 | (LL_BITS[code].to_u32 << 8) | (LL_BASE[code].to_u32 << 16)
         i += 1
       end
       table
     end
 
-    ML_CODE_SMALL = begin
-      table = StaticArray(Int32, CODE_SMALL_LIMIT).new(0)
+    ML_PACKED = begin
+      table = StaticArray(UInt32, CODE_SMALL_LIMIT).new(0_u32)
       code = 0
       i = 0
       while i < CODE_SMALL_LIMIT
         while code + 1 < ML_BASE.size && ML_BASE[code + 1] <= i
           code += 1
         end
-        table[i] = code
+        table[i] = code.to_u32 | (ML_BITS[code].to_u32 << 8) | (ML_BASE[code].to_u32 << 16)
         i += 1
       end
       table
@@ -468,26 +468,33 @@ module Zstd
                                fast_limit : Int32, anchor : Int32, pos : Int32,
                                head_ptr : Pointer(Int32),
                                hash_shift : Int32, max_offset : Int32) : {Int32, Int32}
+      head_limit = pos + FLAT_PROBE_BYTES
+      head_limit = fast_limit if head_limit > fast_limit
+      tail_start = fast_limit - FLAT_PROBE_BYTES
+      tail_start = head_limit if tail_start < head_limit
+      found = 0
+      probing_tail = false
       while pos < fast_limit
+        if found == 0 && !probing_tail && pos >= head_limit
+          probing_tail = true
+          pos = tail_start if tail_start > pos
+          next
+        end
         key = (data_ptr + pos).as(UInt64*)[0] & KEY_MASK
         h = hash_key(key, hash_shift)
         head_value = head_ptr[h]
         head_ptr[h] = pos + 1
         if head_value > 0
-          candidate = head_value - 1
-          if candidate < pos && pos - candidate <= max_offset &&
-             ((data_ptr + candidate).as(UInt64*)[0] & KEY_MASK) == key
-            remaining = fast_limit + 8 - pos
-            max_len = remaining < MAX_MATCH_LENGTH ? remaining : MAX_MATCH_LENGTH
-            match_len = extend_match(data_ptr, candidate, pos, 5, max_len)
-            if match_len >= 5
-              lit_len = pos - anchor
-              append_literals(data_ptr + anchor, lit_len) if lit_len > 0
-              @seqs << Sequence.new(lit_len, pos - candidate, match_len)
-              pos += match_len
-              anchor = pos
-              next
-            end
+          match_len = flat_match_len(data_ptr, pos, key, head_value - 1,
+            max_offset, fast_limit + 8)
+          if match_len >= 5
+            lit_len = pos - anchor
+            append_literals(data_ptr + anchor, lit_len) if lit_len > 0
+            @seqs << Sequence.new(lit_len, pos - (head_value - 1), match_len)
+            pos += match_len
+            anchor = pos
+            found += 1
+            next
           end
         end
         pos += 1
@@ -495,8 +502,19 @@ module Zstd
       {pos, anchor}
     end
 
-    SEARCH_STRENGTH =                         6
-    KEY_MASK        = 0x0000_00FF_FFFF_FFFF_u64
+    private def flat_match_len(data_ptr : Pointer(UInt8), pos : Int32, key : UInt64,
+                               candidate : Int32, max_offset : Int32,
+                               size : Int32) : Int32
+      return 0 if candidate >= pos || pos - candidate > max_offset
+      return 0 unless ((data_ptr + candidate).as(UInt64*)[0] & KEY_MASK) == key
+      remaining = size - pos
+      max_len = remaining < MAX_MATCH_LENGTH ? remaining : MAX_MATCH_LENGTH
+      extend_match(data_ptr, candidate, pos, 5, max_len)
+    end
+
+    SEARCH_STRENGTH  =                         6
+    KEY_MASK         = 0x0000_00FF_FFFF_FFFF_u64
+    FLAT_PROBE_BYTES =                      8192
 
     private def scan_fast_matches(data_ptr : Pointer(UInt8),
                                   fast_limit : Int32, anchor : Int32, pos : Int32,
@@ -594,7 +612,25 @@ module Zstd
         bigger.to_unsafe.copy_from(@lit_buf.to_unsafe, size) if size > 0
         @lit_buf = bigger
       end
-      (@lit_buf.to_unsafe + size).copy_from(src, n)
+      dst = @lit_buf.to_unsafe + size
+      if n >= 64
+        dst.copy_from(src, n)
+      else
+        i = 0
+        while i + 8 <= n
+          (dst + i).as(UInt64*)[0] = (src + i).as(UInt64*)[0]
+          i += 8
+        end
+        if i + 4 <= n
+          (dst + i).as(UInt32*)[0] = (src + i).as(UInt32*)[0]
+          i += 4
+        end
+        if i + 2 <= n
+          (dst + i).as(UInt16*)[0] = (src + i).as(UInt16*)[0]
+          i += 2
+        end
+        dst[i] = src[i] if i < n
+      end
       @lit_size = needed
     end
 
@@ -697,99 +733,18 @@ module Zstd
       ((key &* 0x9E3779B185EBCA87_u64) >> hash_shift).to_i32
     end
 
-    @[AlwaysInline]
-    private def ll_code_for(length : Int32) : {Int32, Int32, Int32}
-      code = if length < CODE_SMALL_LIMIT
-               LL_CODE_SMALL[length]
-             else
-               lo = 0
-               hi = LL_BASE.size - 1
-               while lo < hi
-                 mid = (lo + hi + 1) >> 1
-                 if length >= LL_BASE[mid]
-                   lo = mid
-                 else
-                   hi = mid - 1
-                 end
-               end
-               lo
-             end
-      bits = LL_BITS[code]
-      {code, bits, length - LL_BASE[code]}
-    end
-
-    @[AlwaysInline]
-    private def ml_code_for(length : Int32) : {Int32, Int32, Int32}
-      code = if length < CODE_SMALL_LIMIT
-               ML_CODE_SMALL[length]
-             else
-               lo = 0
-               hi = ML_BASE.size - 1
-               while lo < hi
-                 mid = (lo + hi + 1) >> 1
-                 if length >= ML_BASE[mid]
-                   lo = mid
-                 else
-                   hi = mid - 1
-                 end
-               end
-               lo
-             end
-      bits = ML_BITS[code]
-      {code, bits, length - ML_BASE[code]}
-    end
-
-    # Chooses the offset value to emit for a match at *offset* with
-    # *literals_length* literals, given the decoder's current repeat
-    # offsets {r1, r2, r3}. This is the inverse of the decoder's
-    # resolution (see `Decoder#resolve_offset`): when one of the
-    # repeat codes 1..3 would resolve to exactly *offset*, that code
-    # is emitted instead of the explicit offset (`offset + 3`).
-    # The literals-length-zero rules differ: code 1 selects r2,
-    # code 2 selects r3, and code 3 selects `r1 - 1` (only valid
-    # when `r1 > 1`, so it can never match a real offset of 0).
-    @[AlwaysInline]
-    private def offset_value_for(offset : Int32, literals_length : Int32,
-                                 r1 : Int32, r2 : Int32, r3 : Int32) : Int32
-      if literals_length == 0
-        return 1 if offset == r2
-        return 2 if offset == r3
-        return 3 if r1 > 1 && offset == r1 - 1
-      else
-        return 1 if offset == r1
-        return 2 if offset == r2
-        return 3 if offset == r3
-      end
-      offset + 3
-    end
-
-    # Repeat offsets after emitting *offset_value*, mirroring the
-    # decoder's canonical update exactly (explicit values and the
-    # literals-length-zero code 3 shift in the resolved offset;
-    # repeat codes 1 and 2 rotate the existing slots).
-    @[AlwaysInline]
-    private def updated_repeats(offset_value : Int32, literals_length : Int32,
-                                r1 : Int32, r2 : Int32, r3 : Int32) : {Int32, Int32, Int32}
-      return {offset_value - 3, r1, r2} if offset_value > 3
-      if literals_length == 0
-        case offset_value
-        when 1 then {r2, r1, r3}
-        when 2 then {r3, r1, r2}
-        else        {r1 - 1, r1, r2}
-        end
-      else
-        case offset_value
-        when 1 then {r1, r2, r3}
-        when 2 then {r2, r1, r3}
-        else        {r3, r1, r2}
+    private def binary_code(base : Array(Int32), length : Int32) : Int32
+      lo = 0
+      hi = base.size - 1
+      while lo < hi
+        mid = (lo + hi + 1) >> 1
+        if length >= base[mid]
+          lo = mid
+        else
+          hi = mid - 1
         end
       end
-    end
-
-    @[AlwaysInline]
-    private def of_code_for(offset_value : Int32) : {Int32, Int32, Int32}
-      code = offset_value.bit_length - 1
-      {code, code, offset_value - (1 << code)}
+      lo
     end
 
     private def build_compressed_block(literals : Bytes, sequences : Array(Sequence),
@@ -805,6 +760,47 @@ module Zstd
       ll_s.ensure(n, 36)
       of_s.ensure(n, 32)
       ml_s.ensure(n, 53)
+      extras_bits, new_repeats = compute_sequence_codes(sequences, n, repeats, ll_s, of_s, ml_s)
+      io = @block_io
+      io.clear
+      write_best_literals_section(io, literals, raw_literals_only)
+      # Lower bound on the sequences section: the extra bits written
+      # verbatim plus a conservative floor for the FSE state/update
+      # bits and headers. When even that floor cannot beat the raw
+      # block, skip entropy coding entirely (the caller emits raw).
+      floor = io.bytesize + ((extras_bits + 7) >> 3) + (n * 3) // 2 + 32
+      return {nil, repeats, tables} if floor >= chunk_size
+      ll_plan = FSE.plan_encoding(Slice.new(ll_s.codes.to_unsafe, n), 35, 9,
+        FSE::DecodeTable.predefined_literals_length, tables.ll_table, ll_s.updates, ll_s.freq)
+      of_plan = FSE.plan_encoding(Slice.new(of_s.codes.to_unsafe, n), 31, 8,
+        FSE::DecodeTable.predefined_offset, tables.of_table, of_s.updates, of_s.freq)
+      ml_plan = FSE.plan_encoding(Slice.new(ml_s.codes.to_unsafe, n), 52, 9,
+        FSE::DecodeTable.predefined_match_length, tables.ml_table, ml_s.updates, ml_s.freq)
+      ll_state = ll_plan.initial_state
+      of_state = of_plan.initial_state
+      ml_state = ml_plan.initial_state
+      writer = @writer
+      writer.reset
+      writer.reserve(n * 20 + 64)
+      write_sequence_stream(writer, n, ll_s, of_s, ml_s, ll_plan, of_plan, ml_plan)
+      ml_log = ml_plan.table.accuracy_log
+      of_log = of_plan.table.accuracy_log
+      ll_log = ll_plan.table.accuracy_log
+      writer.write_bits_fast(ml_state.to_u64, ml_log)
+      writer.write_bits_fast(of_state.to_u64, of_log)
+      writer.write_bits_fast(ll_state.to_u64, ll_log)
+      bitstream = writer.finish_slice
+      write_sequences_header(io, n)
+      write_sequence_tables(io, ll_plan, of_plan, ml_plan)
+      io.write(bitstream)
+      new_tables = tables.with_tables(ll_plan.table, of_plan.table, ml_plan.table)
+      {io.to_slice, new_repeats, new_tables}
+    end
+
+    private def compute_sequence_codes(sequences : Array(Sequence), n : Int32,
+                                       repeats : {Int32, Int32, Int32},
+                                       ll_s : SeqScratch, of_s : SeqScratch,
+                                       ml_s : SeqScratch) : {Int32, {Int32, Int32, Int32}}
       ll_freq_ptr = ll_s.freq.to_unsafe
       of_freq_ptr = of_s.freq.to_unsafe
       ml_freq_ptr = ml_s.freq.to_unsafe
@@ -826,11 +822,33 @@ module Zstd
       i = 0
       while i < n
         seq = sequences_ptr[i]
-        ll_code, ll_bits, ll_extra = ll_code_for(seq.literals_length)
-        ml_code, ml_bits, ml_extra = ml_code_for(seq.match_length)
-        offset_value = offset_value_for(seq.offset, seq.literals_length, r1, r2, r3)
-        r1, r2, r3 = updated_repeats(offset_value, seq.literals_length, r1, r2, r3)
-        of_code, of_bits, of_extra = of_code_for(offset_value)
+        ll_len = seq.literals_length
+        ml_len = seq.match_length
+        if ll_len < CODE_SMALL_LIMIT
+          v = LL_PACKED[ll_len]
+          ll_code = (v & 0xFF).to_i32
+          ll_bits = ((v >> 8) & 0xFF).to_i32
+          ll_extra = ll_len - (v >> 16).to_i32
+        else
+          ll_code = binary_code(LL_BASE, ll_len)
+          ll_bits = LL_BITS[ll_code]
+          ll_extra = ll_len - LL_BASE[ll_code]
+        end
+        if ml_len < CODE_SMALL_LIMIT
+          v = ML_PACKED[ml_len]
+          ml_code = (v & 0xFF).to_i32
+          ml_bits = ((v >> 8) & 0xFF).to_i32
+          ml_extra = ml_len - (v >> 16).to_i32
+        else
+          ml_code = binary_code(ML_BASE, ml_len)
+          ml_bits = ML_BITS[ml_code]
+          ml_extra = ml_len - ML_BASE[ml_code]
+        end
+        offset_value, next_repeats = resolve_repeat_state(seq.offset, ll_len, r1, r2, r3)
+        r1, r2, r3 = next_repeats
+        of_code = offset_value.bit_length - 1
+        of_bits = of_code
+        of_extra = offset_value - (1 << of_code)
         extras_bits += ll_bits + ml_bits + of_bits
         ll_codes_ptr[i] = ll_code
         ll_freq_ptr[ll_code] += 1
@@ -846,32 +864,43 @@ module Zstd
         of_bits_ptr[i] = of_bits
         i += 1
       end
-      io = @block_io
-      io.clear
-      write_best_literals_section(io, literals, raw_literals_only)
-      # Lower bound on the sequences section: the extra bits written
-      # verbatim plus a conservative floor for the FSE state/update
-      # bits and headers. When even that floor cannot beat the raw
-      # block, skip entropy coding entirely (the caller emits raw).
-      floor = io.bytesize + ((extras_bits + 7) >> 3) + (n * 3) // 2 + 32
-      return {nil, repeats, tables} if floor >= chunk_size
-      ll_plan = FSE.plan_encoding(Slice.new(ll_codes_ptr, n), 35, 9,
-        FSE::DecodeTable.predefined_literals_length, tables.ll_table, ll_s.updates, ll_s.freq)
-      of_plan = FSE.plan_encoding(Slice.new(of_codes_ptr, n), 31, 8,
-        FSE::DecodeTable.predefined_offset, tables.of_table, of_s.updates, of_s.freq)
-      ml_plan = FSE.plan_encoding(Slice.new(ml_codes_ptr, n), 52, 9,
-        FSE::DecodeTable.predefined_match_length, tables.ml_table, ml_s.updates, ml_s.freq)
-      ll_state = ll_plan.initial_state
-      ll_updates = ll_plan.packed_updates
-      of_state = of_plan.initial_state
-      of_updates = of_plan.packed_updates
-      ml_state = ml_plan.initial_state
-      ml_updates = ml_plan.packed_updates
-      ll_updates_ptr = ll_updates.to_unsafe
-      of_updates_ptr = of_updates.to_unsafe
-      ml_updates_ptr = ml_updates.to_unsafe
-      writer = @writer
-      writer.reset
+      {extras_bits, {r1, r2, r3}}
+    end
+
+    # Offset value to emit for a match at *offset* after *ll_len*
+    # literals and the repeat offsets that follow, mirroring the
+    # decoder's resolution and canonical update exactly.
+    @[AlwaysInline]
+    private def resolve_repeat_state(offset : Int32, ll_len : Int32,
+                                     r1 : Int32, r2 : Int32,
+                                     r3 : Int32) : {Int32, {Int32, Int32, Int32}}
+      if ll_len == 0
+        return {1, {r2, r1, r3}} if offset == r2
+        return {2, {r3, r1, r2}} if offset == r3
+        return {3, {r1 - 1, r1, r2}} if r1 > 1 && offset == r1 - 1
+      else
+        return {1, {r1, r2, r3}} if offset == r1
+        return {2, {r2, r1, r3}} if offset == r2
+        return {3, {r3, r1, r2}} if offset == r3
+      end
+      {offset + 3, {offset, r1, r2}}
+    end
+
+    private def write_sequence_stream(writer : BitWriter, n : Int32,
+                                      ll_s : SeqScratch, of_s : SeqScratch,
+                                      ml_s : SeqScratch,
+                                      ll_plan : FSE::EncodePlan,
+                                      of_plan : FSE::EncodePlan,
+                                      ml_plan : FSE::EncodePlan) : Nil
+      ll_extra_ptr = ll_s.extra.to_unsafe
+      ll_bits_ptr = ll_s.bits.to_unsafe
+      of_extra_ptr = of_s.extra.to_unsafe
+      of_bits_ptr = of_s.bits.to_unsafe
+      ml_extra_ptr = ml_s.extra.to_unsafe
+      ml_bits_ptr = ml_s.bits.to_unsafe
+      ll_updates_ptr = ll_plan.packed_updates.to_unsafe
+      of_updates_ptr = of_plan.packed_updates.to_unsafe
+      ml_updates_ptr = ml_plan.packed_updates.to_unsafe
       i = n - 1
       while i >= 0
         ll_extra = ll_extra_ptr[i]
@@ -897,18 +926,6 @@ module Zstd
         end
         i -= 1
       end
-      ml_log = ml_plan.table.accuracy_log
-      of_log = of_plan.table.accuracy_log
-      ll_log = ll_plan.table.accuracy_log
-      writer.write_bits_fast(ml_state.to_u64, ml_log)
-      writer.write_bits_fast(of_state.to_u64, of_log)
-      writer.write_bits_fast(ll_state.to_u64, ll_log)
-      bitstream = writer.finish
-      write_sequences_header(io, n)
-      write_sequence_tables(io, ll_plan, of_plan, ml_plan)
-      io.write(bitstream)
-      new_tables = tables.with_tables(ll_plan.table, of_plan.table, ml_plan.table)
-      {io.to_slice, {r1, r2, r3}, new_tables}
     end
 
     # Sequences section header byte: LL mode bits [7:6], offset

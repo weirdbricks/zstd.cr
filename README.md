@@ -970,21 +970,27 @@ fixtures at level 3, using release builds:
 
 | pattern | input | zstd.cr bytes | stock bytes | ratio | zstd.cr compress | stock compress | zstd.cr decompress | stock decompress |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| text-like | 65,536 | 10,128 | 10,663 | 0.1545x | 1.07ms | 2.92ms | 0.13ms | 1.74ms |
-| repetitive | 65,536 | 38 | 37 | 0.0006x | 0.38ms | 2.85ms | 0.02ms | 1.80ms |
-| random | 65,536 | 65,550 | 65,549 | 1.0002x | 0.71ms | 3.16ms | 0.01ms | 1.89ms |
-| zeros | 65,536 | 15 | 23 | 0.0002x | 0.01ms | 2.89ms | 0.02ms | 1.86ms |
-| text-like | 1,048,576 | 160,122 | 168,071 | 0.1527x | 10.11ms | 7.70ms | 1.62ms | 4.31ms |
-| repetitive | 1,048,576 | 229 | 121 | 0.0002x | 2.06ms | 4.57ms | 0.24ms | 3.36ms |
-| random | 1,048,576 | 1,048,613 | 1,048,610 | 1.0000x | 6.05ms | 6.39ms | 0.30ms | 4.23ms |
-| zeros | 1,048,576 | 45 | 51 | 0.0000x | 0.14ms | 4.67ms | 0.24ms | 3.34ms |
+| text-like | 65,536 | 10,518 | 10,663 | 0.1605x | 0.83ms | 3.11ms | 0.13ms | 2.17ms |
+| repetitive | 65,536 | 38 | 37 | 0.0006x | 0.30ms | 2.71ms | 0.04ms | 1.90ms |
+| random | 65,536 | 65,550 | 65,549 | 1.0002x | 0.27ms | 3.30ms | 0.04ms | 2.17ms |
+| zeros | 65,536 | 15 | 23 | 0.0002x | 0.23ms | 2.96ms | 0.02ms | 1.92ms |
+| text-like | 1,048,576 | 165,225 | 168,071 | 0.1576x | 8.16ms | 7.48ms | 1.95ms | 3.99ms |
+| repetitive | 1,048,576 | 117 | 121 | 0.0001x | 1.39ms | 4.77ms | 0.29ms | 3.62ms |
+| random | 1,048,576 | 1,048,613 | 1,048,610 | 1.0000x | 1.62ms | 6.35ms | 0.15ms | 4.36ms |
+| zeros | 1,048,576 | 45 | 51 | 0.0000x | 0.34ms | 4.94ms | 0.31ms | 3.61ms |
 
 Stock timings include `zstd` CLI process startup, so small-file rows flatter
-zstd.cr; at 1 MiB zstd.cr compression is roughly 2x slower than the stock
-CLI on text-like data and at or below the CLI process time on random,
-repetitive, and zero data, while decompression is comparable or faster on
-all these fixtures, with slightly better compression ratio on text-like
-data. The pure Crystal
+zstd.cr. At 1 MiB zstd.cr compression on text-like data is close to the CLI's
+total time (roughly 2ms of which is process startup), and decompression is
+faster than the CLI on every fixture here. Incompressible (`random`) blocks are
+detected with a bounded scan and emitted raw, so they compress faster than the
+CLI and decompress at memory speed. zstd.cr keeps a slightly better compression
+ratio on text-like data (1.7% smaller at 1 MiB). On large text-like inputs the
+gap widens -- at 16 MiB, level 3 compresses at ~142 MB/s against the CLI's
+~465 MB/s while producing 1.6% smaller output, and decompression runs at
+~627 MB/s against ~702 MB/s (`bench/throughput.cr`); the CLI still wins raw
+compression throughput on highly compressible text because the pure Crystal
+match search deliberately buys ratio with probes. The pure Crystal
 implementation favours a small, clear codebase over speed; see
 `bench/compare.cr` to reproduce (override sizes/levels with `--size` / `--level`).
 
