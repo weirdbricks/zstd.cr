@@ -393,8 +393,12 @@ go through one-shot `Zstd.decompress`.
 
 `just bench-compare` (`bench/compare.cr`) benchmarks zstd.cr against
 the stock `zstd` CLI (v1.5.7) at level 3 on shared fixtures, with the CLI
-pinned to one worker (`-T1`). Stock timings include CLI process startup,
-which flatters small-file rows:
+pinned to one worker (`-T1`). The zstd.cr columns are in-process library
+timings (the compress/decompress calls including result allocation); the
+stock columns are end-to-end CLI invocations and include process startup
+and stdin/stdout pipe transport. Both are means over repeated runs with
+no overhead subtracted, so the stock columns are not codec-only and the
+process/transport cost flatters small-file rows:
 
 | pattern | input | zstd.cr bytes | stock bytes | ratio | zstd.cr compress | stock compress | zstd.cr decompress | stock decompress |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -408,19 +412,23 @@ which flatters small-file rows:
 | zeros | 1,048,576 | 45 | 51 | 0.0000x | 0.18ms | 4.32ms | 0.14ms | 3.25ms |
 
 At 1 MiB, zstd.cr's output is smaller than the CLI's on text-like data
-(6.5%) and its decompression is faster on every fixture. On large
-text-like inputs zstd.cr now leads both the single-threaded CLI
-(`-T1`) and in-process libzstd (level 3, 16 MiB: ~635 MB/s compress vs
-~347 MB/s CLI and ~473 MB/s libzstd; decompression ~1,350 vs ~770 and
-~1,243 MB/s). Incompressible data is detected with a bounded scan and
-emitted raw. Run `just bench-throughput` for MB/s figures on large
-inputs, or pass `--size`/`--level`/`--workers` to `bench/compare.cr` and
-`bench/throughput.cr` (the multithreaded columns use the stock CLI's
-default worker count and zstd.cr's opt-in `workers:`, default 4).
-With 4 workers at level 1 on 16 MiB text-like data, zstd.cr compresses at
-~1,530 MB/s versus ~854 MB/s for the stock CLI in its default
-multithreaded mode (single-threaded: ~610 MB/s), producing one standard
-frame of the same size.
+(6.5%) and its decompression is faster on every fixture. Incompressible
+data is detected with a bounded scan and emitted raw. Run
+`just bench-throughput` for MB/s figures on large inputs; every column
+there reports the best of the same number of repetitions with no
+overhead subtraction, comparing in-process zstd.cr calls against full
+end-to-end zstd CLI invocations (process startup and stdin/stdout
+transport included for stock), so neither column is a codec-only
+measurement. Pass `--size`/`--level`/`--workers` to `bench/compare.cr`
+and `bench/throughput.cr` (negative levels are passed to the stock CLI
+as `--fast=N`); the multithreaded columns use the stock CLI's default
+worker count and zstd.cr's opt-in `workers:` (default 4). On 16 MiB
+text-like data at level 3, zstd.cr's in-process call reaches ~550 MB/s
+compress and ~1,270 MB/s decompress versus ~300 MB/s and ~640 MB/s for
+the end-to-end single-threaded CLI. With 4 workers at level 1 on that
+fixture, zstd.cr compresses at ~1,440 MB/s versus ~720 MB/s for the
+stock CLI in its default multithreaded mode (single-threaded: ~383
+MB/s), producing one standard frame.
 
 ### Compared with didactic-drunk/zstd.cr
 
