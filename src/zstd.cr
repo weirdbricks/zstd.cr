@@ -72,9 +72,10 @@ module Zstd
   # engine (there is no feature flag that could exclude it).
   SUPPORTS_LIBZSTD_COMPAT = true
 
-  # *dictionary* (optional raw-content dictionary) seeds match
-  # history with bytes preceding the input; it is never emitted and
-  # the checksum/FCS cover only `data`. See `Encoder`.
+  # *dictionary* (optional raw or formatted dictionary) seeds match
+  # history with its content bytes preceding the input; dictionary
+  # bytes are never emitted and the checksum/FCS cover only `data`.
+  # See `Encoder`.
   def self.compress(data : Bytes, level : Int32 = DEFAULT_LEVEL,
                     checksum : Bool = true, dictionary : Bytes? = nil,
                     workers : Int32 = 1) : Bytes
@@ -89,10 +90,11 @@ module Zstd
       dictionary: dictionary, workers: workers)
   end
 
-  # *dictionary* (optional raw-content dictionary) seeds match
-  # history preceding every frame's output; dictionary bytes are not
-  # counted in the output, `max_size`, FCS, or checksum. See
-  # `Decoder`/`StreamingDecoder` for window semantics and errors.
+  # *dictionary* (optional raw or formatted dictionary) seeds match
+  # history with its content bytes preceding every frame's output;
+  # dictionary bytes are not counted in the output, `max_size`, FCS,
+  # or checksum. See `Decoder`/`StreamingDecoder` for window semantics
+  # and errors.
   def self.decompress(data : Bytes, max_size : Int32? = nil,
                       max_window_size : UInt64 = DEFAULT_MAX_WINDOW_SIZE,
                       verify_checksum : Bool = true,

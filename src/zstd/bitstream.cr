@@ -164,8 +164,8 @@ module Zstd
     end
 
     # Rewinds the writer for reuse, keeping the allocated buffer.
-    # Any `Bytes` previously returned by `finish` or `finish_slice` is
-    # invalid afterwards.
+    # Any `Bytes` previously returned by `finish_slice` is invalid
+    # afterwards; `finish` returns an owned copy that remains valid.
     def reset : Nil
       @length = 0
       @bit_buf = 0_u64
@@ -327,6 +327,9 @@ module Zstd
       write_bits((bit & 1).to_u64, 1)
     end
 
+    # Finalizes the writer and returns an owned copy of the encoded
+    # bytes that remains valid after `reset`. Idempotent; after this
+    # call writes are rejected.
     def finish : Bytes
       if finished = @finished
         raise Error.new("bit writer already finalized by finish_slice") if @finished_via_slice

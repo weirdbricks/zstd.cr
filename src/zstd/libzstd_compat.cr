@@ -49,15 +49,18 @@ module Zstd
   # `src.data[src.pos...src.size]`, writes into
   # `dst.data[dst.pos...dst.size]`, and advances both `pos` fields to
   # the new cursors, so the caller's loop is the familiar C shape:
-  # reset `pos = 0` (or keep advancing `size` over fresh bytes), call,
-  # check the return value, repeat. Buffers are reference types (like
-  # the C structs passed by pointer): `pos` mutations are visible to
-  # the caller with no return-value plumbing, and one backing slice
-  # can be shared by several buffer objects. The convenience `data`
-  # overloads build temporary buffers positioned at 0, equivalent to
-  # the struct form with fresh positions; use the struct form when
-  # `pos` must be preserved across calls (partial output space, input
-  # tails, draining).
+  # call, check the return value, repeat. `data` and `size` are
+  # read-only getters; to move to fresh bytes, construct a new
+  # `InBuffer.new(next_chunk)` / `OutBuffer.new(next_buffer)` over the
+  # new slice (or call `reset` to rewind `pos` to 0 for the same
+  # slice). Buffers are reference types (like the C structs passed by
+  # pointer): `pos` mutations are visible to the caller with no
+  # return-value plumbing, and one backing slice can be shared by
+  # several buffer objects. The convenience `data` overloads build
+  # temporary buffers positioned at 0, equivalent to the struct form
+  # with fresh positions; use the struct form when `pos` must be
+  # preserved across calls (partial output space, input tails,
+  # draining).
   module LibZstd
     # Compression levels accepted by this library, as reported by
     # libzstd's `ZSTD_minCLevel()`/`ZSTD_maxCLevel()`. Matches the
@@ -271,8 +274,9 @@ module Zstd
     class CCtx
       getter level : Int32
       getter? checksum_enabled : Bool
-      # Raw-content dictionary configured for this context, if any
-      # (copied; re-seeded by `reset`, retained across `set_level`).
+      # Dictionary content bytes configured for this context, if any
+      # (raw content for formatted dictionaries; copied; re-seeded by
+      # `reset`, retained across `set_level`).
       getter dictionary : Bytes?
       # Parsed dictionary (raw content for formatted dictionaries);
       # see `Dictionary`. The underlying encoder emits the formatted
