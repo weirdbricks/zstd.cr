@@ -60,6 +60,14 @@ Hard constraints:
   weight decoder).
 - `src/zstd/decoder.cr` frame/block decoding, literals and sequences,
   repeat offsets, checksum and limit enforcement, `decompress_to_io`.
+  Whole-frame buffered (issue #53): `decode_frame` decodes all blocks of
+  a frame into one frame-sized buffer and validates checksum/FCS before
+  returning it, so `decompress_to_io` writes each frame only after it
+  fully succeeds (no partial writes within a frame; earlier complete
+  concatenated frames are already written) and peak memory is
+  O(frame size). Documented in README's `decompress_to_io` section;
+  bounded-memory users should use `StreamingDecoder`. Do not describe
+  `decompress_to_io` as bounded-memory streaming.
 - `src/zstd/encoder.cr` frame/block encoding, LZ77 match finder,
   sequence emission (custom/RLE/predefined/repeat FSE tables via
   `FSE.plan_encoding`, previous-block tables kept per frame for repeat

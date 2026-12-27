@@ -1,4 +1,16 @@
 module Zstd
+  # One-shot frame decoder used by `Zstd.decompress` and
+  # `Zstd.decompress_to_io`.
+  #
+  # Decoding is whole-frame buffered: every block of a standard frame is
+  # decoded into one frame-sized output buffer, and the frame's checksum
+  # and declared content size are validated before any of that frame's
+  # bytes are exposed. `decompress_to_io` therefore writes one frame at a
+  # time only after that frame succeeds: a corrupt checksum, content-size
+  # mismatch, or truncation writes nothing for the failing frame (frames
+  # completed earlier in concatenated input have already been written),
+  # but memory is still O(frame size), not bounded. For bounded memory
+  # use `Zstd::StreamingDecoder` instead.
   class Decoder
     LL_BASE = [0, 1, 2, 3, 4, 5, 6, 7,
                8, 9, 10, 11, 12, 13, 14, 15,
@@ -541,6 +553,12 @@ module Zstd
       parsed ? parsed.id : 0_u32
     end
 
+    # Decode all frames in *data* into a single returned buffer.
+    #
+    # Each standard frame is decoded into its own frame-sized buffer
+    # (validated for checksum/content size) before being combined or
+    # returned, so requires O(frame size) memory. For bounded memory use
+    # `Zstd::StreamingDecoder`.
     def decompress(data : Bytes) : Bytes
       validate_max_size!
       if data.empty?
@@ -581,6 +599,21 @@ module Zstd
       end
     end
 
+    # Decode all frames in *data*, writing decoded bytes to *output* and
+    # returning the total number of bytes written.
+    #
+    # Despite the streaming-looking API this is not a bounded-memory
+    # operation: each standard frame is decoded into a whole-frame buffer
+    # (blocks, match history, checksum, and content-size validation) and
+    # only then written to *output*. Concatenated frames avoid one
+    # aggregate buffer, but each individual frame is still buffered in
+    # full, so peak memory is O(frame size). A corrupt checksum,
+    # content-size mismatch, or truncation raises before writing anything
+    # for the failing frame; frames completed earlier in the input have
+    # already been written. There are no partial writes within a frame.
+    #
+    # For bounded memory (one block plus the match window) use
+    # `Zstd::StreamingDecoder` instead.
     def decompress_to_io(data : Bytes, output : IO) : UInt64
       validate_max_size!
       if data.empty?

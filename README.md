@@ -59,11 +59,24 @@ original = Zstd.decompress(
   verify_checksum: true)
 ```
 
-To stream decoded bytes to an `IO` instead of building one big buffer:
+To decode directly into an `IO` instead of returning a `Bytes` buffer:
 
 ```crystal
 written = Zstd.decompress_to_io(compressed, IO::Memory.new) # => UInt64
 ```
+
+`decompress_to_io` is still whole-frame buffered, not bounded-memory
+streaming: each standard frame is decoded into a frame-sized buffer
+(blocks plus match history), its checksum and declared content size are
+validated, and only then is that frame's output written to the `IO`.
+Concatenated frames do not build one aggregate buffer, but every
+individual frame is buffered in full, so peak memory is O(frame size).
+A corrupt checksum/content size or truncated frame raises before any of
+that frame's bytes are written (complete frames earlier in the input
+have already been written); there are no partial writes within a frame.
+If you need bounded memory (one block plus the match window) or
+incremental output, use `Zstd::StreamingDecoder` (see
+[Streaming](#streaming)).
 
 ### Looking at a frame
 
