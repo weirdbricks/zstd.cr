@@ -277,6 +277,12 @@ managing slices at all. Because output is always a prefix of the
 unlimited-buffer byte stream, results don't depend on how you chunk
 input or size your buffers — down to 1-byte input and 1-byte output.
 
+The streaming encoder keeps persistent match history and hash chains
+across blocks (inserting only newly appended positions, bounded by the
+declared window), and falls back to raw blocks for incompressible or
+unprofitable blocks just like the one-shot encoder; history, repeat
+offsets, and previous-block FSE tables still reset per frame as above.
+
 ## Dictionaries
 
 Pass `dictionary:` (a `Bytes?`) to `Zstd.compress`/`decompress`, the

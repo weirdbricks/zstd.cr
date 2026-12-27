@@ -137,13 +137,25 @@ Hard constraints:
   tables persist across blocks within a frame and reset on
   `reset`/`close`/`abandon`, and only advance when a compressed block
   is actually emitted (raw fallbacks leave them untouched, like repeat
-  offsets). Match-finder history policy: the hash chains for each block
-  are built over `_history` retained from previous blocks/`feed` calls
-  (so repeats across feed and 128 KiB block boundaries match), then
-  `_history` is trimmed to the most recent `window_size` bytes
-  (`#history_size` exposes the retained count, always `<= window_size`;
-  `find_match` also rejects offsets `> window_size`, offset == window
-  is legal). History is per frame: `reset` clears it (and repeat
+  offsets). Match-finder history policy: the encoder keeps a circular
+  byte ring and persistent absolute-position hash chains across blocks
+  and `feed` calls (so repeats across feed and 128 KiB block boundaries
+  match), inserting only newly appended positions and reusing the ring,
+  chain and block scratch buffers (issue #51). Capacity grows lazily to
+  the declared `window_size` plus one block, visible history is
+  logically trimmed to the most recent `window_size` bytes after each
+  block (`#history_size` exposes the retained count, always
+  `<= window_size`; `find_match` rejects offsets `> window_size`;
+  offset == window is legal and the chain ring is sized/aligned to avoid
+  the #72 aliasing at exactly that boundary; absolute positions are
+  rebased before Int32 overflow on multi-GiB streams). Per-block
+  incompressibility classification (sampled entropy plus repeated
+  8-byte check, guarded by a sampled history-chain probe so cross-block
+  repeats still match) and the conservative compressed-size floor exit
+  emit raw/RLE blocks without entropy coding, mirroring the one-shot
+  encoder; raw fallbacks still leave repeat offsets/FSE tables untouched
+  while their positions remain available to later blocks' history.
+  History is per frame: `reset` clears it (and repeat
   offsets), and `close`/`abandon` clear it when sealing, so a reused
   encoder never matches into a previous frame. `flush` and `close` write
   non-final blocks only (`Last_Block = 0`); `close` drains pending flushed
@@ -345,8 +357,8 @@ Formatting is enforced separately with `just format-check`.
   `Result#resume_input_offset` (== `input_consumed` for `feed`, 0 for
   `flush`/`finish`/`close`/`abandon`); while `pending_output_size > 0`,
   `feed` consumes no input and only drains. Per-frame state --
-  history (retained in a circular ring capped at the declared window),
-  repeat
+  history (persistent circular ring logically trimmed to the declared
+  window after each block), repeat
   offsets, previous-block FSE tables, incremental XXH64 -- persists
   across `feed`/`flush` boundaries within a frame and resets on
   `reset`/`close`/`abandon`; FSE tables and repeat offsets advance

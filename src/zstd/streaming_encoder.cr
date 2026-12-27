@@ -11,15 +11,19 @@ module Zstd
   # Bounded-output streaming compressor for a single zstd frame at a time.
   #
   # A `StreamingEncoder` keeps long-lived state across calls: the LZ77
-  # match history (a sliding window spanning block boundaries), repeat
-  # offset history, the incremental xxHash64 checksum state, and the frame
-  # header state. After each encoded block the retained LZ77 history is
-  # trimmed to the last `window_size` bytes (at most the declared window,
-  # 8 MiB by default), so memory stays bounded by the window; the hash
-  # chains for a block are built over that retained history, so matches
-  # can reference earlier blocks and earlier `feed` calls, but emitted
-  # offsets never exceed the declared window. History is per frame:
-  # `reset` (and sealing via `close`/`abandon`) clears it. Input can be fed in arbitrary-sized chunks and output is
+  # match history (a circular window spanning block boundaries with
+  # persistent absolute-position hash chains), repeat offset history,
+  # the incremental xxHash64 checksum state, and the frame header state.
+  # Only newly appended positions are inserted into the chains; retained
+  # history is logically trimmed to the last `window_size` bytes (at most
+  # the declared window, 8 MiB by default), so memory stays bounded by the
+  # window and matches can reference earlier blocks and earlier `feed`
+  # calls, while emitted offsets never exceed the declared window. History
+  # is per frame: `reset` (and sealing via `close`/`abandon`) clears it.
+  # Blocks that are incompressible (even against retained history) or
+  # whose conservative compressed-size floor cannot beat a raw block skip
+  # compression and fall back to raw blocks like the one-shot encoder.
+  # Input can be fed in arbitrary-sized chunks and output is
   # written into caller-provided buffers (or an `IO`) under a bounded cap:
   # a call never produces more output than the supplied buffer holds, and
   # it reports how much input it consumed and output it produced.
@@ -254,6 +258,20 @@ module Zstd
     # up to the nearest representable window descriptor value.
     getter window_size : UInt64
 
+    @incomp_seen : Array(UInt64)?
+    @dictionary_seed : Bytes
+    @data_ring : Bytes
+    @data_mask : Int32
+    @prev : Array(Int32)
+    @chain_mask : Int32
+    @head : Array(Int32)
+    @inserted_pos : Int32
+    @abs_end : Int32
+    @history_size : Int32
+    @literal_io : IO::Memory
+    @sequences : Array(Sequence)
+    @block_build_io : IO::Memory
+
     HASH_LOG          = 16
     HASH_SIZE         = 1 << HASH_LOG
     WINDOW_SIZE       = 8 * 1024 * 1024
@@ -384,7 +402,20 @@ module Zstd
       @pending_input = IO::Memory.new
       @pending_output = IO::Memory.new
       @pending_output_pos = 0
-      @history = seeded_dictionary_history
+      @dictionary_seed = seeded_dictionary_history
+      @data_ring = Bytes.empty
+      @data_mask = 0
+      @prev = Array(Int32).new(0, 0)
+      @chain_mask = 0
+      @head = Array(Int32).new(HASH_SIZE, 0)
+      @inserted_pos = 0
+      @abs_end = 0
+      @history_size = 0
+      @incomp_seen = nil
+      @literal_io = IO::Memory.new
+      @sequences = Array(Sequence).new
+      @block_build_io = IO::Memory.new
+      reset_frame_history
       @repeat_offsets = initial_repeats
       @sequence_tables = SequencesState.new
       @header_emitted = false
@@ -394,6 +425,26 @@ module Zstd
       @total_input_size = 0_u64
       @total_output_size = 0_u64
       @xxh = XXH64::State.new
+    end
+
+    # Resets the persistent history/chain state to the start of a frame,
+    # materializing the configured dictionary tail (if any) at absolute
+    # positions 0...seed.size. Existing ring/prev allocations are reused.
+    private def reset_frame_history : Nil
+      seed = @dictionary_seed
+      @abs_end = seed.size
+      @history_size = seed.size
+      @inserted_pos = 0
+      @head.fill(0)
+      unless seed.empty?
+        if @data_ring.size < seed.size
+          cap = next_power_of_two(seed.size)
+          @data_ring = Bytes.new(cap)
+          @data_mask = cap - 1
+        end
+        ring_write_bytes(0, seed)
+      end
+      nil
     end
 
     # Dictionary ID emitted in the frame header (formatted only).
@@ -530,7 +581,7 @@ module Zstd
     # until `reset`. The dictionary is not emitted and is not counted
     # in `total_input_size` or the checksum.
     def history_size : Int32
-      @history.size
+      @history_size
     end
 
     # Repeat-offset history (three slots) maintained across blocks of
@@ -555,7 +606,7 @@ module Zstd
       @pending_input = IO::Memory.new
       @pending_output.clear
       @pending_output_pos = 0
-      @history = seeded_dictionary_history
+      reset_frame_history
       @repeat_offsets = initial_repeats
       @sequence_tables = SequencesState.new
       @header_emitted = false
@@ -953,7 +1004,10 @@ module Zstd
 
     private def seal_closed : Nil
       @pending_input = IO::Memory.new
-      @history = Bytes.empty
+      @history_size = 0
+      @abs_end = 0
+      @inserted_pos = 0
+      @head.fill(0)
       @repeat_offsets = {1, 4, 8}
       @sequence_tables = SequencesState.new
       @closed = true
@@ -1031,16 +1085,23 @@ module Zstd
     private def write_block(chunk : Bytes, last : Bool) : Nil
       if chunk.empty?
         write_block_header(@pending_output, last, BlockType::RAW, 0)
-        update_history(chunk)
         return
       end
+      if @abs_end > POSITION_REBASE_THRESHOLD
+        rebase_history_positions
+      end
+      chunk_start = @abs_end
+      chunk_end = chunk_start + chunk.size
+      history_start = chunk_start - @history_size
+      prepare_block_data(chunk, chunk_start, history_start)
       if all_same_byte?(chunk)
         write_block_header(@pending_output, last, BlockType::RLE, chunk.size)
         @pending_output.write_byte(chunk[0])
-        update_history(chunk)
+        update_history_size
         return
       end
-      compressed, suffix_repeats, suffix_tables = encode_compressed_block(chunk)
+      ensure_chains(chunk_start, chunk_end, history_start)
+      compressed, suffix_repeats, suffix_tables = encode_compressed_block(chunk, chunk_start, chunk_end)
       if compressed && compressed.size < chunk.size
         write_block_header(@pending_output, last, BlockType::COMPRESSED, compressed.size)
         @pending_output.write(compressed)
@@ -1052,7 +1113,7 @@ module Zstd
         write_block_header(@pending_output, last, BlockType::RAW, chunk.size)
         @pending_output.write(chunk)
       end
-      update_history(chunk)
+      update_history_size
     end
 
     private def effective_max_offset : Int32
@@ -1060,16 +1121,125 @@ module Zstd
       limit > Int32::MAX.to_u64 ? Int32::MAX : limit.to_i32
     end
 
-    private def update_history(chunk : Bytes) : Nil
-      return if chunk.empty?
-
+    private def update_history_size : Nil
       cap = effective_max_offset
-      combined = join_bytes(@history, chunk)
-      @history = if combined.size <= cap
-                   combined
-                 else
-                   combined[combined.size - cap, cap].dup
-                 end
+      @history_size = @abs_end < cap ? @abs_end : cap
+      nil
+    end
+
+    private def next_power_of_two(n : Int32) : Int32
+      size = 1
+      while size < n
+        size <<= 1
+      end
+      size
+    end
+
+    # Ensures the circular byte ring can hold the retained history plus
+    # the new chunk, copying any retained history into a grown ring, then
+    # appends the chunk at absolute positions starting at *chunk_start*.
+    private def prepare_block_data(chunk : Bytes, chunk_start : Int32, history_start : Int32) : Nil
+      required = (chunk_start - history_start) + chunk.size
+      if @data_ring.size < required
+        cap = next_power_of_two(required)
+        new_ring = Bytes.new(cap)
+        new_mask = cap - 1
+        old_ring = @data_ring
+        old_cap = old_ring.size
+        old_mask = @data_mask
+        if old_cap > 0
+          p = history_start
+          while p < chunk_start
+            old_off = p & old_mask
+            new_off = p & new_mask
+            seg = Math.min(chunk_start - p, Math.min(old_cap - old_off, cap - new_off))
+            new_ring[new_off, seg].copy_from(old_ring[old_off, seg])
+            p += seg
+          end
+        end
+        @data_ring = new_ring
+        @data_mask = new_mask
+      end
+      ring_write_bytes(chunk_start, chunk)
+      @abs_end = chunk_start + chunk.size
+      nil
+    end
+
+    private def ring_write_bytes(abs_pos : Int32, src : Bytes) : Nil
+      return if src.empty?
+      offset = abs_pos & @data_mask
+      first = Math.min(src.size, @data_ring.size - offset)
+      @data_ring[offset, first].copy_from(src[0, first])
+      rest = src.size - first
+      if rest > 0
+        @data_ring[0, rest].copy_from(src[first, rest])
+      end
+      nil
+    end
+
+    # Grows/keeps the persistent hash-chain ring so it can address every
+    # legal offset in the current window, rebuilding retained history
+    # only when the ring capacity actually changes, then catches up any
+    # historical positions not yet inserted.
+    private def ensure_chains(chunk_start : Int32, chunk_end : Int32, history_start : Int32) : Nil
+      needed = Math.min(effective_max_offset, chunk_end)
+      new_cap = next_power_of_two(needed)
+      if @prev.size < new_cap
+        @prev = Array(Int32).new(new_cap, 0)
+        @chain_mask = new_cap - 1
+        @head.fill(0)
+        @inserted_pos = history_start
+      elsif @inserted_pos < history_start
+        @inserted_pos = history_start
+      end
+      catch_up_insertion(chunk_start)
+      nil
+    end
+
+    private def catch_up_insertion(limit : Int32) : Nil
+      while @inserted_pos < limit && @inserted_pos + 2 < @abs_end
+        insert_at(@inserted_pos)
+        @inserted_pos += 1
+      end
+      nil
+    end
+
+    private def scan_insert(pos : Int32) : Nil
+      return if pos + 2 >= @abs_end
+      insert_at(pos)
+      @inserted_pos = pos + 1 if pos == @inserted_pos
+      nil
+    end
+
+    private def insert_at(pos : Int32) : Nil
+      h = hash3_at(pos)
+      @prev[pos & @chain_mask] = @head[h]
+      @head[h] = pos + 1
+      nil
+    end
+
+    # Rebases absolute positions before they approach Int32 overflow so
+    # arbitrarily long streams keep working with 32-bit position links.
+    private def rebase_history_positions : Nil
+      len = @history_size
+      old_start = @abs_end - len
+      saved = Bytes.new(len)
+      p = 0
+      while p < len
+        saved[p] = @data_ring[(old_start + p) & @data_mask]
+        p += 1
+      end
+      unless saved.empty?
+        if @data_ring.size < saved.size
+          cap = next_power_of_two(saved.size)
+          @data_ring = Bytes.new(cap)
+          @data_mask = cap - 1
+        end
+        ring_write_bytes(0, saved)
+      end
+      @abs_end = len
+      @inserted_pos = 0
+      @head.fill(0)
       nil
     end
 
@@ -1102,70 +1272,156 @@ module Zstd
       end
     end
 
-    # Encodes *chunk* as a compressed block payload, allowing matches
-    # into `@history` (the sliding window from previous blocks).
-    # Repeat-offset codes are chosen from a *tentative* copy of
-    # `@repeat_offsets` (seeded from the committed state, so repeat
-    # state persists across blocks within the frame); the resulting
-    # state is returned alongside the payload and committed by the
-    # caller only if the block is actually emitted compressed. If
-    # the caller falls back to a raw block the decoder never sees
-    # these sequences, so its repeat state must not move.
-    private def encode_compressed_block(chunk : Bytes) : {Bytes?, {Int32, Int32, Int32}, SequencesState}
-      history_size = @history.size
-      combined = join_bytes(@history, chunk)
-      len = combined.size
-      literals = IO::Memory.new
-      sequences = [] of Sequence
-      head = Array(Int32).new(HASH_SIZE, -1)
-      prev = Array(Int32).new(len, -1)
-      depth = chain_depth
-      data_ptr = combined.to_unsafe
-      data_size = combined.size
-      head_ptr = head.to_unsafe
-      prev_ptr = prev.to_unsafe
-
-      i = 0
-      while i < history_size
-        insert_position(data_ptr, data_size, i, head_ptr, prev_ptr)
-        i += 1
+    # Encodes the chunk at absolute positions [chunk_start, chunk_end) as
+    # a compressed block payload, allowing matches into retained history
+    # through the persistent hash chains. Repeat-offset codes are chosen
+    # from a *tentative* copy of `@repeat_offsets` (seeded from the
+    # committed state, so repeat state persists across blocks within the
+    # frame); the resulting state is returned alongside the payload and
+    # committed by the caller only if the block is actually emitted
+    # compressed. If the caller falls back to a raw block the decoder
+    # never sees these sequences, so its repeat state must not move.
+    private def encode_compressed_block(chunk : Bytes, chunk_start : Int32,
+                                        chunk_end : Int32) : {Bytes?, {Int32, Int32, Int32}, SequencesState}
+      if incompressible_block?(chunk) && !history_match_probe?(chunk_start, chunk_end)
+        # Skip the chain scan for incompressible blocks, but still insert
+        # their positions so a later block can match against them.
+        catch_up_insertion(chunk_end)
+        return {nil, @repeat_offsets, @sequence_tables}
       end
-
-      anchor = history_size
-      pos = history_size
-      while pos + 2 < data_size
-        candidate, match_len = find_match(data_ptr, data_size, pos, head_ptr, prev_ptr, depth)
+      @literal_io.clear
+      @sequences.clear
+      depth = chain_depth
+      anchor = chunk_start
+      pos = chunk_start
+      while pos + 2 < chunk_end
+        candidate, match_len = find_match(pos, chunk_end, depth)
         if candidate >= 0 && match_len >= 3
           lit_len = pos - anchor
-          literals.write(combined[anchor, lit_len]) if lit_len > 0
-          sequences << Sequence.new(lit_len, pos - candidate, match_len)
+          write_ring_slice(@literal_io, anchor, lit_len) if lit_len > 0
+          @sequences << Sequence.new(lit_len, pos - candidate, match_len)
           insert_end = pos + match_len
           j = pos
           while j < insert_end
-            insert_position(data_ptr, data_size, j, head_ptr, prev_ptr)
+            scan_insert(j)
             j += 1
           end
           pos = insert_end
           anchor = pos
         else
-          insert_position(data_ptr, data_size, pos, head_ptr, prev_ptr)
+          scan_insert(pos)
           pos += 1
         end
       end
-      return {nil, @repeat_offsets, @sequence_tables} if sequences.empty?
+      return {nil, @repeat_offsets, @sequence_tables} if @sequences.empty?
 
-      literals.write(combined[anchor, len - anchor]) if anchor < len
-      build_compressed_block(literals.to_slice, sequences, @sequence_tables)
+      write_ring_slice(@literal_io, anchor, chunk_end - anchor) if anchor < chunk_end
+      build_compressed_block(@literal_io.to_slice, @sequences, @sequence_tables, chunk.size)
     end
 
-    private def join_bytes(left : Bytes, right : Bytes) : Bytes
-      return right.dup if left.empty?
-      return left.dup if right.empty?
+    private def write_ring_slice(io : IO, abs_pos : Int32, count : Int32) : Nil
+      while count > 0
+        offset = abs_pos & @data_mask
+        seg = Math.min(count, @data_ring.size - offset)
+        io.write(@data_ring[offset, seg])
+        abs_pos += seg
+        count -= seg
+      end
+      nil
+    end
 
-      joined = Bytes.new(left.size + right.size)
-      joined[0, left.size].copy_from(left)
-      joined[left.size, right.size].copy_from(right)
-      joined
+    STREAM_INCOMPRESSIBLE_MIN_SIZE   = 32_768
+    STREAM_INCOMPRESSIBLE_SAMPLES    =  8_192
+    STREAM_INCOMPRESSIBLE_STRIDE     = 16_384
+    STREAM_INCOMPRESSIBLE_MAX_PROBES =     32
+    STREAM_ENTROPY_GATE              =    7.9
+    STREAM_ENTROPY_TABLE_SIZE        =  1_024
+    STREAM_ENTROPY_TABLE             = StaticArray(Float64, 1025).new do |i|
+      i == 0 ? 0.0 : i.to_f64 * Math.log2(i.to_f64)
+    end
+    HISTORY_PROBE_STRIDE      = 32
+    POSITION_REBASE_THRESHOLD = Int32::MAX - 1_048_576
+
+    # Cheap per-block incompressibility classification mirroring the
+    # one-shot encoder's whole-input check: a sample of the block must
+    # have near-maximal byte entropy and share no repeated 8-byte
+    # sequence among the samples. Never rejects compressible blocks on
+    # its own; the history probe below guards cross-block repeats.
+    private def incompressible_block?(data : Bytes) : Bool # ameba:disable Metrics/CyclomaticComplexity
+      size = data.size
+      return false if size < STREAM_INCOMPRESSIBLE_MIN_SIZE
+      step = size // STREAM_INCOMPRESSIBLE_SAMPLES
+      return false if step <= 0
+      ptr = data.to_unsafe
+      counts = StaticArray(Int32, 256).new(0)
+      i = 0
+      samples = 0
+      while i + 8 <= size
+        counts[ptr[i]] += 1
+        samples += 1
+        i += step
+      end
+      return false if samples < 256
+      sum = 0.0
+      256.times do |sym|
+        f = counts[sym]
+        if f > 0
+          if f <= STREAM_ENTROPY_TABLE_SIZE
+            sum += STREAM_ENTROPY_TABLE[f]
+          else
+            ff = f.to_f64
+            sum += ff * Math.log2(ff)
+          end
+        end
+      end
+      n = samples.to_f64
+      return false if Math.log2(n) * n - sum < STREAM_ENTROPY_GATE * n
+      seen = @incomp_seen
+      if seen.nil? || seen.size != STREAM_INCOMPRESSIBLE_STRIDE
+        seen = Array(UInt64).new(STREAM_INCOMPRESSIBLE_STRIDE, 0_u64)
+        @incomp_seen = seen
+      else
+        seen.fill(0_u64)
+      end
+      seen_ptr = seen.to_unsafe
+      table_mask = STREAM_INCOMPRESSIBLE_STRIDE - 1
+      i = 0
+      while i + 8 <= size
+        key = (ptr + i).as(UInt64*)[0]
+        key |= 1_u64 if key == 0_u64
+        slot = ((key &* 0x9E37_79B1_85EB_CA87_u64) >> 50).to_i32 & table_mask
+        probes = 0
+        loop do
+          existing = seen_ptr[slot]
+          if existing == 0_u64
+            seen_ptr[slot] = key
+            break
+          end
+          return false if existing == key
+          probes += 1
+          return false if probes >= STREAM_INCOMPRESSIBLE_MAX_PROBES
+          slot = (slot + 1) & table_mask
+        end
+        i += step
+      end
+      true
+    end
+
+    # Probes sampled positions of a high-entropy block against retained
+    # history chains so cross-block repeats are still compressed; only
+    # when no sampled position matches is the block safely emitted raw.
+    private def history_match_probe?(chunk_start : Int32, chunk_end : Int32) : Bool
+      depth = chain_depth
+      pos = chunk_start
+      last = chunk_end - 3
+      while pos <= last
+        if @head[hash3_at(pos)] > 0
+          candidate, match_len = find_match(pos, chunk_end, depth)
+          return true if candidate >= 0 && match_len >= 5
+        end
+        pos += HISTORY_PROBE_STRIDE
+      end
+      false
     end
 
     # Chooses the offset value to emit for a match at *offset* with
@@ -1213,63 +1469,85 @@ module Zstd
       end
     end
 
-    private def insert_position(data : Pointer(UInt8), size : Int32, pos : Int32,
-                                head : Pointer(Int32), prev : Pointer(Int32)) : Nil
-      return if pos + 2 >= size
-
-      h = hash3(data, pos)
-      prev[pos] = head[h]
-      head[h] = pos
-    end
-
-    private def find_match(data : Pointer(UInt8), size : Int32, pos : Int32,
-                           head : Pointer(Int32), prev : Pointer(Int32),
-                           depth : Int32) : {Int32, Int32}
-      h = hash3(data, pos)
-      candidate = head[h]
+    private def find_match(pos : Int32, chunk_end : Int32, depth : Int32) : {Int32, Int32}
+      h = hash3_at(pos)
+      head_val = @head[h]
+      candidate = head_val > 0 ? head_val - 1 : -1
       best_pos = -1
       best_len = 2
-      max_len = Math.min(size - pos, MAX_MATCH_LENGTH)
+      max_len = Math.min(chunk_end - pos, MAX_MATCH_LENGTH)
       steps = 0
+      max_offset = effective_max_offset
+      ring = @data_ring.to_unsafe
+      ring_cap = @data_ring.size
+      data_mask = @data_mask
+      prev = @prev.to_unsafe
+      chain_mask = @chain_mask
+      pos_b0 = ring[pos & data_mask]
+      pos_b1 = ring[(pos + 1) & data_mask]
+      pos_b2 = ring[(pos + 2) & data_mask]
       while candidate >= 0 && steps < depth
         offset = pos - candidate
-        if offset > 0 && offset <= effective_max_offset
-          if data[candidate] == data[pos] &&
-             data[candidate + 1] == data[pos + 1] &&
-             data[candidate + 2] == data[pos + 2]
-            len = extend_match(data, candidate, pos, max_len)
-            if len > best_len
-              best_len = len
-              best_pos = candidate
-              break if best_len >= max_len
-            end
+        break if offset > max_offset
+        if offset > 0 &&
+           ring[candidate & data_mask] == pos_b0 &&
+           ring[(candidate + 1) & data_mask] == pos_b1 &&
+           ring[(candidate + 2) & data_mask] == pos_b2
+          len = extend_match_ring(ring, data_mask, ring_cap, candidate, pos, 3, max_len)
+          if len > best_len
+            best_len = len
+            best_pos = candidate
+            break if best_len >= max_len
           end
         end
-        candidate = prev[candidate]
+        link = prev[candidate & chain_mask]
+        candidate = link > 0 ? link - 1 : -1
         steps += 1
       end
       {best_pos, best_len}
     end
 
-    @[AlwaysInline]
-    private def extend_match(data : Pointer(UInt8), candidate : Int32, pos : Int32,
-                             max_len : Int32) : Int32
-      len = 3
-      while len + 8 <= max_len
-        if (data + candidate + len).as(UInt64*)[0] == (data + pos + len).as(UInt64*)[0]
-          len += 8
-        else
-          break
+    # Ring-aware match extension. The ring wraps at most once per side for
+    # any single match; each contiguous segment still uses word-at-a-time
+    # comparison. Byte equality is identical to the linear implementation.
+    private def extend_match_ring(data : Pointer(UInt8), mask : Int32, cap : Int32,
+                                  candidate : Int32, pos : Int32,
+                                  start : Int32, max_len : Int32) : Int32
+      len = start
+      while len < max_len
+        c_off = (candidate + len) & mask
+        p_off = (pos + len) & mask
+        seg = cap - c_off
+        p_seg = cap - p_off
+        seg = p_seg if p_seg < seg
+        remain = max_len - len
+        seg = remain if remain < seg
+        c_ptr = data + c_off
+        p_ptr = data + p_off
+        j = 0
+        while j + 8 <= seg
+          diff = (c_ptr + j).as(UInt64*)[0] ^ (p_ptr + j).as(UInt64*)[0]
+          if diff != 0
+            return len + j + (diff.trailing_zeros_count >> 3)
+          end
+          j += 8
         end
-      end
-      while len < max_len && data[candidate + len] == data[pos + len]
-        len += 1
+        while j < seg
+          return len + j if c_ptr[j] != p_ptr[j]
+          j += 1
+        end
+        len += seg
       end
       len
     end
 
-    private def hash3(data : Pointer(UInt8), pos : Int32) : Int32
-      key = data[pos].to_u32 | (data[pos + 1].to_u32 << 8) | (data[pos + 2].to_u32 << 16)
+    @[AlwaysInline]
+    private def hash3_at(pos : Int32) : Int32
+      mask = @data_mask
+      ptr = @data_ring.to_unsafe
+      key = ptr[pos & mask].to_u32 |
+            (ptr[(pos + 1) & mask].to_u32 << 8) |
+            (ptr[(pos + 2) & mask].to_u32 << 16)
       ((key &* 0x9E3779B1_u32) >> (32 - HASH_LOG)).to_i32
     end
 
@@ -1296,8 +1574,9 @@ module Zstd
       {code, code, offset_value - (1 << code)}
     end
 
-    private def build_compressed_block(literals : Bytes, sequences : Array(Sequence),
-                                       tables : SequencesState) : {Bytes?, {Int32, Int32, Int32}, SequencesState}
+    private def build_compressed_block(literals : Bytes, sequences : Array(Sequence), # ameba:disable Metrics/CyclomaticComplexity
+                                       tables : SequencesState,
+                                       chunk_size : Int32) : {Bytes?, {Int32, Int32, Int32}, SequencesState}
       n = sequences.size
       return {nil, @repeat_offsets, tables} if n == 0
 
@@ -1308,12 +1587,14 @@ module Zstd
       of_extras = Array({Int32, Int32}).new(n)
       ml_extras = Array({Int32, Int32}).new(n)
       r1, r2, r3 = @repeat_offsets
+      extras_bits = 0
       sequences.each do |seq|
         ll_code, ll_bits, ll_extra = ll_code_for(seq.literals_length)
         ml_code, ml_bits, ml_extra = ml_code_for(seq.match_length)
         offset_value = offset_value_for(seq.offset, seq.literals_length, r1, r2, r3)
         r1, r2, r3 = updated_repeats(offset_value, seq.literals_length, r1, r2, r3)
         of_code, of_bits, of_extra = of_code_for(offset_value)
+        extras_bits += ll_bits + ml_bits + of_bits
         ll_codes << ll_code
         ll_extras << {ll_extra, ll_bits}
         ml_codes << ml_code
@@ -1321,6 +1602,15 @@ module Zstd
         of_codes << of_code
         of_extras << {of_extra, of_bits}
       end
+      io = @block_build_io
+      io.clear
+      write_best_literals_section(io, literals)
+      # Lower bound on the sequences section: verbatim extra bits plus a
+      # conservative floor for FSE state/update bits and headers. When
+      # even that floor cannot beat the raw block, skip entropy coding
+      # entirely (the caller emits raw).
+      floor = io.bytesize + ((extras_bits + 7) >> 3) + (n * 3) // 2 + 32
+      return {nil, @repeat_offsets, tables} if floor >= chunk_size
       ll_plan = FSE.plan_encoding(ll_codes, 35, 9,
         FSE::DecodeTable.predefined_literals_length, tables.ll_table)
       of_plan = FSE.plan_encoding(of_codes, 31, 8,
@@ -1363,8 +1653,6 @@ module Zstd
         j -= 1
       end
       bitstream = writer.finish
-      io = IO::Memory.new
-      write_best_literals_section(io, literals)
       write_sequences_header(io, n)
       write_sequence_tables(io, ll_plan, of_plan, ml_plan)
       io.write(bitstream)
