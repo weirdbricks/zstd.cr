@@ -155,6 +155,20 @@ module StreamingEncoderSpecHelpers
     nil
   end
 
+  # Asserts `StreamingDecoder#end_input` rejects *prefix* as truncated
+  # (empty stream, partial header/block, or partial checksum) rather
+  # than accepting it as an OpenEnded frame boundary.
+  def assert_end_input_rejected(prefix : Bytes) : Nil
+    decoder = Zstd::StreamingDecoder.new
+    out_buf = Bytes.new(1 << 20)
+    unless prefix.empty?
+      fed = decoder.feed(prefix, out_buf)
+      assert_equal prefix.size, fed.input_consumed, "prefix consumed before end_input"
+    end
+    assert_raises(Zstd::CorruptionError) { decoder.end_input(out_buf) }
+    nil
+  end
+
   # Verifies a flushed (non-final) prefix: appends an empty final raw
   # block plus, when the frame carries a checksum, the xxHash64 of the
   # expected plaintext, then decodes with the one-shot Decoder. This
@@ -1201,6 +1215,116 @@ describe "zstd streaming encoder close open frames" do
     encoder.feed(compressible_pattern(2000), buffer)
     encoder.abandon
     assert_equal first, decode_open_prefix(prefix), "emitted prefix survives abandon"
+  end
+
+  it "abandon with zero delivered pending output leaves empty stream undecodable" do
+    data = compressible_pattern(2000)
+    [true, false].each do |use_finish|
+      encoder = Zstd::StreamingEncoder.new(checksum: true)
+      encoder.feed(data, Bytes.new(4096))
+      result = use_finish ? encoder.finish(Bytes.empty) : encoder.flush(Bytes.empty)
+      assert result.needs_more_output?, "empty cap leaves pending (#{use_finish ? "finish" : "flush"})"
+      assert_equal 0, result.output_written, "empty cap delivers nothing"
+      assert encoder.pending_output_size > 0, "pending output exists"
+      abandoned = encoder.abandon
+      assert abandoned.closed?, "abandon seals"
+      assert_equal 0, abandoned.output_written, "abandon emits nothing"
+      assert_equal 0, encoder.pending_output_size, "pending output discarded"
+      assert_end_input_rejected(Bytes.empty)
+    end
+  end
+
+  it "abandon after partially delivered finish leaves a truncated mid-block prefix" do
+    encoder = Zstd::StreamingEncoder.new(checksum: true)
+    data = compressible_pattern(2000)
+    encoder.feed(data, Bytes.new(4096))
+    buffer = Bytes.new(10)
+    result = encoder.finish(buffer)
+    assert result.needs_more_output?, "finish backpressured at 10 bytes"
+    assert_equal 10, result.output_written, "10 bytes delivered"
+    assert encoder.pending_output_size > 0, "rest of final block/checksum pending"
+    prefix = buffer[0, result.output_written].dup
+    abandoned = encoder.abandon
+    assert abandoned.closed?, "abandon seals"
+    assert_end_input_rejected(prefix)
+  end
+
+  it "abandon after partially delivered flush leaves a truncated mid-block prefix" do
+    encoder = Zstd::StreamingEncoder.new(checksum: true)
+    data = compressible_pattern(2000)
+    encoder.feed(data, Bytes.new(4096))
+    buffer = Bytes.new(10)
+    result = encoder.flush(buffer)
+    assert result.needs_more_output?, "flush backpressured at 10 bytes"
+    assert_equal 10, result.output_written, "10 bytes delivered"
+    assert encoder.pending_output_size > 0, "rest of flushed block pending"
+    prefix = buffer[0, result.output_written].dup
+    abandoned = encoder.abandon
+    assert abandoned.closed?, "abandon seals"
+    assert_end_input_rejected(prefix)
+  end
+
+  it "abandon can leave partial header or checksum bytes that end_input rejects" do
+    data = compressible_pattern(500)
+
+    header_encoder = Zstd::StreamingEncoder.new(checksum: true)
+    header_encoder.feed(data, Bytes.new(4096))
+    header_buffer = Bytes.new(3)
+    header_result = header_encoder.finish(header_buffer)
+    assert header_result.needs_more_output?, "header cut backpressured"
+    assert_equal 3, header_result.output_written, "mid-header bytes delivered"
+    header_prefix = header_buffer[0, header_result.output_written].dup
+    header_encoder.abandon
+    assert_end_input_rejected(header_prefix)
+
+    checksum_encoder = Zstd::StreamingEncoder.new(checksum: true)
+    checksum_encoder.feed(data, Bytes.new(4096))
+    probe = checksum_encoder.finish(Bytes.empty)
+    total = checksum_encoder.pending_output_size
+    assert probe.needs_more_output?, "probe finish leaves frame pending"
+    assert total > 4, "frame includes header, block, and checksum"
+    checksum_buffer = Bytes.new(total - 2)
+    checksum_result = checksum_encoder.finish(checksum_buffer)
+    assert checksum_result.needs_more_output?, "cut inside checksum backpressured"
+    assert_equal total - 2, checksum_result.output_written, "all but last two checksum bytes delivered"
+    assert_equal 2, checksum_encoder.pending_output_size, "partial checksum pending"
+    checksum_prefix = checksum_buffer[0, checksum_result.output_written].dup
+    checksum_encoder.abandon
+    assert_end_input_rejected(checksum_prefix)
+  end
+
+  it "abandon after complete delivery keeps drained close and finish decodable" do
+    data = compressible_pattern(2000)
+
+    close_encoder = Zstd::StreamingEncoder.new(checksum: true)
+    collected = IO::Memory.new
+    close_encoder.feed(data, Bytes.new(4096))
+    closed = drain_close(close_encoder, collected, 4096)
+    assert closed.closed?, "close fully drained"
+    assert_equal 0, close_encoder.pending_output_size, "close leaves no pending output"
+    close_prefix = collected.to_slice.dup
+    abandoned_close = close_encoder.abandon
+    assert abandoned_close.closed?, "abandon after close returns Closed"
+
+    decoder = Zstd::StreamingDecoder.new
+    out_buf = Bytes.new(8192)
+    fed = decoder.feed(close_prefix, out_buf)
+    assert fed.needs_input?, "drained close prefix consumed"
+    assert_equal data, out_buf[0, fed.output_produced], "drained close prefix decodes"
+    ended = decoder.end_input(out_buf)
+    assert ended.open_ended?, "drained close prefix accepted as OpenEnded"
+
+    finish_encoder = Zstd::StreamingEncoder.new(checksum: true)
+    finish_encoder.feed(data, Bytes.new(4096))
+    finish_buf = Bytes.new(8192)
+    finished = finish_encoder.finish(finish_buf)
+    assert finished.frame_complete?, "finish fully drained"
+    assert_equal 0, finish_encoder.pending_output_size, "finish leaves no pending output"
+    frame = finish_buf[0, finished.output_written].dup
+    abandoned_finish = finish_encoder.abandon
+    assert abandoned_finish.frame_complete?, "abandon after finish is a no-op"
+    assert_equal 0, abandoned_finish.output_written, "no-op emits nothing"
+    assert_equal data, Zstd.decompress(frame), "finished frame remains decodable"
   end
 
   it "close IO overload drains a non-final block to io" do

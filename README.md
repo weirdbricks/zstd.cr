@@ -225,14 +225,16 @@ How you end a streaming session matters:
 | encoder `feed` | Absorb input; encode each full block as it fills (`Last_Block = 0` only). |
 | encoder `flush` | Emit buffered input as a non-final block right away; frame and state carry on, so the receiver can consume those bytes immediately. |
 | encoder `finish` | Write the final block (and checksum, if enabled). The frame is complete; `reset` before reuse. |
-| encoder `close` / `abandon` | Seal the frame *without* a final block or checksum. The bytes emitted so far are a valid open (unterminated) frame prefix; `abandon` also discards undrained output. |
+| encoder `close` | Flush buffered input as a non-final block, drain it, and seal the frame *without* a final block or checksum. Once fully drained (`closed?`, `Status::Closed`), the emitted bytes are a valid open (unterminated) frame prefix decodable by the streaming decoder's `end_input`. A capped call returning `NeedMoreOutput` has not delivered its flushed block yet; keep calling until `closed?` before treating the bytes as a prefix. |
+| encoder `abandon` | Cancel immediately *without* emitting anything further: discard buffered input and any undrained pending output, with no final block or checksum. Not prefix-preserving: previously delivered bytes may end mid-header, mid-block, or mid-checksum (whenever an earlier call returned `NeedMoreOutput` with pending output undrained), so the decoder's `end_input` rejects them as truncated. Only a fully drained `close` guarantees a decodable open prefix. |
 | decoder `finish` | Strict: the stream must hold complete frames. Raises `CorruptionError` on an open frame, truncation, partial checksum, or empty input. |
-| decoder `end_input` / `close` | Lenient: accepts an open frame that ends exactly at a block boundary, reporting `Status::OpenEnded`. |
+| decoder `end_input` / `close` | Lenient: accepts an open frame that ends exactly at a block boundary, reporting `Status::OpenEnded`. Still rejects empty streams and truncated headers/blocks/checksums, including partially delivered bytes left by `abandon`. |
 
 After a successful `finish`/`end_input`, call `reset` before reusing
 a decoder. One-shot `Zstd.decompress` only accepts complete frames —
 use `finish` on the encoder, or the streaming decoder's `end_input`,
-for open-frame prefixes.
+for open-frame prefixes produced by a fully drained `close` (or a
+drained `flush` ending at a block boundary).
 
 ### Reading results
 
@@ -247,7 +249,7 @@ both directions:
 - `flush_complete?` — an encoder `flush` finished emitting its block.
 - `frame_complete?` — a frame ended cleanly.
 - `open_ended?` — decoder `end_input` accepted an unterminated frame.
-- `closed?` — encoder `close`/`abandon` sealed an open frame.
+- `closed?` — encoder `close`/`abandon` sealed the frame; only a fully drained `close` guarantees an open decodable prefix (`abandon` may leave previously delivered bytes truncated).
 - `operation_complete?` / `drained?` — not `output_full?` (the
   drained/rest state). `terminal?` covers the end states above.
 

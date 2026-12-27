@@ -147,8 +147,11 @@ Hard constraints:
   encoder never matches into a previous frame. `flush` and `close` write
   non-final blocks only (`Last_Block = 0`); `close` drains pending flushed
   output before sealing with `Status::Closed` (no final block/checksum),
-  `abandon` discards buffered input/pending output immediately, and
-  `finish` alone writes the final block + checksum. Self-contained block/FSE/
+  `abandon` cancels immediately and discards buffered input/pending output
+  without emitting (not prefix-preserving: partially delivered pending
+  output can leave the caller's bytes ending mid-header/mid-block/
+  mid-checksum; only a fully drained `close` guarantees a decodable open
+  prefix), and `finish` alone writes the final block + checksum. Self-contained block/FSE/
   Huffman emission duplicated from `encoder.cr`.
 - `src/zstd/streaming_decoder.cr` incremental streaming decoder
   (`StreamingDecoder` feed/next_output/finish/end_input/close state
@@ -310,9 +313,15 @@ Formatting is enforced separately with `just format-check`.
   contract; keep it and the specs in sync): encoder
   `feed`/`flush`/`finish`/`close`/`abandon` map to continue / flush
   (`Last_Block = 0`) / finish (`Last_Block = 1` + optional checksum) /
-  open-seal (flush + seal, no final block/checksum) / immediate seal
+  open-seal (flush + seal, no final block/checksum) / immediate cancel
   (discard buffered + undrained). Only `finish` writes a final block
-  and checksum. Each call's output cap is its slice size (or the
+  and checksum. `abandon` is cancellation, not prefix-preserving: if
+  pending output was partially delivered before it (an earlier call
+  returned `NeedMoreOutput`), the delivered bytes may end mid-header,
+  mid-block, or mid-checksum and `end_input` rejects them as truncated;
+  only a fully drained `close` guarantees a decodable open-frame prefix
+  (specs pin zero/partial/complete-delivery abandon outcomes). Each
+  call's output cap is its slice size (or the
   explicit `max_output` of the `*_into` overloads, validated before
   anything is consumed/written); output is always a prefix of the
   unlimited-cap stream (verified identical at caps 1 and 16,383 over
