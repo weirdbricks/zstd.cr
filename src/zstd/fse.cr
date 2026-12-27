@@ -225,7 +225,7 @@ module Zstd::FSE
     end
 
     def encode(codes : Array(Int32)) : {Int32, Array({Int32, Int32})}
-      initial_state, packed, _ = encode_with_cost(codes)
+      initial_state, packed = encode_stream(Slice.new(codes.to_unsafe, codes.size))
       updates = Array({Int32, Int32}).new(packed.size) do |i|
         value = packed[i]
         {(value & 0xFFFF).to_i32, ((value >> UPDATE_BITS_SHIFT) & 0xF).to_i32}
@@ -233,22 +233,27 @@ module Zstd::FSE
       {initial_state, updates}
     end
 
-    def encode_with_cost(codes : Array(Int32)) : {Int32, Array(UInt32), Int32}
+    def encode_stream(codes : Slice(Int32)) : {Int32, Slice(UInt32)}
+      raise ArgumentError.new("cannot encode empty symbol stream") if codes.empty?
+      updates = Slice(UInt32).new(Math.max(codes.size - 1, 1))
+      initial_state, _ = encode_into(codes, updates)
+      {initial_state, updates[0, codes.size - 1]}
+    end
+
+    def encode_into(codes : Slice(Int32), updates : Slice(UInt32)) : {Int32, Int32}
       n = codes.size
       raise ArgumentError.new("cannot encode empty symbol stream") if n == 0
       codes_ptr = codes.to_unsafe
       s_next = initial_state(codes_ptr[n - 1])
-      updates = Array(UInt32).new(n - 1, 0_u32)
       updates_ptr = updates.to_unsafe
       if direct = @direct
-        s_next, total_bits = encode_direct(codes_ptr, n, s_next, updates_ptr, direct)
+        encode_direct(codes_ptr, n, s_next, updates_ptr, direct)
       else
-        s_next, total_bits = encode_fallback(codes_ptr, n, s_next, updates_ptr)
+        encode_fallback(codes_ptr, n, s_next, updates_ptr)
       end
-      {s_next, updates, total_bits}
     end
 
-    def cost_without_updates(codes : Array(Int32)) : Int32
+    def cost_without_updates(codes : Slice(Int32)) : Int32
       n = codes.size
       raise ArgumentError.new("cannot encode empty symbol stream") if n == 0
       codes_ptr = codes.to_unsafe
@@ -440,7 +445,7 @@ module Zstd::FSE
     getter description : Bytes?
     getter rle_symbol : Int32?
     getter initial_state : Int32
-    getter packed_updates : Array(UInt32)
+    getter packed_updates : Slice(UInt32)
     getter cost_bits : Int32
 
     def initialize(@mode, @table, @description, @rle_symbol,
@@ -482,9 +487,18 @@ module Zstd::FSE
   def self.plan_encoding(codes : Array(Int32), max_symbol : Int32,
                          max_accuracy_log : Int32, predefined : DecodeTable,
                          previous : DecodeTable?) : EncodePlan
+    updates = Slice(UInt32).new(Math.max(codes.size, 2))
+    plan_encoding(Slice.new(codes.to_unsafe, codes.size), max_symbol, max_accuracy_log,
+      predefined, previous, updates)
+  end
+
+  def self.plan_encoding(codes : Slice(Int32), max_symbol : Int32,
+                         max_accuracy_log : Int32, predefined : DecodeTable,
+                         previous : DecodeTable?, updates : Slice(UInt32),
+                         frequencies : Slice(Int32)? = nil) : EncodePlan
     raise ArgumentError.new("cannot plan encoding for empty symbol stream") if codes.empty?
     if codes.size >= LARGE_STREAM_THRESHOLD
-      if plan = fast_plan_for_large_stream(codes, max_symbol, max_accuracy_log)
+      if plan = fast_plan_for_large_stream(codes, max_symbol, max_accuracy_log, updates, frequencies)
         return plan
       end
     end
@@ -504,9 +518,9 @@ module Zstd::FSE
     best = pick_candidate(best, custom_candidate(codes, max_symbol, max_accuracy_log))
     chosen = best || raise(ArgumentError.new("no FSE table can encode the symbol stream"))
     codec = EncodeCodec.for(chosen.table)
-    initial_state, updates, _ = codec.encode_with_cost(codes)
+    initial_state, _ = codec.encode_into(codes, updates)
     EncodePlan.new(chosen.mode, chosen.table, chosen.description, chosen.rle_symbol,
-      initial_state, updates, chosen.cost_bits)
+      initial_state, updates[0, codes.size - 1], chosen.cost_bits)
   end
 
   private def self.pick_candidate(current : PlanCandidate?,
@@ -526,27 +540,47 @@ module Zstd::FSE
     ideal == max_accuracy_log ? [ideal] : [ideal, max_accuracy_log]
   end
 
-  private def self.fast_plan_for_large_stream(codes : Array(Int32), max_symbol : Int32,
-                                              max_accuracy_log : Int32) : EncodePlan?
+  private def self.stream_frequencies(codes : Slice(Int32), max_symbol : Int32,
+                                      provided : Slice(Int32)?) : {Array(Int32), Int32}?
     frequencies = Array(Int32).new(max_symbol + 1, 0)
     distinct = 0
-    codes.each do |code|
-      return if code < 0 || code > max_symbol
-      frequencies[code] += 1
-      distinct += 1 if frequencies[code] == 1
+    if provided
+      j = 0
+      while j <= max_symbol && j < provided.size
+        f = provided[j]
+        frequencies[j] = f
+        distinct += 1 if f > 0
+        j += 1
+      end
+    else
+      codes.each do |code|
+        return if code < 0 || code > max_symbol
+        frequencies[code] += 1
+        distinct += 1 if frequencies[code] == 1
+      end
     end
+    {frequencies, distinct}
+  end
+
+  private def self.fast_plan_for_large_stream(codes : Slice(Int32), max_symbol : Int32,
+                                              max_accuracy_log : Int32,
+                                              updates : Slice(UInt32),
+                                              provided : Slice(Int32)?) : EncodePlan?
+    frequencies, distinct = stream_frequencies(codes, max_symbol, provided) ||
+                            return
     if distinct == 1
       first = codes[0]
       table = DecodeTable.rle(first)
       codec = EncodeCodec.for(table)
-      initial_state, updates, update_bits = codec.encode_with_cost(codes)
+      initial_state, update_bits = codec.encode_into(codes, updates)
       cost = 8 + table.accuracy_log + update_bits
-      return EncodePlan.new(MODE_RLE, table, nil, first, initial_state, updates, cost)
+      return EncodePlan.new(MODE_RLE, table, nil, first, initial_state,
+        updates[0, codes.size - 1], cost)
     end
     return if distinct < 2
     best : EncodePlan? = nil
     accuracy_logs(codes.size, max_accuracy_log).each do |accuracy_log|
-      plan = build_custom_plan(codes, frequencies, accuracy_log, max_accuracy_log)
+      plan = build_custom_plan(codes, frequencies, accuracy_log, max_accuracy_log, updates)
       next unless plan
       if current = best
         best = plan if plan.cost_bits < current.cost_bits
@@ -557,24 +591,26 @@ module Zstd::FSE
     best
   end
 
-  private def self.build_custom_plan(codes : Array(Int32), frequencies : Array(Int32),
+  private def self.build_custom_plan(codes : Slice(Int32), frequencies : Array(Int32),
                                      accuracy_log : Int32,
-                                     max_accuracy_log : Int32) : EncodePlan?
+                                     max_accuracy_log : Int32,
+                                     updates : Slice(UInt32)) : EncodePlan?
     normalized = build_normalized(frequencies, accuracy_log, max_accuracy_log)
     return unless normalized
     description = write_table_description(normalized, accuracy_log)
     table = DecodeTable.from_normalized(normalized, accuracy_log)
     codec = EncodeCodec.for(table)
-    initial_state, updates, update_bits = codec.encode_with_cost(codes)
+    initial_state, update_bits = codec.encode_into(codes, updates)
     cost = description.size * 8 + table.accuracy_log + update_bits
-    EncodePlan.new(MODE_FSE, table, description, nil, initial_state, updates, cost)
+    EncodePlan.new(MODE_FSE, table, description, nil, initial_state,
+      updates[0, codes.size - 1], cost)
   rescue ArgumentError
     nil
   rescue CorruptionError
     nil
   end
 
-  private def self.evaluate_candidate(codes : Array(Int32), mode : Int32, table : DecodeTable,
+  private def self.evaluate_candidate(codes : Slice(Int32), mode : Int32, table : DecodeTable,
                                       header_bits : Int32, description : Bytes?,
                                       rle_symbol : Int32?) : PlanCandidate?
     codec = EncodeCodec.for(table)
@@ -585,7 +621,7 @@ module Zstd::FSE
     nil
   end
 
-  private def self.custom_candidate(codes : Array(Int32), max_symbol : Int32,
+  private def self.custom_candidate(codes : Slice(Int32), max_symbol : Int32,
                                     max_accuracy_log : Int32) : PlanCandidate?
     frequencies = Array(Int32).new(max_symbol + 1, 0)
     distinct = 0
@@ -603,21 +639,16 @@ module Zstd::FSE
     best
   end
 
-  private def self.custom_candidate_at_log(codes : Array(Int32), frequencies : Array(Int32),
+  private def self.custom_candidate_at_log(codes : Slice(Int32), frequencies : Array(Int32),
                                            accuracy_log : Int32, max_symbol : Int32,
                                            max_accuracy_log : Int32) : PlanCandidate?
     normalized = build_normalized(frequencies, accuracy_log, max_accuracy_log)
     return unless normalized
     description = write_table_description(normalized, accuracy_log)
-    table : DecodeTable
-    begin
-      parsed, consumed = read_table_description(description, max_symbol, max_accuracy_log)
-      return unless consumed == description.size
-      table = parsed
-    rescue CorruptionError
-      return
-    end
+    table = DecodeTable.from_normalized(normalized, accuracy_log)
     evaluate_candidate(codes, MODE_FSE, table, description.size * 8, description, nil)
+  rescue CorruptionError
+    nil
   end
 
   def self.read_table_description(data : Bytes, max_symbol : Int32,

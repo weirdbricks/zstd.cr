@@ -17,12 +17,29 @@ human-readable record and is not read by the workflow.
 
 - Crystal tooling: `bench/compare.cr` benchmarks zstd.cr against the
   stock `zstd` CLI (sizes, ratios, compress/decompress timings),
+  `bench/throughput.cr` compares MB/s and sizes against the CLI on
+  large inputs with CLI startup overhead subtracted,
   `scripts/interop.cr` replaces the shell interop runner, and
   `.githooks/pre-commit` is now a stdlib-only Crystal script; no
   bash/python helper scripts remain.
 
 ### Changed
 
+- Performance: the matcher now searches the whole frame window
+  (hash chain over cross-block history, 5-byte keys), takes repeat
+  offsets and backward match extension into account, and skips
+  scanning incompressible blocks; levels 1-3 use a 16-step chain
+  capped at an 8-byte accepted match. Output is smaller than stock
+  `zstd -3` on the benchmark patterns (text-like, repetitive, zeros)
+  and compression throughput roughly doubles on incompressible data.
+  Emitted sequences differ from earlier releases wherever the matcher
+  now picks different matches (encoder spec goldens updated); frames
+  remain spec-conformant and interoperable.
+- Performance: sequence entropy planning reuses per-encoder scratch
+  buffers and precomputed symbol frequencies, builds custom FSE
+  tables directly from the normalized counts (no description
+  round-trip), and match extension is 16-byte unrolled; emitted
+  bytes are identical to the previous planner.
 - Performance: the encoder reuses its per-frame buffers, stops
   searching a hash chain once a match is long enough (levels 1-3:
   16 bytes; levels 4-8: 64), skips entropy coding for blocks that

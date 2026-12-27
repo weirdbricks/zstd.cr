@@ -34,6 +34,9 @@ bench:
 bench-compare:
     crystal run bench/compare.cr --release
 
+bench-throughput:
+    crystal run bench/throughput.cr --release
+
 interop:
     ./scripts/interop.cr
 

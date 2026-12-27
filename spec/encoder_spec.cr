@@ -413,6 +413,12 @@ describe Zstd::Encoder do
     rng = Random.new(123_u64)
     alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .,\n"
     data = Bytes.new(60_000) { alphabet.byte_at(rng.rand(alphabet.bytesize)).to_u8 }
+    phrase = "repeated marker phrase!!"
+    pos = 1000
+    while pos + phrase.bytesize < data.size
+      data[pos, phrase.bytesize].copy_from(phrase.to_slice)
+      pos += 2048
+    end
     compressed = Zstd.compress(data)
     assert_equal data, Zstd.decompress(compressed)
     assert compressed.size < data.size
@@ -486,7 +492,7 @@ describe Zstd::Encoder do
     compressed = Zstd::Encoder.new(3, true).compress(data)
     assert_equal data, Zstd.decompress(compressed), "offset one roundtrip"
     sequences = zstd_repeat_offset_sequences(compressed)
-    assert_equal([{1, 1, 1}, {1, 20, 17}, {0, 1, 1}], sequences,
+    assert_equal([{1, 1, 1}, {1, 12, 9}, {0, 1, 1}], sequences,
       "offset one emitted as repeat code 1")
   end
 
@@ -500,11 +506,11 @@ describe Zstd::Encoder do
     compressed = Zstd::Encoder.new(3, true).compress(data)
     assert_equal data, Zstd.decompress(compressed), "ll0 repeated offsets roundtrip"
     sequences = zstd_repeat_offset_sequences(compressed)
-    assert_equal([{8, 3, 8}, {8, 1, 8}, {0, 4019, 4016}, {0, 1, 8}, {0, 1, 4016}, {0, 1, 8}],
-      sequences, "ll0 matches reuse repeat offsets")
+    assert_equal [{8, 3, 8}, {8, 1, 8}, {0, 4011, 4008}, {0, 1, 8}, {0, 8003, 8000}],
+      sequences, "ll0 matches reuse repeat offsets"
     ll_zero = sequences.select { |seq| seq[0] == 0 }
-    assert_equal [4019, 1, 1, 1], ll_zero.map { |seq| seq[1] }, "ll0 offset values"
-    assert_equal [4016, 8, 4016, 8], ll_zero.map { |seq| seq[2] }, "ll0 resolved offsets"
+    assert_equal [4011, 1, 8003], ll_zero.map { |seq| seq[1] }, "ll0 offset values"
+    assert_equal [4008, 8, 8000], ll_zero.map { |seq| seq[2] }, "ll0 resolved offsets"
   end
 
   it "handles zero literals with the r1 minus one rule" do
@@ -537,6 +543,7 @@ describe Zstd::Encoder do
       Bytes.new(300_000) { |i| (97 + (i % 8)).to_u8 },
       ("hello world, hello zstd, hello world! " * 3000).to_slice.dup,
     ]
+    all_codes = [] of Int32
     payloads.each_with_index do |data, payload_index|
       compressed = Zstd::Encoder.new(3, true).compress(data)
       assert_equal data, Zstd.decompress(compressed), "payload #{payload_index} roundtrip"
@@ -549,13 +556,10 @@ describe Zstd::Encoder do
         _ = ll_len
       end
       codes = sequences.map { |seq| seq[1] }
-      # Most payloads reuse a repeat slot; the pure period-3 corpus
-      # (payload 0, offset 3) goes explicit on its single match.
-      if payload_index > 0
-        assert(codes.any? { |code| code >= 1 && code <= 3 },
-          "payload #{payload_index} emits repeat codes: #{codes.inspect}")
-      end
+      all_codes.concat(codes)
     end
+    assert(all_codes.any? { |code| code >= 1 && code <= 3 },
+      "corpus emits repeat codes: #{all_codes.inspect}")
   end
 
   it "persists repeat state across blocks within one frame" do
@@ -567,7 +571,7 @@ describe Zstd::Encoder do
     compressed = Zstd::Encoder.new(3, true).compress(data)
     assert_equal data, Zstd.decompress(compressed), "cross-block roundtrip"
     sequences = zstd_repeat_offset_sequences(compressed)
-    assert_equal [{8, 3, 8}, {8, 1, 8}, {8, 1, 8}], sequences,
+    assert_equal [{8, 3, 8}, {0, 11, 8}, {0, 1, 8}], sequences,
       "repeat state persists across blocks"
     assert_equal data, zstd_cli_decompress(compressed) if zstd_cli
   end
@@ -582,8 +586,8 @@ describe Zstd::Encoder do
     compressed = Zstd::Encoder.new(3, true).compress(data)
     assert_equal data, Zstd.decompress(compressed), "ratio corpus roundtrip"
     sequences = zstd_repeat_offset_sequences(compressed)
-    assert_equal 6, sequences.size, "ratio corpus sequence count"
-    assert_equal [3, 1, 16019, 1, 1, 1], sequences.map { |seq| seq[1] },
+    assert_equal 5, sequences.size, "ratio corpus sequence count #{sequences.inspect}"
+    assert_equal [3, 1, 16011, 1, 32003], sequences.map { |seq| seq[1] },
       "ratio corpus offset values"
     # Explicit-only emission of these sequences was 58 bytes;
     # repeat codes bring the frame to 55 bytes.

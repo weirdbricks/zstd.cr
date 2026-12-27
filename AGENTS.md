@@ -184,7 +184,9 @@ Hard constraints:
 - `spec/capabilities_spec.cr` capability helpers (`available?`,
   level range, `version`, `SUPPORTS_*`); `spec/libzstd_compat_spec.cr`
   the `LibZstd` adapter specs (see that bullet above).
-- `bench/bench.cr` release benchmark (stdlib only, no minitest).
+- `bench/bench.cr` release benchmark (stdlib only, no minitest);
+  `bench/compare.cr` and `bench/throughput.cr` compare sizes and
+  speed against the stock `zstd` CLI.
 - `scripts/interop.cr` runs the CLI interoperability specs
   (`crystal spec spec/interop_spec.cr`, warning + skips without the
   `zstd` CLI). Differential streaming verification beyond that lives
@@ -203,6 +205,7 @@ just format          # crystal tool format src spec bench scripts
 just format-check    # crystal tool format --check src spec bench scripts
 just bench           # crystal run bench/bench.cr --release
 just bench-compare   # crystal run bench/compare.cr --release (vs stock zstd CLI)
+just bench-throughput # crystal run bench/throughput.cr --release (MB/s vs CLI)
 just interop         # ./scripts/interop.cr (runs spec/interop_spec.cr)
 ```
 
