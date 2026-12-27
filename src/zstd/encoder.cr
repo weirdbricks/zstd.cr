@@ -249,6 +249,13 @@ module Zstd
                joined[bias, data.size].copy_from(data)
                joined
              end
+      if history.empty?
+        period = periodic_period(data)
+        if period > 0
+          write_periodic_blocks(io, data, period, repeats, tables)
+          return
+        end
+      end
       hash_log = data.size <= 65_536 ? 16 : 17
       hash_shift = 64 - hash_log
       chain_mask = (1 << hash_log) - 1
@@ -265,6 +272,90 @@ module Zstd
         chunk = data[offset, chunk_size]
         repeats, tables = write_chunk(io, chunk, offset + chunk_size >= data.size, repeats, tables,
           full, bias + offset, head_ptr, prev_ptr, hash_shift, chain_mask)
+        offset += chunk_size
+      end
+    end
+
+    PERIODIC_MIN_SIZE    = 1_048_576
+    PERIODIC_MAX_PERIOD  =       256
+    PERIODIC_SAMPLE_SIZE =      1024
+
+    # Smallest period p (2..PERIODIC_MAX_PERIOD) that repeats across the
+    # whole input, or 0 if none. Constant data returns 0 so the existing
+    # per-block RLE path stays in charge. The sample's minimal period is
+    # the only candidate that needs a full verification: any shorter
+    # period found globally would also be a period of the prefix.
+    private def periodic_period(data : Bytes) : Int32
+      size = data.size
+      return 0 if size < PERIODIC_MIN_SIZE
+      sample = Math.min(size, PERIODIC_SAMPLE_SIZE)
+      ptr = data.to_unsafe
+      period = 0
+      p = 1
+      while p <= PERIODIC_MAX_PERIOD && p < sample
+        ok = true
+        i = p
+        while i < sample
+          if ptr[i] != ptr[i &- p]
+            ok = false
+            break
+          end
+          i &+= 1
+        end
+        if ok
+          period = p
+          break
+        end
+        p &+= 1
+      end
+      return 0 if period <= 1
+      limit = size &- period
+      word_limit = limit &- 8
+      i = 0
+      while i <= word_limit
+        if (ptr + (i &+ period)).as(UInt64*)[0] != (ptr + i).as(UInt64*)[0]
+          return 0
+        end
+        i &+= 8
+      end
+      while i < limit
+        return 0 if ptr[i &+ period] != ptr[i]
+        i &+= 1
+      end
+      period
+    end
+
+    private def write_periodic_blocks(io : IO, data : Bytes, period : Int32,
+                                      repeats : {Int32, Int32, Int32},
+                                      tables : SequencesState) : Nil
+      offset = 0
+      first = true
+      while offset < data.size
+        chunk_size = Math.min(MAX_BLOCK_SIZE, data.size - offset)
+        chunk = data[offset, chunk_size]
+        @lit_size = 0
+        @seq_count = 0
+        if first
+          append_literals(data.to_unsafe, period)
+          push_seq(period, period, chunk_size &- period)
+          first = false
+        else
+          push_seq(0, period, chunk_size)
+        end
+        literals = Slice.new(@lit_buf.to_unsafe, @lit_size)
+        sequences = Slice.new(@seq_ptr, @seq_count)
+        compressed, new_repeats, new_tables = build_compressed_block(
+          literals, sequences, repeats, tables, chunk_size)
+        last = offset + chunk_size >= data.size
+        if compressed && compressed.size < chunk_size
+          write_block_header(io, last, BlockType::COMPRESSED, compressed.size)
+          io.write(compressed)
+          repeats = new_repeats
+          tables = new_tables
+        else
+          write_block_header(io, last, BlockType::RAW, chunk_size)
+          io.write(chunk)
+        end
         offset += chunk_size
       end
     end

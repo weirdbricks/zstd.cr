@@ -334,6 +334,34 @@ describe Zstd::Encoder do
     assert_equal text, Zstd.decompress(text_frame)
   end
 
+  it "roundtrips large periodic payloads through the fast path" do
+    cases = [
+      {bytes_of("abcde"), 1_048_576 + 3},
+      {bytes_of("0123456789abcdef"), 1_200_000},
+      {Bytes.new(256, &.to_u8), 1_048_576 + 7},
+    ]
+    cases.each do |pattern, size|
+      data = Bytes.new(size) { |i| pattern[i % pattern.size] }
+      compressed = Zstd::Encoder.new(3, true).compress(data)
+      assert compressed.size < 512, "pattern=#{pattern.size} size=#{compressed.size}"
+      assert_equal data, Zstd.decompress(compressed), "pattern=#{pattern.size}"
+      assert_equal data, zstd_cli_decompress(compressed), "pattern=#{pattern.size} CLI" if zstd_cli
+    end
+  end
+
+  it "does not enter the periodic fast path for near-periodic payloads" do
+    rng = Random.new(2026_u64)
+    data = Bytes.new(1_048_576) do |i|
+      if i < 1024
+        i.even? ? 0x61_u8 : 0x62_u8
+      else
+        rng.rand(256).to_u8
+      end
+    end
+    compressed = Zstd::Encoder.new(3, true).compress(data)
+    assert_equal data, Zstd.decompress(compressed)
+  end
+
   it "encodes a repeated single byte as an RLE block" do
     data = ("z" * 50_000).to_slice.dup
     compressed = Zstd::Encoder.new(3, false).compress(data)
