@@ -34,6 +34,21 @@ module ZstdFrameSpecHelpers
     io.write(payload)
     io.to_slice.dup
   end
+
+  # Builds a magic+descriptor frame header with raw content-size field
+  # bytes, optionally followed by a window descriptor for
+  # non-single-segment frames.
+  def zstd_frame_spec_fcs_header(descriptor : UInt8, fcs_bytes : Bytes,
+                                 window_descriptor : UInt8? = nil) : Bytes
+    io = IO::Memory.new
+    io.write(Bytes[0x28, 0xb5, 0x2f, 0xfd])
+    io.write_byte(descriptor)
+    if window = window_descriptor
+      io.write_byte(window)
+    end
+    io.write(fcs_bytes)
+    io.to_slice.dup
+  end
 end
 
 class Minitest::Spec
@@ -145,6 +160,64 @@ describe Zstd::FrameHeader do
       Zstd::FrameHeader.parse(hello, -1)
     end
     assert_equal 6, Zstd::FrameHeader.parse(hello, 0).header_size
+  end
+
+  it "parses FCS exact boundary values and the two-byte bias" do
+    # 1-byte FCS field (single-segment): maximum representable value.
+    one = Zstd::FrameHeader.parse(
+      zstd_frame_spec_fcs_header(0x20_u8, Bytes[0xFF_u8]))
+    assert_equal 255_u64, one.frame_content_size
+    assert_equal 255_u64, one.window_size
+    assert_equal 0_u8, one.frame_content_size_flag
+
+    # 2-byte FCS field stores value - 256 (minimum 256, max 65,791).
+    {
+      {Bytes[0x00_u8, 0x00_u8], 256_u64},
+      {Bytes[0x01_u8, 0x00_u8], 257_u64},
+      {Bytes[0xFF_u8, 0xFF_u8], 65_791_u64},
+    }.each do |fcs_bytes, expected|
+      header = Zstd::FrameHeader.parse(
+        zstd_frame_spec_fcs_header(0x60_u8, fcs_bytes))
+      assert_equal expected, header.frame_content_size,
+        "single-segment 2-byte FCS #{fcs_bytes.inspect}"
+      assert_equal expected, header.window_size
+      assert_equal 1_u8, header.frame_content_size_flag
+    end
+    non_single = Zstd::FrameHeader.parse(
+      zstd_frame_spec_fcs_header(0x40_u8, Bytes[0x00_u8, 0x00_u8], 0x00_u8))
+    assert_equal 256_u64, non_single.frame_content_size
+    assert_equal 1024_u64, non_single.window_size
+    refute non_single.single_segment?
+
+    # 4-byte FCS field has no +256 bias; 65,592 crosses into it.
+    {
+      {Bytes[0xFF_u8, 0xFF_u8, 0x00_u8, 0x00_u8], 65_535_u64},
+      {Bytes[0x00_u8, 0x00_u8, 0x01_u8, 0x00_u8], 65_536_u64},
+      {Bytes[0x00_u8, 0x01_u8, 0x01_u8, 0x00_u8], 65_792_u64},
+      {Bytes[0xFF_u8, 0xFF_u8, 0xFF_u8, 0xFF_u8], 4_294_967_295_u64},
+    }.each do |fcs_bytes, expected|
+      header = Zstd::FrameHeader.parse(
+        zstd_frame_spec_fcs_header(0xA0_u8, fcs_bytes))
+      assert_equal expected, header.frame_content_size,
+        "single-segment 4-byte FCS #{fcs_bytes.inspect}"
+      assert_equal expected, header.window_size
+      assert_equal 2_u8, header.frame_content_size_flag
+    end
+
+    # 8-byte FCS field at 2^32 and the UInt64 maximum.
+    {
+      {Bytes[0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0x00_u8,
+        0x00_u8, 0x00_u8], 4_294_967_296_u64},
+      {Bytes[0xFF_u8, 0xFF_u8, 0xFF_u8, 0xFF_u8, 0xFF_u8, 0xFF_u8,
+        0xFF_u8, 0xFF_u8], UInt64::MAX},
+    }.each do |fcs_bytes, expected|
+      header = Zstd::FrameHeader.parse(
+        zstd_frame_spec_fcs_header(0xE0_u8, fcs_bytes))
+      assert_equal expected, header.frame_content_size,
+        "8-byte FCS #{fcs_bytes.inspect}"
+      assert_equal expected, header.window_size
+      assert_equal 3_u8, header.frame_content_size_flag
+    end
   end
 
   it "rejects truncated optional header fields" do
