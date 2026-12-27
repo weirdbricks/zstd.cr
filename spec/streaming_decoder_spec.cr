@@ -795,16 +795,22 @@ describe "zstd streaming decoder bounded output" do
     saw_full = false
     saw_needs = false
     saw_frame_complete = false
+    offset = 0
     result = decoder.feed(compressed, buffer)
+    offset += result.input_consumed
     saw_full ||= result.output_full?
     saw_needs ||= result.needs_input?
     saw_frame_complete ||= result.frame_complete?
     while !decoder.finished?
       result = if decoder.pending_output_size > 0
                  decoder.next_output(buffer)
+               elsif offset < compressed.size
+                 decoder.feed(compressed[offset, compressed.size - offset],
+                   buffer)
                else
                  decoder.finish(buffer)
                end
+      offset += result.input_consumed
       saw_full ||= result.output_full?
       saw_needs ||= result.needs_input?
       saw_frame_complete ||= result.frame_complete?
@@ -826,12 +832,22 @@ describe "zstd streaming decoder bounded output" do
     compressed = Zstd.compress(data)
     decoder = Zstd::StreamingDecoder.new
     result = decoder.feed(compressed, Bytes.empty)
-    # No output could be written; decoding must be resumable by draining.
+    # No output could be written; decoding must be resumable by draining
+    # and re-offering the unconsumed input tail.
     assert_equal 0, result.output_produced
+    offset = result.input_consumed
     collected = IO::Memory.new
     loop do
       buffer = Bytes.new(4)
-      step = decoder.pending_output_size > 0 ? decoder.next_output(buffer) : decoder.finish(buffer)
+      step = if decoder.pending_output_size > 0
+               decoder.next_output(buffer)
+             elsif offset < compressed.size
+               decoder.feed(compressed[offset, compressed.size - offset],
+                 buffer)
+             else
+               decoder.finish(buffer)
+             end
+      offset += step.input_consumed
       collected.write(buffer[0, step.output_produced]) \
         if step.output_produced > 0
       break if decoder.finished?
@@ -854,6 +870,75 @@ describe "zstd streaming decoder bounded output" do
     end
     collected.write(streaming_finish(decoder))
     assert_equal data, collected.to_slice
+  end
+end
+
+describe "zstd streaming decoder bounded input buffering" do
+  it "bounds buffered input for a large single-offer backpressured frame" do
+    data = random_bytes(2 * 1024 * 1024, 4201_u64)
+    compressed = Zstd.compress(data, level: 3)
+    info = Zstd.frame_info(compressed)
+    assert info.window_size > 0_u64, "fixture needs a positive window"
+    decoder = Zstd::StreamingDecoder.new
+    one_out = Bytes.new(1)
+    result = decoder.feed(compressed, one_out)
+    assert_equal 1, result.output_produced, "one-byte output"
+    assert result.output_full?, "output full under backpressure"
+    assert result.input_consumed < compressed.size,
+      "single feed must leave the tail unconsumed"
+    max_consumed = info.header_size + 3 + Zstd::MAX_BLOCK_SIZE + 4
+    assert result.input_consumed <= max_consumed,
+      "consumed #{result.input_consumed} exceeds one block plus header"
+    assert decoder.buffered_input_size <= Zstd::MAX_BLOCK_SIZE + 32,
+      "buffered input #{decoder.buffered_input_size} exceeds one block"
+    assert decoder.buffered_input_capacity <= Zstd::MAX_BLOCK_SIZE + 4096,
+      "input backing capacity #{decoder.buffered_input_capacity} oversized"
+    assert decoder.pending_output_size <= Zstd::MAX_BLOCK_SIZE,
+      "pending output exceeds one block"
+    collected = IO::Memory.new
+    collected.write(one_out[0, result.output_produced])
+    collected.write(sd_collect(decoder,
+      compressed[result.input_consumed,
+        compressed.size - result.input_consumed], 4096))
+    collected.write(streaming_finish(decoder))
+    assert_equal data, collected.to_slice, "resumed 2 MiB frame roundtrip"
+  end
+
+  it "skips a large skippable frame without retaining its payload backing" do
+    payload = Bytes.new(2 * 1024 * 1024) do |i|
+      ((i * 17 + (i >> 8)) & 0xFF).to_u8
+    end
+    skip = skippable_frame(payload, 0x0A_u8)
+    after = bytes_of("after the large skippable frame")
+    standard = Zstd.compress(after)
+    stream = join_frames([skip, standard])
+    decoder = Zstd::StreamingDecoder.new
+    one_out = Bytes.new(1)
+    result = decoder.feed(stream, one_out)
+    assert result.output_full?, "standard frame output backpressured"
+    assert result.input_consumed >= skip.size,
+      "skippable payload consumed in one offer"
+    assert decoder.buffered_input_size <= Zstd::MAX_BLOCK_SIZE + 32,
+      "skippable payload was buffered"
+    assert decoder.buffered_input_capacity <= 4096,
+      "skippable payload backing retained: #{decoder.buffered_input_capacity}"
+    collected = IO::Memory.new
+    collected.write(one_out[0, result.output_produced])
+    collected.write(sd_collect(decoder,
+      stream[result.input_consumed,
+        stream.size - result.input_consumed], 64))
+    collected.write(streaming_finish(decoder))
+    assert_equal after, collected.to_slice, "frame after large skippable"
+
+    # A standalone large skippable offer also leaves no oversized
+    # backing allocation behind when the logical buffer is empty.
+    only = Zstd::StreamingDecoder.new
+    r = only.feed(skip, Bytes.new(16))
+    assert_equal skip.size, r.input_consumed, "whole skippable consumed"
+    assert_equal 0, only.buffered_input_size, "no skippable payload buffered"
+    assert only.buffered_input_capacity <= 4096,
+      "oversized input backing retained: #{only.buffered_input_capacity}"
+    assert_equal Bytes.empty, streaming_finish(only), "skippable-only drain"
   end
 end
 
@@ -1891,10 +1976,18 @@ describe "zstd streaming decoder resumable compressed blocks" do
     decoder2 = Zstd::StreamingDecoder.new
     result = decoder2.feed(frame, Bytes.empty)
     assert_equal 0, result.output_produced, "empty output produces nothing"
+    offset2 = result.input_consumed
     collected2 = IO::Memory.new
     loop do
       buffer = Bytes.new(7)
-      step = decoder2.pending_output_size > 0 ? decoder2.next_output(buffer) : decoder2.finish(buffer)
+      step = if decoder2.pending_output_size > 0
+               decoder2.next_output(buffer)
+             elsif offset2 < frame.size
+               decoder2.feed(frame[offset2, frame.size - offset2], buffer)
+             else
+               decoder2.finish(buffer)
+             end
+      offset2 += step.input_consumed
       collected2.write(buffer[0, step.output_produced]) \
         if step.output_produced > 0
       break if decoder2.finished?
@@ -2071,6 +2164,10 @@ describe "zstd streaming decoder bounded sliding history" do
         assert d.pending_output_size <= Zstd::MAX_BLOCK_SIZE,
           "pending output exceeds one block"
       end
+      assert d.buffered_input_size <= Zstd::MAX_BLOCK_SIZE + 32,
+        "buffered input #{d.buffered_input_size} exceeds one block plus slack"
+      assert d.buffered_input_capacity <= Zstd::MAX_BLOCK_SIZE + 4096,
+        "buffered input capacity #{d.buffered_input_capacity} oversized"
     }
     collected = IO::Memory.new
     offset = 0

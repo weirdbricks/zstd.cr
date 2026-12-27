@@ -805,9 +805,20 @@ module Zstd
       @pending.size - @pending_offset
     end
 
-    # Compressed bytes buffered internally awaiting parsing.
+    # Compressed bytes buffered internally awaiting parsing. Bounded by
+    # the parser's current field/block requirement (at most one block
+    # payload), never by the size of the caller's offered slice.
     def buffered_input_size : Int32
       @input_buffer.size - @input_offset
+    end
+
+    # Backing capacity of the internal compressed-input buffer, in
+    # bytes. Backing storage that grew past `INPUT_BUFFER_RETAIN_CAPACITY`
+    # is released when the buffer becomes logically empty (see
+    # `buffered_input_size`), so a completed block or skippable frame
+    # does not pin an oversized allocation between calls.
+    def buffered_input_capacity : Int32
+      @input_buffer.@capacity
     end
 
     # Bytes retained in the current frame's sliding history/window
@@ -1105,29 +1116,81 @@ module Zstd
       @input_buffer.to_unsafe.to_slice(@input_buffer.size)[@input_offset, size]
     end
 
+    # Backing capacity of the input buffer retained between calls.
+    # Larger backing stores are released when the buffer becomes
+    # logically empty so a completed block or header does not pin its
+    # allocation for the decoder's lifetime.
+    private INPUT_BUFFER_RETAIN_CAPACITY = 4096
+
+    # Number of bytes the parser currently needs buffered, based on the
+    # resumable parser state. `top_up` copies at most up to this many
+    # bytes (minus what is already buffered), so an offered slice larger
+    # than the parser's current field/block requirement is left
+    # unconsumed for the caller to re-offer after output drains.
+    private def required_input_size : Int32
+      case @state
+      when State::FrameMagic
+        4
+      when State::FrameHeader
+        return 1 if buffered_input_size < 1
+        frame_header_tail_size(buffered_bytes[0])
+      when State::SkippableSize
+        4
+      when State::SkippablePayload
+        0
+      when State::BlockHeader
+        3
+      when State::BlockPayload
+        if @block_type == BlockType::RLE
+          1
+        else
+          @block_size.to_i32
+        end
+      when State::Checksum
+        4
+      else
+        0
+      end
+    end
+
+    private def release_empty_input_buffer : Nil
+      if @input_buffer.@capacity > INPUT_BUFFER_RETAIN_CAPACITY
+        @input_buffer = Array(UInt8).new
+      else
+        @input_buffer.clear
+      end
+      @input_offset = 0
+      nil
+    end
+
     private def consume_input(count : Int32) : Nil
       @input_offset += count
       if @input_offset >= @input_buffer.size
-        @input_buffer.clear
-        @input_offset = 0
+        release_empty_input_buffer
       end
       nil
     end
 
     private def top_up(input : Bytes, from : Int32) : Int32
+      requirement = required_input_size
+      buffered = buffered_input_size
+      room = requirement - buffered
+      available = input.size - from
+      take = Math.min(room, available)
+      return 0 if take <= 0
       if @input_offset > 0
         leftover = @input_buffer.size - @input_offset
         if leftover > 0
           buf = @input_buffer.to_unsafe.to_slice(@input_buffer.size)
           buf[0, leftover].move_from(buf[@input_offset, leftover])
           @input_buffer.truncate(0, leftover)
+          @input_offset = 0
         else
-          @input_buffer.clear
+          release_empty_input_buffer
         end
-        @input_offset = 0
       end
-      @input_buffer.concat(input[from, input.size - from])
-      input.size - from
+      @input_buffer.concat(input[from, take])
+      take
     end
 
     private def pending_empty? : Bool
@@ -1161,6 +1224,16 @@ module Zstd
           end
           break
         end
+        # Skippable payloads are discarded directly from the caller's
+        # slice rather than copied into the bounded input buffer.
+        if @state.skippable_payload? && buffered_input_size == 0 &&
+           input_copied < input.size
+          direct = consume_skippable_from(input, input_copied)
+          if direct > 0
+            input_copied += direct
+            next
+          end
+        end
         step = attempt_step
         if step.need_input?
           unless mode.continue?
@@ -1169,7 +1242,9 @@ module Zstd
             break
           end
           if input_copied < input.size
-            input_copied += top_up(input, input_copied)
+            copied = top_up(input, input_copied)
+            input_copied += copied
+            break if copied == 0
             next
           end
           break
@@ -1178,6 +1253,19 @@ module Zstd
       end
       status = result_status(completed_frame)
       Result.new(input_copied, output_written, status)
+    end
+
+    private def consume_skippable_from(input : Bytes, from : Int32) : Int32
+      return 0 if @skippable_remaining == 0
+      available = (input.size - from).to_u64
+      take = Math.min(@skippable_remaining, available).to_i32
+      return 0 if take <= 0
+      @skippable_remaining -= take.to_u64
+      if @skippable_remaining == 0
+        @frames_completed += 1
+        @state = State::FrameMagic
+      end
+      take
     end
 
     private def result_status(completed_frame : Bool) : Status
@@ -1302,6 +1390,15 @@ module Zstd
       Step::Progress
     end
 
+    private def frame_header_tail_size(descriptor : UInt8) : Int32
+      single_segment = (descriptor & 0x20_u8) != 0
+      fcs_flag = (descriptor >> 6) & 0x03_u8
+      did_flag = descriptor & 0x03_u8
+      1 + (single_segment ? 0 : 1) +
+        dictionary_id_field_size(did_flag) +
+        content_size_field_size(fcs_flag, single_segment)
+    end
+
     private def step_frame_header : Step
       return Step::NeedInput if buffered_input_size < 1
       descriptor = buffered_bytes[0]
@@ -1310,12 +1407,7 @@ module Zstd
       if (descriptor & 0x08_u8) != 0
         raise CorruptionError.new("reserved bit set in zstd frame header")
       end
-      single_segment = (descriptor & 0x20_u8) != 0
-      fcs_flag = (descriptor >> 6) & 0x03_u8
-      did_flag = descriptor & 0x03_u8
-      needed = 1 + (single_segment ? 0 : 1) +
-               dictionary_id_field_size(did_flag) +
-               content_size_field_size(fcs_flag, single_segment)
+      needed = frame_header_tail_size(descriptor)
       return Step::NeedInput if buffered_input_size < needed
       # Rebuild a slice that starts at the frame magic so the existing
       # whole-frame parser can be reused verbatim.

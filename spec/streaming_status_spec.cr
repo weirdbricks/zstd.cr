@@ -312,7 +312,7 @@ describe "zstd streaming status model decoder transitions" do
 
   it "status model decoder finish backpressures at output_full before frame_complete" do
     data = bytes_of("z" * 5000)
-    compressed = Zstd.compress(data)
+    compressed = Zstd.compress(data, checksum: false)
     decoder = Zstd::StreamingDecoder.new
     tiny = Bytes.new(10)
     result = decoder.feed(compressed, tiny)
