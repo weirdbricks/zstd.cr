@@ -80,26 +80,26 @@ module Zstd
   #
   # History/window handling (issue #10): each frame's decoded bytes are
   # written to the caller's output buffer as soon as their block is
-  # decoded; only the last `window_size` bytes are additionally retained
-  # in `FrameState#history` for back-references, and the buffer is
-  # trimmed (oldest bytes dropped, backing capacity released) whenever
-  # it exceeds the window. `frame_decoded` keeps running byte counts for
-  # frame-content-size validation independently of the retained history,
-  # so a frame many times larger than its window streams in bounded
-  # memory. The retained-history size is observable via `history_size`
-  # (alias `buffered_history_size`); it never exceeds the current
-  # frame's `window_size` (see `current_window_size`) once a block
-  # sequence/literal append completes, and within a single append it
-  # can transiently exceed the window by at most one block (<= 128 KiB)
-  # before trimming -- callers asserting the bound should sample after
-  # a `feed`/`next_output` call returns <= one block. A frame whose
-  # window exceeds `max_window_size` is rejected with `LimitError` when
-  # its header completes; with no explicit limit the default cap is
+  # decoded; completed blocks are additionally appended to a circular
+  # history ring in `FrameState` that retains only the last
+  # `window_size` bytes for back-references. Eviction advances the ring
+  # start in constant time and growth doubles the backing store
+  # (amortized), so block boundaries copy only the new block's bytes
+  # rather than the whole window (issue #52). `frame_decoded` keeps
+  # running byte counts for frame-content-size validation independently
+  # of the retained history, so a frame many times larger than its
+  # window streams in bounded memory. The retained-history size is
+  # observable via `history_size` (alias `buffered_history_size`); it
+  # never exceeds the current frame's `window_size` (see
+  # `current_window_size`). A frame whose window exceeds
+  # `max_window_size` is rejected with `LimitError` when its header
+  # completes; with no explicit limit the default cap is
   # `DEFAULT_MAX_WINDOW_SIZE` (128 MiB). Raising `max_window_size`
   # accepts larger declared windows, but history is still retained
   # only up to the declared window and only for bytes actually decoded
-  # (no pre-allocation), so a huge declared window with a small frame
-  # does not allocate the window. Single-segment frames report
+  # (the ring backing store grows lazily with decoded bytes, no
+  # pre-allocation), so a huge declared window with a small frame does
+  # not allocate the window. Single-segment frames report
   # `window_size == frame_content_size`, so their history bound is the
   # content size; non-single-segment frames bound history to the
   # declared window.
@@ -462,22 +462,22 @@ module Zstd
     end
 
     # Per-frame streaming output state (the frame-output abstraction of
-    # issue #10): decoded bytes are appended to `output` (a single
-    # decoded block, transferred to the pending-output queue when the
-    # block finishes and then drained to the caller) and mirrored into
-    # `history`, the sliding window retained for back-references.
-    # `history` is trimmed to `window_size` bytes after every append
-    # (see `prune_history`); `frame_decoded` counts every decoded byte
-    # of the frame (completed blocks plus the current block buffer) so
-    # frame-content-size validation never depends on retained history.
+    # issue #10): decoded bytes are appended to `output`, a reusable
+    # block-sized buffer transferred to the pending-output queue when the
+    # block finishes and then drained to the caller. Completed blocks are
+    # appended into a circular history ring retaining only the last
+    # `window_size` bytes, so eviction advances the ring start in constant
+    # time and growth doubles the backing store (amortized) instead of
+    # copying the entire window at block boundaries (issue #52).
+    # `frame_decoded` counts every decoded byte of the frame (completed
+    # blocks plus the current block buffer) so frame-content-size
+    # validation never depends on retained history.
     private class FrameState
       getter block_max : UInt64
       getter budget : UInt64?
       getter fcs : UInt64?
       getter window_size : UInt64
       getter dictionary : Bytes?
-      getter output : Array(UInt8)
-      getter history : Array(UInt8)
       getter frame_decoded : UInt64
       getter checksum_state : XXH64::State?
       property huffman : Huffman::DecodeTable?
@@ -495,7 +495,8 @@ module Zstd
                      dict_tables : Dictionary? = nil)
         @checksum_state = checksum_state
         @dictionary = dictionary ? dictionary.dup : nil
-        @output = Array(UInt8).new
+        @output = Bytes.empty
+        @output_size = 0
         # Formatted dictionaries seed initial entropy/repeat state
         # per frame (RFC 8878 section 5); see `Decoder::FrameState`.
         @huffman = dict_tables.try(&.huffman_table)
@@ -506,9 +507,15 @@ module Zstd
         @r1 = repeats[0].to_u64
         @r2 = repeats[1].to_u64
         @r3 = repeats[2].to_u64
-        @history = Array(UInt8).new
+        # Circular history: `@history` is backing storage, `@history_start`
+        # is the oldest retained byte, and `@history_count` bytes are
+        # logical history (always <= @history_limit = min(window, Int32)).
+        @history = Bytes.empty
+        @history_start = 0
+        @history_count = 0
+        @history_limit = @window_size >= Int32::MAX.to_u64 ? Int32::MAX : @window_size.to_i32
         seed = self.class.bounded_dictionary_tail(dictionary, @window_size)
-        @history.concat(seed) unless seed.empty?
+        history_append(seed.to_unsafe, seed.size) unless seed.empty?
         @frame_decoded = 0_u64
         @block_start = 0_u64
       end
@@ -538,7 +545,11 @@ module Zstd
       end
 
       def history_byte_at(offset : Int32) : UInt8?
-        return @history[@history.size - offset] if offset <= @history.size
+        return @output[@output_size - offset] if offset <= @output_size
+        remaining = offset - @output_size
+        if remaining <= @history_count
+          return history_ring_byte(remaining)
+        end
         dict = @dictionary
         computed : UInt8? = nil
         return computed unless dict
@@ -549,17 +560,22 @@ module Zstd
         dict[dict_index.to_i32]
       end
 
+      # Contiguous bytes decoded for the current block so far.
+      def output : Bytes
+        @output[0, @output_size]
+      end
+
       # Bytes currently retained in the sliding history window (<= the
-      # frame `window_size` once the current append has been trimmed).
+      # frame `window_size`).
       def history_size : Int32
-        @history.size
+        @history_count
       end
 
       # Bytes held in the current block's output buffer (<= 128 KiB once
       # the block completes; transferred to the pending-output queue by
       # `take_block_output`).
       def block_output_size : Int32
-        @output.size
+        @output_size
       end
 
       # Back-references read history from the tail: the byte `offset`
@@ -568,36 +584,52 @@ module Zstd
       # use, so overlapping copies (offset < length) read bytes written
       # earlier in the same match, exactly as in `Decoder`.
       def history_byte(offset : Int32) : UInt8
-        @history[@history.size - offset]
+        if offset <= @output_size
+          @output[@output_size - offset]
+        else
+          history_ring_byte(offset - @output_size)
+        end
       end
 
       # Drop all retained history (frame completed or abandoned).
       def discard_history : Nil
-        @history = Array(UInt8).new
+        @history = Bytes.empty
+        @history_start = 0
+        @history_count = 0
         nil
       end
 
       # Bytes decoded so far in this frame, including the current block.
       def decoded_in_frame : UInt64
-        @frame_decoded + @output.size.to_u64
+        @frame_decoded + @output_size.to_u64
       end
 
       def start_block : Nil
         @block_start = @frame_decoded
       end
 
-      # Hand the finished block's bytes to the caller queue and start a
-      # fresh block buffer. Also trims history to the window at the block
-      # boundary (append already trims, so this is a no-op safeguard) so
-      # the retained history observed between blocks -- exactly what
+      # Reserve block output capacity before decoding, avoiding repeated
+      # reallocation as the block's literals/matches are appended. The
+      # backing buffer is recycled between blocks by `take_block_output`.
+      def reserve_output(capacity : Int32) : Nil
+        ensure_output_capacity(capacity)
+      end
+
+      # Hand the finished block's bytes to the caller queue and recycle
+      # the previous pending buffer for the next block. The block's bytes
+      # are appended into the circular history ring (constant-time ring
+      # advance when full, amortized growth until then), so the retained
+      # history observed between blocks -- exactly what
       # `StreamingDecoder#history_size` reports -- is always <=
       # `window_size`.
-      def take_block_output : Array(UInt8)
+      def take_block_output(reuse : Bytes) : {Bytes, Int32}
         done = @output
-        @frame_decoded += done.size.to_u64
-        @output = Array(UInt8).new
-        prune_history
-        done
+        size = @output_size
+        @frame_decoded += size.to_u64
+        history_append(done.to_unsafe, size)
+        @output = reuse
+        @output_size = 0
+        {done, size}
       end
 
       # Deferred header check: a declared frame content size larger than
@@ -645,62 +677,241 @@ module Zstd
       end
 
       def append_slice(bytes : Bytes) : Nil
-        return if bytes.empty?
-        check_additional(bytes.size.to_u64)
-        @output.concat(bytes)
-        @history.concat(bytes)
+        append_slice(bytes.to_unsafe, bytes.size)
+      end
+
+      def append_slice(src : Pointer(UInt8), n : Int32) : Nil
+        return if n <= 0
+        check_additional(n.to_u64)
+        ensure_output_capacity(@output_size + n)
+        copy_bytes(@output.to_unsafe + @output_size, src, n)
+        @output_size += n
       end
 
       def append_fill(byte : UInt8, count : Int32) : Nil
         check_additional(count.to_u64)
-        fill = Bytes.new(count, byte)
-        @output.concat(fill)
-        @history.concat(fill)
+        return if count <= 0
+        ensure_output_capacity(@output_size + count)
+        Slice.new(@output.to_unsafe + @output_size, count).fill(byte)
+        @output_size += count
       end
 
       def append_match(offset : Int32, length : Int32) : Nil
         check_additional(length.to_u64)
-        hs = @history.size
-        if offset <= hs
-          if offset >= length
-            chunk = @history[hs - offset, length]
-            @output.concat(chunk)
-            @history.concat(chunk)
-          else
-            i = 0
-            while i < length
-              byte = @history[@history.size - offset]
-              @output << byte
-              @history << byte
-              i += 1
-            end
+        return if length <= 0
+        ensure_output_capacity(@output_size + length)
+        base = @output.to_unsafe
+        out_size = @output_size
+        if offset > out_size
+          # The match starts in history from before this block and may
+          # cross into the current block's output.
+          prefix = Math.min(length, offset - out_size)
+          copy_history_prefix(base + out_size, prefix, offset - out_size,
+            offset)
+          remaining = length - prefix
+          if remaining > 0
+            copy_match_in_output(base + offset, base, offset, remaining)
           end
         else
-          i = 0
-          while i < length
-            byte = history_byte_at(offset)
-            unless byte
+          copy_match_in_output(base + out_size,
+            base + (out_size - offset), offset, length)
+        end
+        @output_size += length
+      end
+
+      # Copy `length` bytes starting `start_distance` bytes before the end
+      # of the prior-block history timeline (ring plus dictionary early
+      # addressing) into `dst`, advancing toward the end of history.
+      private def copy_history_prefix(dst : Pointer(UInt8), length : Int32,
+                                      start_distance : Int32,
+                                      match_offset : Int32) : Nil
+        distance = start_distance
+        remaining = length
+        cursor = dst
+        dict = @dictionary
+        while remaining > 0
+          if distance > @history_count
+            unless dict
               raise CorruptionError.new(
-                "match offset #{offset} is outside the retained window and dictionary")
+                "match offset #{match_offset} is outside the retained window and dictionary")
             end
-            @output << byte
-            @history << byte
-            i += 1
+            virtual_position = dict.size.to_u64 + @frame_decoded
+            if distance.to_u64 > virtual_position
+              raise CorruptionError.new(
+                "match offset #{match_offset} is outside the retained window and dictionary")
+            end
+            dict_index = virtual_position - distance.to_u64
+            if dict_index >= dict.size.to_u64
+              raise CorruptionError.new(
+                "match offset #{match_offset} is outside the retained window and dictionary")
+            end
+            run = Math.min(remaining, distance - @history_count)
+            run = Math.min(run, dict.size - dict_index.to_i32)
+            if run <= 0
+              raise CorruptionError.new(
+                "match offset #{match_offset} is outside the retained window and dictionary")
+            end
+            copy_bytes(cursor, dict.to_unsafe + dict_index.to_i32, run)
+            cursor += run
+            distance -= run
+            remaining -= run
+          else
+            run = Math.min(remaining, distance)
+            if run <= 0
+              raise CorruptionError.new(
+                "match offset #{match_offset} is outside the retained window and dictionary")
+            end
+            cap = @history.size
+            index = @history_start + @history_count - distance
+            index -= cap if index >= cap
+            first = Math.min(run, cap - index)
+            copy_bytes(cursor, @history.to_unsafe + index, first)
+            cursor += first
+            if first < run
+              extra = run - first
+              copy_bytes(cursor, @history.to_unsafe, extra)
+              cursor += extra
+            end
+            distance -= run
+            remaining -= run
           end
         end
       end
 
-      private def prune_history : Nil
-        # Compare in UInt64 so a window larger than Int32::MAX (accepted
-        # when the caller raises `max_window_size`) cannot overflow.
-        return if @history.size.to_u64 <= @window_size
-        # Only reachable when window < history size <= Int32::MAX, so the
-        # Int32 cast cannot overflow. Reassign (rather than clear/concat
-        # into the same array) so the oversized backing store is released
-        # and retained capacity tracks the retained window.
-        excess = @history.size - @window_size.to_i32
-        @history = @history[excess, @history.size - excess]
+      # Copy `length` match bytes within the current block's output buffer
+      # (`dst` starts `offset` bytes after `src`), handling overlaps.
+      private def copy_match_in_output(dst : Pointer(UInt8), src : Pointer(UInt8),
+                                       offset : Int32, length : Int32) : Nil
+        return if length <= 0
+        if offset >= length
+          copy_bytes(dst, src, length)
+          return
+        end
+        if offset == 1
+          Slice.new(dst, length).fill(src[0])
+          return
+        end
+        if offset >= 8
+          i = 0
+          while i + 8 <= length
+            (dst + i).as(UInt64*)[0] = (src + i).as(UInt64*)[0]
+            i += 8
+          end
+          while i < length
+            dst[i] = src[i]
+            i += 1
+          end
+          return
+        end
+        i = 0
+        while i < length
+          dst[i] = src[i]
+          i += 1
+        end
+      end
+
+      private def history_ring_byte(distance : Int32) : UInt8
+        index = @history_start + @history_count - distance
+        cap = @history.size
+        index -= cap if index >= cap
+        @history[index]
+      end
+
+      private def ensure_output_capacity(needed : Int32) : Nil
+        return if @output.size >= needed
+        cap = @output.size.to_i64
+        new_cap = cap == 0 ? 256_i64 : cap
+        while new_cap < needed
+          new_cap *= 2
+        end
+        buf = allocate_bytes(new_cap.to_i32)
+        copy_bytes(buf.to_unsafe, @output.to_unsafe, @output_size) if @output_size > 0
+        @output = buf
+      end
+
+      private def ensure_history_capacity(needed : Int32) : Nil
+        return if @history.size >= needed
+        limit = @history_limit
+        return if limit <= 0
+        cap = @history.size.to_i64
+        new_cap = if cap == 0
+                    Math.min(Math.max(needed, 256).to_i64, limit.to_i64)
+                  else
+                    cap
+                  end
+        while new_cap < needed
+          new_cap *= 2
+        end
+        new_cap = limit.to_i64 if new_cap > limit.to_i64
+        new_cap = needed.to_i64 if new_cap < needed
+        buf = allocate_bytes(new_cap.to_i32)
+        if @history_count > 0
+          old_cap = @history.size
+          first = Math.min(@history_count, old_cap - @history_start)
+          copy_bytes(buf.to_unsafe, @history.to_unsafe + @history_start, first) if first > 0
+          rest = @history_count - first
+          copy_bytes(buf.to_unsafe + first, @history.to_unsafe, rest) if rest > 0
+        end
+        @history = buf
+        @history_start = 0
+      end
+
+      # Append `n` decoded bytes (a completed block or dictionary seed) to
+      # the circular history, retaining the last `@history_limit` bytes.
+      private def history_append(src : Pointer(UInt8), n : Int32) : Nil
+        return if n <= 0
+        limit = @history_limit
+        return if limit <= 0
+        if n >= limit
+          ensure_history_capacity(limit)
+          copy_bytes(@history.to_unsafe, src + (n - limit), limit)
+          @history_start = 0
+          @history_count = limit
+          return
+        end
+        needed = @history_count + n
+        needed = limit if needed > limit
+        ensure_history_capacity(needed)
+        cap = @history.size
+        excess = @history_count + n - limit
+        if excess > 0
+          @history_start += excess
+          @history_start -= cap if @history_start >= cap
+          @history_count -= excess
+        end
+        write_pos = @history_start + @history_count
+        write_pos -= cap if write_pos >= cap
+        first = Math.min(n, cap - write_pos)
+        copy_bytes(@history.to_unsafe + write_pos, src, first)
+        if first < n
+          copy_bytes(@history.to_unsafe, src + first, n - first)
+        end
+        @history_count += n
         nil
+      end
+
+      private def allocate_bytes(size : Int32) : Bytes
+        return Bytes.empty if size <= 0
+        Slice(UInt8).new(GC.malloc_atomic(size.to_u64).as(UInt8*), size)
+      end
+
+      private def copy_bytes(dst : Pointer(UInt8), src : Pointer(UInt8),
+                             n : Int32) : Nil
+        return if n <= 0
+        i = 0
+        while i + 8 <= n
+          (dst + i).as(UInt64*)[0] = (src + i).as(UInt64*)[0]
+          i += 8
+        end
+        if i + 4 <= n
+          (dst + i).as(UInt32*)[0] = (src + i).as(UInt32*)[0]
+          i += 4
+        end
+        if i + 2 <= n
+          (dst + i).as(UInt16*)[0] = (src + i).as(UInt16*)[0]
+          i += 2
+        end
+        dst[i] = src[i] if i < n
       end
     end
 
@@ -745,7 +956,8 @@ module Zstd
     @state : State
     @input_buffer : Array(UInt8)
     @input_offset : Int32
-    @pending : Array(UInt8)
+    @pending : Bytes
+    @pending_size : Int32
     @pending_offset : Int32
     @frame_header : FrameHeader?
     @block_last : Bool
@@ -790,7 +1002,8 @@ module Zstd
       @state = State::FrameMagic
       @input_buffer = Array(UInt8).new
       @input_offset = 0
-      @pending = Array(UInt8).new
+      @pending = Bytes.empty
+      @pending_size = 0
       @pending_offset = 0
       @frame = nil
       @frame_header = nil
@@ -833,7 +1046,7 @@ module Zstd
 
     # Decoded bytes produced but not yet delivered to a caller buffer.
     def pending_output_size : Int32
-      @pending.size - @pending_offset
+      @pending_size - @pending_offset
     end
 
     # Compressed bytes buffered internally awaiting parsing. Bounded by
@@ -852,17 +1065,15 @@ module Zstd
       @input_buffer.@capacity
     end
 
-    # Bytes retained in the current frame's sliding history/window
-    # buffer for back-references (issue #10 instrumentation). This is
-    # the in-memory history bound: after any `feed`/`next_output` call
-    # it never exceeds the current frame's `window_size`
-    # (`current_window_size`) -- older bytes are trimmed as the window
-    # advances -- and it is 0 between frames and after a frame
-    # completes. Within a single block decode it can transiently reach
-    # `window_size` + one block (<= `window_size` + 128 KiB) before the
-    # post-append trim; sampled between calls it is <= `window_size`
-    # whenever the current block append trimmed (every block-boundary
-    # sample). Prefer this over `buffered_history_size` (alias).
+    # Bytes retained in the current frame's circular sliding history
+    # ring for back-references (issue #10 instrumentation). This is the
+    # in-memory history bound: it never exceeds the current frame's
+    # `window_size` (`current_window_size`) -- completed blocks are
+    # appended into a ring that evicts oldest bytes in constant time
+    # without copying the window (issue #52), and the backing store
+    # grows geometrically only as bytes are decoded -- and it is 0
+    # between frames and after a frame completes. Prefer this over
+    # `buffered_history_size` (alias).
     def history_size : Int32
       frame = @frame
       return 0 unless frame
@@ -1120,7 +1331,8 @@ module Zstd
       @state = State::FrameMagic
       @input_buffer = Array(UInt8).new
       @input_offset = 0
-      @pending = Array(UInt8).new
+      @pending = Bytes.empty
+      @pending_size = 0
       @pending_offset = 0
       @frame = nil
       @frame_header = nil
@@ -1228,18 +1440,17 @@ module Zstd
     end
 
     private def pending_empty? : Bool
-      @pending_offset >= @pending.size
+      @pending_offset >= @pending_size
     end
 
     private def drain_pending(output : Bytes, pos : Int32) : Int32
-      available = @pending.size - @pending_offset
+      available = @pending_size - @pending_offset
       take = Math.min(available, output.size - pos)
       return 0 if take <= 0
-      src = @pending.to_unsafe.to_slice(@pending.size)
-      output[pos, take].copy_from(src[@pending_offset, take])
+      output[pos, take].copy_from(@pending[@pending_offset, take])
       @pending_offset += take
-      if @pending_offset >= @pending.size
-        @pending.clear
+      if @pending_offset >= @pending_size
+        @pending_size = 0
         @pending_offset = 0
       end
       take
@@ -1542,11 +1753,13 @@ module Zstd
       consume_input(take)
       if checksum = frame.checksum_state
         output = frame.output
-        checksum.update(output.to_unsafe.to_slice(output.size)) unless output.empty?
+        checksum.update(output) unless output.empty?
       end
-      @pending = frame.take_block_output
+      done, done_size = frame.take_block_output(@pending)
+      @pending = done
+      @pending_size = done_size
       @pending_offset = 0
-      @total_produced += @pending.size.to_u64
+      @total_produced += done_size.to_u64
       @current_block_ready = false
       if @block_last
         @last_block_non_final = false
@@ -1671,13 +1884,16 @@ module Zstd
       state.start_block
       case @block_type
       when BlockType::RAW
+        state.reserve_output(payload.size)
         state.append_slice(payload)
       when BlockType::RLE
         if payload.empty?
           raise CorruptionError.new("truncated RLE block")
         end
+        state.reserve_output(@block_size.to_i32)
         state.append_fill(payload[0], @block_size.to_i32)
       when BlockType::COMPRESSED
+        state.reserve_output(state.block_max.to_i32)
         decode_compressed_block(payload, state)
       else
         raise CorruptionError.new("reserved zstd block type")

@@ -163,8 +163,10 @@ Hard constraints:
   Huffman emission duplicated from `encoder.cr`.
 - `src/zstd/streaming_decoder.cr` incremental streaming decoder
   (`StreamingDecoder` feed/next_output/finish/end_input/close state
-  machine): resumable frame/header/block parsing, bounded sliding
-  history window, incremental xxHash64/FCS checks, `Status::{NeedsInput,
+  machine): resumable frame/header/block parsing, bounded circular
+  sliding history ring (constant-time eviction, amortized growth; no
+  whole-window copy per block, issue #52) with reusable block output
+  buffer, incremental xxHash64/FCS checks, `Status::{NeedsInput,
   OutputFull, FrameComplete, OpenEnded}` (with `NeedMoreInput` /
   `NeedMoreOutput` enum aliases and shared `StreamingResult`
   predicates -- see `streaming_status.cr` above), header getters (`frame_header`,
@@ -343,7 +345,8 @@ Formatting is enforced separately with `just format-check`.
   `Result#resume_input_offset` (== `input_consumed` for `feed`, 0 for
   `flush`/`finish`/`close`/`abandon`); while `pending_output_size > 0`,
   `feed` consumes no input and only drains. Per-frame state --
-  history (trimmed to the declared window after each block), repeat
+  history (retained in a circular ring capped at the declared window),
+  repeat
   offsets, previous-block FSE tables, incremental XXH64 -- persists
   across `feed`/`flush` boundaries within a frame and resets on
   `reset`/`close`/`abandon`; FSE tables and repeat offsets advance
@@ -367,12 +370,11 @@ Formatting is enforced separately with `just format-check`.
   `reset`. Resumable parsing covers every field (magic, header
   fields at most 18 buffered bytes, 3-byte block headers, payloads,
   4-byte checksum, skippable size/payload); memory is bounded by one
-  block/payload + one decoded block + history capped at the frame
-  window (`history_size`/`buffered_history_size` alias,
-  `current_window_size`, `current_frame_decoded`; transiently
-  window + one block inside a single append, sampled between calls
-  it is <= window). `frame_header`/`frame_info` are non-nil only
-  while a standard frame is in progress. `decompress_chunk` loops
+  block/payload + one decoded block + circular history ring capped at
+  the frame window (`history_size`/`buffered_history_size` alias,
+  `current_window_size`, `current_frame_decoded`; retained history
+  never exceeds the window). `frame_header`/`frame_info` are non-nil
+  only while a standard frame is in progress. `decompress_chunk` loops
   `feed` internally over bounded buffers (default 4096).
 - openrsync wire contract (the reason open frames exist): one
   persistent context per transfer, input in <= `MAX_DATA_COUNT`
