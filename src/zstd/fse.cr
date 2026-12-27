@@ -85,8 +85,15 @@ module Zstd::FSE
       raise CorruptionError.new("empty FSE distribution") if max_symbol < 0
       raise CorruptionError.new("FSE symbol value too large") if max_symbol > 255
       size = 1 << accuracy_log
-      raise CorruptionError.new("invalid FSE table size") if entries_buf.size < size
-      raise CorruptionError.new("invalid FSE table size") if symbol_buf.size < charnum || next_buf.size < charnum
+      if entries_buf.size < size
+        raise ArgumentError.new("FSE entries buffer too small: need #{size}, got #{entries_buf.size}")
+      end
+      if symbol_buf.size < size
+        raise ArgumentError.new("FSE symbol buffer too small: need #{size}, got #{symbol_buf.size}")
+      end
+      if next_buf.size < charnum
+        raise ArgumentError.new("FSE next-state buffer too small: need #{charnum}, got #{next_buf.size}")
+      end
       total = 0
       i = 0
       while i < charnum
@@ -490,6 +497,9 @@ module Zstd::FSE
     def encode_into(codes : Slice(Int32), updates : Slice(UInt32)) : {Int32, Int32}
       n = codes.size
       raise ArgumentError.new("cannot encode empty symbol stream") if n == 0
+      if updates.size < n - 1
+        raise ArgumentError.new("FSE update buffer too small: need #{n - 1}, got #{updates.size}")
+      end
       codes_ptr = codes.to_unsafe
       s_next = initial_state(codes_ptr[n - 1])
       updates_ptr = updates.to_unsafe
@@ -883,6 +893,9 @@ module Zstd::FSE
                          previous : DecodeTable?, updates : Slice(UInt32),
                          frequencies : Slice(Int32)? = nil) : EncodePlan
     raise ArgumentError.new("cannot plan encoding for empty symbol stream") if codes.empty?
+    if updates.size < codes.size - 1
+      raise ArgumentError.new("FSE update buffer too small: need #{codes.size - 1}, got #{updates.size}")
+    end
     if plan = single_symbol_plan(codes, max_symbol, predefined, previous, updates)
       return plan
     end
@@ -920,6 +933,9 @@ module Zstd::FSE
   private def self.fill_rle_updates(codes : Slice(Int32), symbol : Int32,
                                     updates : Slice(UInt32)) : Nil
     n = codes.size
+    if updates.size < n - 1
+      raise ArgumentError.new("FSE update buffer too small: need #{n - 1}, got #{updates.size}")
+    end
     codes_ptr = codes.to_unsafe
     i = 0
     bad = 0
@@ -991,6 +1007,9 @@ module Zstd::FSE
                                               previous : DecodeTable?,
                                               updates : Slice(UInt32),
                                               provided : Slice(Int32)?) : EncodePlan?
+    if updates.size < codes.size - 1
+      raise ArgumentError.new("FSE update buffer too small: need #{codes.size - 1}, got #{updates.size}")
+    end
     frequencies, distinct = stream_frequencies(codes, max_symbol, provided) ||
                             return
     if distinct == 1
