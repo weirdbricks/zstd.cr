@@ -14,9 +14,11 @@ C bindings or runtime dependency on libzstd.
   offsets, frame content size checks, and xxHash64 content checksums.
 - Encoder emits standard frames with raw, RLE, and LZ77 compressed blocks
   (raw, RLE, or Huffman-compressed literals plus LZ77 sequences encoded with
-  predefined FSE tables, including repeat-offset codes 1..3 whenever they
-  resolve to the match offset), with optional content checksum. Frames from the encoder are readable by the
-  reference `zstd` CLI.
+  per-symbol-type FSE table selection — repeat of the previous block's table,
+  RLE for single-symbol streams, predefined tables, or custom normalized
+  tables written as FSE table descriptions — including repeat-offset codes
+  1..3 whenever they resolve to the match offset), with optional content
+  checksum. Frames from the encoder are readable by the reference `zstd` CLI.
 - `decompress_to_io` writes decoded output to any `IO` instead of returning a
   single buffer.
 
@@ -258,21 +260,24 @@ end
 | Raw literals | Yes | Yes |
 | RLE literals | Yes | Yes |
 | Huffman-compressed literals | Yes | Yes (direct tree headers, 1 or 4 streams) |
-| Sequences with FSE tables | Yes (predefined, RLE, compressed, repeat) | Yes (predefined tables) |
+| Sequences with FSE tables | Yes (predefined, RLE, compressed, repeat) | Yes (predefined, RLE, custom compressed, and repeat modes, chosen per symbol type per block by encoded cost) |
 | Repeat offsets | Yes | Yes (codes 1..3 emitted when they resolve to the match offset) |
 | Frame content size field | Parsed and checked | Emitted |
 | xxHash64 content checksum | Verified when enabled | Optional (`checksum: true` by default) |
 | Dictionaries / trained dictionaries | No | No |
 | Streaming input (compress) | n/a | Yes (`StreamingEncoder`) |
 | Streaming output (decompress) | Yes | n/a |
+| libzstd-shaped streaming adapter (`Zstd::LibZstd`) | Yes | Yes |
 | `decompress_to_io` output streaming | Yes | n/a |
 
 Notes and limitations:
 
 - Dictionaries are not supported. A frame declaring a nonzero dictionary id
   raises `Zstd::UnsupportedError`.
-- The encoder favours a small, clear implementation over ratio: it uses
-  predefined FSE tables for sequences and emits direct Huffman tree headers
+- The encoder favours a small, clear implementation over ratio: for
+  sequences it picks, per symbol type and block, the cheapest of repeat,
+  RLE, predefined, or custom normalized FSE tables (accuracy logs up to
+  9 for LL/ML and 8 for offsets), and emits direct Huffman tree headers
   only when the literal alphabet peaks at byte 128 or below (raw literals are
   the fallback). Its output is a valid standard frame and decompresses with
   libzstd/zstd CLI, but compressed sizes are typically larger than libzstd's,
@@ -285,6 +290,128 @@ Notes and limitations:
   defaults to 128 MiB. Pass explicit limits when decoding untrusted input.
 - The one-shot API operates on in-memory `Bytes`; `Zstd::StreamingEncoder`
   additionally streams compression with bounded output buffers.
+
+## libzstd-shaped streaming compatibility adapter
+
+`src/zstd/libzstd_compat.cr` provides `Zstd::LibZstd`, a small adapter
+over `StreamingEncoder`/`StreamingDecoder` that mirrors the libzstd C
+streaming API (issue #14), for porting code written against libzstd —
+notably openrsync's `ZstdEncoder`/`ZstdDecoder` — with minimal
+mechanical changes. It is pure Crystal: contexts are ordinary objects,
+not C allocations.
+
+```crystal
+require "zstd" # pulls in zstd/libzstd_compat via src/zstd.cr
+
+cctx = Zstd::LibZstd.create_cctx(level: 3)
+out = Zstd::LibZstd::OutBuffer.new(Bytes.new(Zstd::LibZstd.cstream_out_size))
+inn = Zstd::LibZstd::InBuffer.new(chunk)
+remaining = cctx.compress_stream2(out, inn, Zstd::LibZstd::EndDirective::Continue)
+remaining = cctx.compress_stream2(out, Zstd::LibZstd::InBuffer.new(Bytes.empty),
+  Zstd::LibZstd::EndDirective::Flush) # repeat while > 0
+remaining = cctx.compress_stream2(out, inn, Zstd::LibZstd::EndDirective::End)
+cctx.free
+
+dctx = Zstd::LibZstd.create_dctx
+dout = Zstd::LibZstd::OutBuffer.new(Bytes.new(Zstd::LibZstd.dstream_out_size))
+dinn = Zstd::LibZstd::InBuffer.new(compressed)
+result = dctx.decompress_stream(dout, dinn) # repeat while !result.frame_complete?
+result.suggested_input_size # => 0 at frame completion, like the C return
+dctx.free
+```
+
+Name mapping: `ZSTD_createCCtx`/`ZSTD_freeCCtx`/`ZSTD_CCtx_setParameter`
+→ `LibZstd.create_cctx`/`CCtx#free`/`CCtx#set_level`;
+`ZSTD_createDCtx`/`ZSTD_freeDCtx` → `LibZstd.create_dctx`/`Dctx#free`;
+`ZSTD_compressStream2(ctx, out, in, directive)` →
+`CCtx#compress_stream2(dst, src, directive)`;
+`ZSTD_decompressStream(ctx, out, in)` → `Dctx#decompress_stream(dst, src)`;
+`ZSTD_inBuffer`/`ZSTD_outBuffer` → `LibZstd::InBuffer`/`OutBuffer`;
+`ZSTD_e_continue`/`_e_flush`/`_e_end` → `EndDirective::Continue/Flush/End`;
+`ZSTD_minCLevel`/`ZSTD_maxCLevel` → `LibZstd.min_clevel`/`max_clevel`
+(`-131072..22`, matching this library's validation);
+`ZSTD_DStreamOutSize`/`ZSTD_CStreamOutSize` → `LibZstd.dstream_out_size`
+(131072)/`cstream_out_size`;
+`ZSTD_isError`/`ZSTD_getErrorName` → `LibZstd.is_error(err)`/
+`LibZstd.get_error_name(err)` over the exception recorded in
+`ctx.last_error` (mapping: `CorruptionError` → "Corrupted block
+ detected", `UnsupportedError` → "Unsupported frame parameter",
+`LimitError` → "Frame requires too much memory for decoding",
+other `Zstd::Error` → "Unknown frame descriptor", `nil` → "No error
+detected").
+
+Semantics mapping (matching libzstd):
+
+- `compress_stream2` consumes `src.data[src.pos...src.size]` and writes
+  into `dst.data[dst.pos...dst.size]`, advancing both `pos` fields.
+  It returns bytes remaining to flush: `> 0` while any flush/end output
+  is still buffered internally (repeat the call with a fresh/rewound
+  output window), `0` when the directive is fully drained — for
+  `End`, when the final block and checksum have been emitted and the
+  frame is complete. `End` may be called with input still in `src`;
+  it absorbs it first (respecting backpressure) and only finishes
+  once `src` is drained, exactly like `ZSTD_e_end`. `Flush` ignores
+  `src` (re-offer any input passed with it afterwards). Nonzero
+  `pos` is honored: a call never writes before `dst.pos` or reads
+  before `src.pos`.
+- `decompress_stream` returns a `Dctx::Result` instead of the single
+  C return value: `status` distinguishes `FrameComplete` (clean frame
+  end; `suggested_input_size == 0` mirrors the C `0` return),
+  `OutputFull` (window filled — call again with empty `src`),
+  `Hint` (more input needed; `suggested_input_size` is the next-size
+  hint, `Dctx::FRAME_INPUT_HINT` before any input), and `OpenEnded`
+  (only from `end_input`/`close`). Unconsumed input stays in `src`
+  (`src.pos` stops at the consumed prefix) for re-offering.
+- Contexts are reusable: `reset` starts a new frame/stream with the
+  same level/limits (required after `End`, after `Dctx#finish`, and
+  after errors); `set_level` applies to the next frame and raises
+  `Error` mid-frame (call `reset` first). `free`/`destroy` release a
+  context; operations on a freed context raise `Zstd::Error`.
+  Malformed input *raises* the `Zstd::Error` subclass and records it
+  in `last_error` (instead of returning an error code), so C-style
+  `if (ZSTD_isError(ret))` checks become
+  `if (LibZstd.is_error(ctx.last_error))` in a `rescue` block.
+- Convenience `Bytes` overloads of both stream functions build
+  temporary pos-0 buffers; partial progress is then in
+  `ctx.last_input_consumed`/`last_output_written`. Prefer the struct
+  form when cursors must persist across calls.
+- Level bounds are *not* clamped like libzstd: `create_cctx`/`set_level`
+  raise `ArgumentError` outside `min_clevel..max_clevel` (check the
+  helpers first if C clamping behavior matters), and the checksum
+  defaults *on* here (pass `checksum: false` to mirror libzstd).
+
+### Porting openrsync's `ZstdEncoder`/`ZstdDecoder`
+
+openrsync's wrappers are thin loops over `ZSTD_compressStream2` /
+`ZSTD_decompressStream`, so the port is mechanical:
+
+- Replace `ZSTD_createCCtx()` + `ZSTD_CCtx_setParameter(level)` setup
+  with `Zstd::LibZstd.create_cctx(level: level, checksum: false)`
+  (checksum off to match libzstd's default-off; `set_level` covers
+  later parameter changes).
+- Replace the `ZSTD_inBuffer`/`ZSTD_outBuffer` locals with
+  `Zstd::LibZstd::InBuffer.new(bytes)` / `OutBuffer.new(buffer)`;
+  the `.pos`/`.size` advances map 1:1, and the existing
+  "loop while return > 0 / frame not complete" structure carries
+  over unchanged (for decode, test `result.frame_complete?` where
+  the C code tested `ret == 0`, and `result.output_full?` for the
+  empty-input drain).
+- Replace `ZSTD_e_continue`/`ZSTD_e_flush`/`ZSTD_e_end` arguments with
+  `Zstd::LibZstd::EndDirective::Continue/Flush/End`; note the adapter
+  (like this engine) accepts input together with `End`, so the
+  final chunk needs no separate `Continue` pass first.
+- Replace `ZSTD_freeCCtx`/`ZSTD_freeDCtx` with `ctx.free` in the
+  wrapper's close/destructor path.
+- Replace `ZSTD_isError(ret)` guards with a `rescue ex : Zstd::Error`
+  around the stream calls using `Zstd::LibZstd.get_error_name(ex)`
+  for the log message; call `ctx.reset` before reuse after an error.
+- openrsync's encoder never sends `ZSTD_e_end` (it flushes blocks and
+  stops); the matching decode end is `Dctx#end_input`/`#close`
+  (`Status::OpenEnded`) instead of the strict `Dctx#finish`, which
+  still requires complete frames.
+
+Deterministic specs for all of the above live in
+`spec/libzstd_compat_spec.cr`.
 
 ## CLI interoperability
 

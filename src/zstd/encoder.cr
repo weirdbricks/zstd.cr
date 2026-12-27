@@ -54,66 +54,6 @@ module Zstd
       end
     end
 
-    private class FSECodec
-      getter accuracy_log : Int32
-
-      def initialize(@table : FSE::DecodeTable)
-        @accuracy_log = @table.accuracy_log
-        max_symbol = 0
-        @table.entries.each do |entry|
-          max_symbol = entry.symbol if entry.symbol > max_symbol
-        end
-        @states_by_symbol = Array(Array(Int32)).new(max_symbol + 1) { |_| [] of Int32 }
-        @table.entries.each_with_index do |entry, index|
-          @states_by_symbol[entry.symbol] << index
-        end
-      end
-
-      def encode(codes : Array(Int32)) : {Int32, Array({Int32, Int32})}
-        n = codes.size
-        raise Error.new("cannot encode empty symbol stream") if n == 0
-        states = states_for(codes[n - 1])
-        s_next = states[0]
-        updates = Array({Int32, Int32}).new(n - 1, {0, 0})
-        i = n - 2
-        while i >= 0
-          candidate_states = states_for(codes[i])
-          found_state = -1
-          found_value = 0
-          found_bits = 0
-          candidate_states.each do |state|
-            entry = @table[state]
-            bits = entry.nb_bits
-            baseline = entry.baseline
-            if s_next >= baseline && s_next < baseline + (1 << bits)
-              found_state = state
-              found_value = s_next - baseline
-              found_bits = bits
-              break
-            end
-          end
-          if found_state < 0
-            raise Error.new("failed to find FSE predecessor state")
-          end
-          updates[i] = {found_value, found_bits}
-          s_next = found_state
-          i -= 1
-        end
-        {s_next, updates}
-      end
-
-      private def states_for(symbol : Int32) : Array(Int32)
-        if symbol < 0 || symbol >= @states_by_symbol.size
-          raise Error.new("symbol #{symbol} outside FSE table")
-        end
-        states = @states_by_symbol[symbol]
-        if states.empty?
-          raise Error.new("symbol #{symbol} absent from FSE table")
-        end
-        states
-      end
-    end
-
     def initialize(@level : Int32 = DEFAULT_LEVEL, @checksum : Bool = true)
       if @level < MIN_LEVEL || @level > MAX_LEVEL
         raise ArgumentError.new("invalid zstd compression level #{@level}")
@@ -174,12 +114,18 @@ module Zstd
       # Only a compressed block actually emitted advances it (see
       # `write_chunk`); raw/RLE blocks leave the decoder's state
       # untouched, so they must leave ours untouched too.
+      #
+      # The previous block's FSE sequence tables are likewise kept
+      # per symbol type so a later block can emit repeat-table mode
+      # (mode 3) when that table is cheapest; they advance only
+      # when a compressed block is actually emitted.
       repeats = {1, 4, 8}
+      tables = SequencesState.new
       offset = 0
       while offset < data.size
         chunk_size = Math.min(MAX_BLOCK_SIZE, data.size - offset)
         chunk = data[offset, chunk_size]
-        repeats = write_chunk(io, chunk, offset + chunk_size >= data.size, repeats)
+        repeats, tables = write_chunk(io, chunk, offset + chunk_size >= data.size, repeats, tables)
         offset += chunk_size
       end
     end
@@ -207,24 +153,44 @@ module Zstd
       write_u32_le_value(io, ((value >> 32) & 0xFFFF_FFFF_u64).to_u32)
     end
 
+    # Per-frame previous-block sequence tables (one per symbol
+    # type), used for repeat-table mode emission. A fresh instance
+    # marks "no previous compressed block in this frame".
+    private struct SequencesState
+      getter ll_table : FSE::DecodeTable?
+      getter of_table : FSE::DecodeTable?
+      getter ml_table : FSE::DecodeTable?
+
+      def initialize(@ll_table : FSE::DecodeTable? = nil,
+                     @of_table : FSE::DecodeTable? = nil,
+                     @ml_table : FSE::DecodeTable? = nil)
+      end
+
+      def with_tables(ll : FSE::DecodeTable, of : FSE::DecodeTable,
+                      ml : FSE::DecodeTable) : SequencesState
+        SequencesState.new(ll, of, ml)
+      end
+    end
+
     private def write_chunk(io : IO, chunk : Bytes, last : Bool,
-                            repeats : {Int32, Int32, Int32}) : {Int32, Int32, Int32}
+                            repeats : {Int32, Int32, Int32},
+                            tables : SequencesState) : { {Int32, Int32, Int32}, SequencesState }
       if all_same_byte?(chunk)
         write_block_header(io, last, BlockType::RLE, chunk.size)
         io.write_byte(chunk[0])
-        return repeats
+        return {repeats, tables}
       end
-      compressed, new_repeats = encode_compressed_block(chunk, repeats)
+      compressed, new_repeats, new_tables = encode_compressed_block(chunk, repeats, tables)
       if compressed
         if compressed.size < chunk.size
           write_block_header(io, last, BlockType::COMPRESSED, compressed.size)
           io.write(compressed)
-          return new_repeats
+          return {new_repeats, new_tables}
         end
       end
       write_block_header(io, last, BlockType::RAW, chunk.size)
       io.write(chunk)
-      repeats
+      {repeats, tables}
     end
 
     private def write_block_header(io : IO, last : Bool, block_type : UInt8, size : Int32) : Nil
@@ -257,7 +223,8 @@ module Zstd
     end
 
     private def encode_compressed_block(chunk : Bytes,
-                                        repeats : {Int32, Int32, Int32}) : {Bytes?, {Int32, Int32, Int32}}
+                                        repeats : {Int32, Int32, Int32},
+                                        tables : SequencesState) : {Bytes?, {Int32, Int32, Int32}, SequencesState}
       len = chunk.size
       literals = IO::Memory.new
       sequences = [] of Sequence
@@ -285,11 +252,11 @@ module Zstd
           pos += 1
         end
       end
-      return {nil, repeats} if sequences.empty?
+      return {nil, repeats, tables} if sequences.empty?
       if anchor < len
         literals.write(chunk[anchor, len - anchor])
       end
-      build_compressed_block(literals.to_slice, sequences, repeats)
+      build_compressed_block(literals.to_slice, sequences, repeats, tables)
     end
 
     private def insert_position(chunk : Bytes, pos : Int32,
@@ -405,9 +372,10 @@ module Zstd
     end
 
     private def build_compressed_block(literals : Bytes, sequences : Array(Sequence),
-                                       repeats : {Int32, Int32, Int32}) : {Bytes?, {Int32, Int32, Int32}}
+                                       repeats : {Int32, Int32, Int32},
+                                       tables : SequencesState) : {Bytes?, {Int32, Int32, Int32}, SequencesState}
       n = sequences.size
-      return {nil, repeats} if n == 0
+      return {nil, repeats, tables} if n == 0
       ll_codes = Array(Int32).new(n)
       of_codes = Array(Int32).new(n)
       ml_codes = Array(Int32).new(n)
@@ -428,16 +396,22 @@ module Zstd
         of_codes << of_code
         of_extras << {of_extra, of_bits}
       end
-      ll_codec = FSECodec.new(FSE::DecodeTable.predefined_literals_length)
-      ml_codec = FSECodec.new(FSE::DecodeTable.predefined_match_length)
-      of_codec = FSECodec.new(FSE::DecodeTable.predefined_offset)
-      ll_state, ll_updates = ll_codec.encode(ll_codes)
-      ml_state, ml_updates = ml_codec.encode(ml_codes)
-      of_state, of_updates = of_codec.encode(of_codes)
+      ll_plan = FSE.plan_encoding(ll_codes, 35, 9,
+        FSE::DecodeTable.predefined_literals_length, tables.ll_table)
+      of_plan = FSE.plan_encoding(of_codes, 31, 8,
+        FSE::DecodeTable.predefined_offset, tables.of_table)
+      ml_plan = FSE.plan_encoding(ml_codes, 52, 9,
+        FSE::DecodeTable.predefined_match_length, tables.ml_table)
+      ll_state = ll_plan.initial_state
+      ll_updates = ll_plan.updates
+      of_state = of_plan.initial_state
+      of_updates = of_plan.updates
+      ml_state = ml_plan.initial_state
+      ml_updates = ml_plan.updates
       ops = [] of {UInt64, Int32}
-      ops << {ll_state.to_u64, ll_codec.accuracy_log}
-      ops << {of_state.to_u64, of_codec.accuracy_log}
-      ops << {ml_state.to_u64, ml_codec.accuracy_log}
+      ops << {ll_state.to_u64, ll_plan.table.accuracy_log}
+      ops << {of_state.to_u64, of_plan.table.accuracy_log}
+      ops << {ml_state.to_u64, ml_plan.table.accuracy_log}
       i = 0
       while i < n
         ll_extra, ll_bits = ll_extras[i]
@@ -467,9 +441,30 @@ module Zstd
       io = IO::Memory.new
       write_best_literals_section(io, literals)
       write_sequences_header(io, n)
-      io.write_byte(0_u8)
+      write_sequence_tables(io, ll_plan, of_plan, ml_plan)
       io.write(bitstream)
-      {io.to_slice.dup, {r1, r2, r3}}
+      new_tables = tables.with_tables(ll_plan.table, of_plan.table, ml_plan.table)
+      {io.to_slice.dup, {r1, r2, r3}, new_tables}
+    end
+
+    # Sequences section header byte: LL mode bits [7:6], offset
+    # mode [5:4], match-length mode [3:2], reserved [1:0] = 0;
+    # then per type, in LL/OF/ML order: the FSE table description
+    # (mode 2) or single RLE symbol byte (mode 1).
+    private def write_sequence_tables(io : IO, ll_plan : FSE::EncodePlan,
+                                      of_plan : FSE::EncodePlan,
+                                      ml_plan : FSE::EncodePlan) : Nil
+      modes = ((ll_plan.mode & 3) << 6) | ((of_plan.mode & 3) << 4) |
+              ((ml_plan.mode & 3) << 2)
+      io.write_byte(modes.to_u8)
+      {ll_plan, of_plan, ml_plan}.each do |plan|
+        if description = plan.description
+          io.write(description)
+        elsif symbol = plan.rle_symbol
+          io.write_byte(symbol.to_u8)
+        end
+      end
+      nil
     end
 
     private def write_best_literals_section(io : IO, literals : Bytes) : Nil

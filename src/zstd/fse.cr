@@ -12,8 +12,24 @@ module Zstd::FSE
     getter accuracy_log : Int32
     getter entries : Array(Entry)
     getter max_symbol : Int32
+    getter normalized_counts : Array(Int32)?
 
-    def initialize(@accuracy_log, @entries, @max_symbol)
+    def initialize(@accuracy_log, @entries, @max_symbol, @normalized_counts = nil)
+    end
+
+    # True when *other* describes exactly the same decoding table:
+    # same accuracy log and identical symbol/nb_bits/baseline per
+    # state. Used by encoders to decide repeat-table emission.
+    def same_as?(other : DecodeTable) : Bool
+      return false unless accuracy_log == other.accuracy_log
+      return false unless entries.size == other.entries.size
+      entries.each_with_index do |entry, index|
+        other_entry = other.entries[index]
+        return false unless entry.symbol == other_entry.symbol
+        return false unless entry.nb_bits == other_entry.nb_bits
+        return false unless entry.baseline == other_entry.baseline
+      end
+      true
     end
 
     def [](state : Int32) : Entry
@@ -34,7 +50,7 @@ module Zstd::FSE
       high_threshold = lay_negative_symbols(normalized, table_symbols, symbol_next)
       spread_positive_symbols(normalized, table_symbols, high_threshold, size)
       entries = build_entries(table_symbols, symbol_next, accuracy_log)
-      DecodeTable.new(accuracy_log, entries, max_symbol)
+      DecodeTable.new(accuracy_log, entries, max_symbol, normalized.dup)
     end
 
     def self.predefined_literals_length : DecodeTable
@@ -152,6 +168,206 @@ module Zstd::FSE
     end
   end
 
+  # Sequence table modes (RFC 8878 section 3.1.1.2): the two bits
+  # per symbol type in the sequences section header byte.
+  MODE_PREDEFINED = 0
+  MODE_RLE        = 1
+  MODE_FSE        = 2
+  MODE_REPEAT     = 3
+
+  # Backward FSE encoder for a decode table: walks the table in
+  # reverse, exactly inverting `DecodeTable` transitions. `encode`
+  # returns the initial state (for the first symbol) plus, for each
+  # position except the last, the {value, nb_bits} update that the
+  # decoder consumes *after* reading that position's extra bits to
+  # reach the next state. Raises `ArgumentError` when a symbol is
+  # absent from the table.
+  class EncodeCodec
+    getter table : DecodeTable
+    getter accuracy_log : Int32
+
+    def initialize(@table)
+      @accuracy_log = @table.accuracy_log
+      max_symbol = 0
+      @table.entries.each do |entry|
+        max_symbol = entry.symbol if entry.symbol > max_symbol
+      end
+      @states_by_symbol = Array(Array(Int32)).new(max_symbol + 1) { |_| [] of Int32 }
+      @table.entries.each_with_index do |entry, index|
+        @states_by_symbol[entry.symbol] << index
+      end
+    end
+
+    def encode(codes : Array(Int32)) : {Int32, Array({Int32, Int32})}
+      n = codes.size
+      raise ArgumentError.new("cannot encode empty symbol stream") if n == 0
+      states = states_for(codes[n - 1])
+      s_next = states[0]
+      updates = Array({Int32, Int32}).new(n - 1, {0, 0})
+      i = n - 2
+      while i >= 0
+        candidate_states = states_for(codes[i])
+        found_state = -1
+        found_value = 0
+        found_bits = 0
+        candidate_states.each do |state|
+          entry = @table[state]
+          bits = entry.nb_bits
+          baseline = entry.baseline
+          if s_next >= baseline && s_next < baseline + (1 << bits)
+            found_state = state
+            found_value = s_next - baseline
+            found_bits = bits
+            break
+          end
+        end
+        if found_state < 0
+          raise ArgumentError.new("failed to find FSE predecessor state")
+        end
+        updates[i] = {found_value, found_bits}
+        s_next = found_state
+        i -= 1
+      end
+      {s_next, updates}
+    end
+
+    private def states_for(symbol : Int32) : Array(Int32)
+      if symbol < 0 || symbol >= @states_by_symbol.size
+        raise ArgumentError.new("symbol #{symbol} outside FSE table")
+      end
+      states = @states_by_symbol[symbol]
+      if states.empty?
+        raise ArgumentError.new("symbol #{symbol} absent from FSE table")
+      end
+      states
+    end
+  end
+
+  # The chosen encoding for one symbol type of a sequences section:
+  # which table mode to emit, the effective decode table (also the
+  # table a later block may repeat), the optional FSE table
+  # description or RLE symbol, and the backward-encoded initial
+  # state plus per-position updates.
+  struct EncodePlan
+    getter mode : Int32
+    getter table : DecodeTable
+    getter description : Bytes?
+    getter rle_symbol : Int32?
+    getter initial_state : Int32
+    getter updates : Array({Int32, Int32})
+    getter cost_bits : Int32
+
+    def initialize(@mode, @table, @description, @rle_symbol,
+                   @initial_state, @updates, @cost_bits)
+    end
+  end
+
+  # Selects the cheapest valid table mode for *codes* (one symbol
+  # type of one sequences section): repeat of *previous* (the
+  # previous block's table for this type in the same frame, when
+  # any), RLE for single-symbol streams, the *predefined* table, or
+  # a custom normalized table (accuracy log `ceil(log2(n))` clamped
+  # to `5..max_accuracy_log`, plus the maximum log). Cost is header
+  # bits (table description bytes or the RLE byte) plus initial
+  # state and update bits; ties prefer repeat, then RLE, then
+  # predefined. Falls back to whichever candidate encodes; raises
+  # `ArgumentError` only when no table can encode the codes (which
+  # cannot happen for sequence codes within the type's range).
+  def self.plan_encoding(codes : Array(Int32), max_symbol : Int32,
+                         max_accuracy_log : Int32, predefined : DecodeTable,
+                         previous : DecodeTable?) : EncodePlan
+    n = codes.size
+    raise ArgumentError.new("cannot plan encoding for empty symbol stream") if n == 0
+
+    # Candidates in tie-break priority order: repeat, RLE,
+    # predefined, custom.
+    candidates = [] of EncodePlan
+    if prev = previous
+      if plan = try_plan(codes, MODE_REPEAT, prev, 0, nil, nil)
+        candidates << plan
+      end
+    end
+    if codes.all? { |code| code == codes[0] }
+      symbol = codes[0]
+      if symbol >= 0 && symbol <= max_symbol
+        table = DecodeTable.rle(symbol)
+        if plan = try_plan(codes, MODE_RLE, table, 8, nil, symbol)
+          candidates << plan
+        end
+      end
+    end
+    if plan = try_plan(codes, MODE_PREDEFINED, predefined, 0, nil, nil)
+      candidates << plan
+    end
+    if plan = custom_plan(codes, max_symbol, max_accuracy_log)
+      candidates << plan
+    end
+    raise ArgumentError.new("no FSE table can encode the symbol stream") if candidates.empty?
+    best = candidates[0]
+    candidates.each do |candidate|
+      best = candidate if candidate.cost_bits < best.cost_bits
+    end
+    best
+  end
+
+  private def self.try_plan(codes : Array(Int32), mode : Int32, table : DecodeTable,
+                            header_bits : Int32, description : Bytes?,
+                            rle_symbol : Int32?) : EncodePlan?
+    codec = EncodeCodec.new(table)
+    initial_state, updates = codec.encode(codes)
+    cost = header_bits + table.accuracy_log
+    updates.each { |_, bits| cost += bits }
+    EncodePlan.new(mode, table, description, rle_symbol, initial_state, updates, cost)
+  rescue ArgumentError
+    nil
+  end
+
+  private def self.custom_plan(codes : Array(Int32), max_symbol : Int32,
+                               max_accuracy_log : Int32) : EncodePlan?
+    frequencies = Array(Int32).new(max_symbol + 1, 0)
+    distinct = 0
+    codes.each do |code|
+      return if code < 0 || code > max_symbol
+      frequencies[code] += 1
+      distinct += 1 if frequencies[code] == 1
+    end
+    return if distinct < 2
+    ideal = 0
+    while (1 << ideal) < codes.size
+      ideal += 1
+    end
+    ideal = 5 if ideal < 5
+    ideal = max_accuracy_log if ideal > max_accuracy_log
+    logs = ideal == max_accuracy_log ? [ideal] : [ideal, max_accuracy_log]
+    best : EncodePlan? = nil
+    logs.each do |accuracy_log|
+      plan = custom_plan_at_log(codes, frequencies, accuracy_log, max_symbol, max_accuracy_log)
+      next unless plan
+      if best.nil? || plan.cost_bits < best.cost_bits
+        best = plan
+      end
+    end
+    best
+  end
+
+  private def self.custom_plan_at_log(codes : Array(Int32), frequencies : Array(Int32),
+                                      accuracy_log : Int32, max_symbol : Int32,
+                                      max_accuracy_log : Int32) : EncodePlan?
+    normalized = build_normalized(frequencies, accuracy_log, max_accuracy_log)
+    return unless normalized
+    description = write_table_description(normalized, accuracy_log)
+    table = DecodeTable.from_normalized(normalized, accuracy_log)
+    # Defensive: the emitted description must decode back to the
+    # exact table we encode with.
+    begin
+      parsed, consumed = read_table_description(description, max_symbol, max_accuracy_log)
+    rescue CorruptionError
+      return
+    end
+    return unless consumed == description.size && parsed.same_as?(table)
+    try_plan(codes, MODE_FSE, table, description.size * 8, description, nil)
+  end
+
   def self.read_table_description(data : Bytes, max_symbol : Int32,
                                   max_accuracy_log : Int32) : {DecodeTable, Int32}
     raise CorruptionError.new("truncated FSE table description") if data.empty?
@@ -259,5 +475,253 @@ module Zstd::FSE
       v >>= 1
     end
     bit
+  end
+
+  # --- Encoder-side helpers --------------------------------------
+  #
+  private def self.validated_total(frequencies : Array(Int32)) : Int64?
+    total = 0_i64
+    frequencies.each do |freq|
+      return if freq < 0
+      total += freq.to_i64
+    end
+    return if total == 0_i64
+    total
+  end
+
+  private def self.valid_normalized_sum?(normalized : Array(Int32), size : Int32) : Bool
+    sum = 0
+    normalized.each do |count|
+      return false if count < -1
+      sum += count == -1 ? 1 : count
+    end
+    sum == size
+  end
+
+  private def self.initial_counts(frequencies : Array(Int32), size : Int32, total : Int64)
+    normalized = Array(Int32).new(frequencies.size, 0)
+    remainders = Array(Int64).new(frequencies.size, 0_i64)
+    occupied = 0
+    max_symbol = -1
+    frequencies.each_with_index do |freq, symbol|
+      next if freq == 0
+      max_symbol = symbol
+      scaled = freq.to_i64 * size
+      if scaled < total
+        normalized[symbol] = -1
+        occupied += 1
+      else
+        normalized[symbol] = (scaled // total).to_i32
+        remainders[symbol] = scaled % total
+        occupied += normalized[symbol]
+      end
+    end
+    {normalized, remainders, occupied, max_symbol}
+  end
+
+  private def self.distribute_residual(normalized : Array(Int32),
+                                       remainders : Array(Int64), residual : Int32) : Bool
+    if residual > 0
+      add_residual(normalized, remainders, residual)
+    elsif residual < 0
+      remove_residual(normalized, remainders, residual)
+    else
+      true
+    end
+  end
+
+  private def self.add_residual(normalized : Array(Int32),
+                                remainders : Array(Int64), residual : Int32) : Bool
+    order = (0...normalized.size).select { |sym| normalized[sym] > 0 }
+    order.sort_by! { |sym| {-remainders[sym], sym} }
+    return false if order.empty?
+    left = residual
+    i = 0
+    while left > 0
+      normalized[order[i % order.size]] += 1
+      left -= 1
+      i += 1
+    end
+    true
+  end
+
+  private def self.remove_residual(normalized : Array(Int32),
+                                   remainders : Array(Int64), residual : Int32) : Bool
+    order = (0...normalized.size).select { |sym| normalized[sym] > 1 }
+    order.sort_by! { |sym| {remainders[sym], -sym} }
+    left = residual
+    i = 0
+    while left < 0
+      return false if order.empty?
+      sym = order[i % order.size]
+      if normalized[sym] > 1
+        normalized[sym] -= 1
+        left += 1
+      end
+      i += 1
+      return false if i > 4 * normalized.size + 4
+    end
+    true
+  end
+
+  # Builds normalized counts for *frequencies* (one entry per symbol
+  # value, zeros allowed) at the requested *accuracy_log*, following
+  # RFC 8878 section 3.1.1 (FSE table description) and 4.2.1:
+  # prob = freq / total, count = round(prob * 2^log); symbols whose
+  # probability is below 1/2^log get the special count -1 (they still
+  # occupy one state), and the residual is distributed to the largest
+  # remainders so the counts sum (with -1 counting as 1) to 2^log.
+  # Returns nil when a valid table cannot be built (empty input,
+  # a single distinct symbol, accuracy log out of range, or at least
+  # two distinct symbols but fewer states than distinct symbols).
+  def self.build_normalized(frequencies : Array(Int32), accuracy_log : Int32,
+                            max_accuracy_log : Int32 = 9) : Array(Int32)?
+    return if frequencies.empty?
+    return if accuracy_log < 5 || accuracy_log > max_accuracy_log || accuracy_log > 15
+    total = validated_total(frequencies)
+    return unless total
+    size = 1 << accuracy_log
+    distinct = frequencies.count { |freq| freq > 0 }
+    return if distinct < 2
+    return if distinct > size
+
+    normalized, remainders, occupied, max_symbol =
+      initial_counts(frequencies, size, total)
+    return if max_symbol < 0
+    # Accuracy log must be able to represent the largest symbol:
+    # RFC requires 2^log > max_symbol-ish; the description reader
+    # derives counts only up to max_symbol+1 entries, and zstd
+    # requires accuracy_log >= ceil(log2(max_symbol+1)) is not
+    # needed -- any log with size >= distinct works for the
+    # decoder. Keep the table trimmed to the last used symbol.
+    normalized = normalized[0, max_symbol + 1]
+    remainders = remainders[0, max_symbol + 1]
+
+    return unless distribute_residual(normalized, remainders, size - occupied)
+    return unless valid_normalized_sum?(normalized, size)
+    normalized
+  end
+
+  # Chooses the smallest accuracy log (>= 5, <= *max_accuracy_log*)
+  # whose normalized counts are valid for *frequencies*; also tries
+  # the maximum log. Returns {normalized, accuracy_log} or nil.
+  def self.best_normalized(frequencies : Array(Int32),
+                           max_accuracy_log : Int32 = 9) : {Array(Int32), Int32}?
+    log = 5
+    while log <= max_accuracy_log
+      normalized = build_normalized(frequencies, log, max_accuracy_log)
+      return {normalized, log} if normalized
+      log += 1
+    end
+    nil
+  end
+
+  # Writes the FSE table description for *normalized* counts at
+  # *accuracy_log* in exactly the format `read_table_description`
+  # parses (RFC 8878 3.1.1/4.2.1): 4 bits little-endian accuracy log
+  # minus 5, then per-symbol counts with the variable-width scheme:
+  # with remaining R (initially 2^log + 1) and threshold T = highest
+  # power of two <= R... the reader uses nb_bits = log+1 initially
+  # then nb_bits = highbit(remaining)+1 with threshold = 1 <<
+  # (nb_bits - 1) once remaining < 2^log. A count c is written as
+  # value c+1: if that needs only nb_bits-1 bits and is below the
+  # "max" cut-over it is written in nb_bits-1 bits, otherwise in
+  # nb_bits bits (values >= threshold subtract max). Zero runs
+  # following a zero count are written as 2-bit repeat flags.
+  # Raises ArgumentError on invalid input.
+  def self.write_table_description(normalized : Array(Int32), accuracy_log : Int32) : Bytes
+    validate_normalized!(normalized, accuracy_log)
+    writer = BitWriter.new
+    writer.write_bits((accuracy_log - 5).to_u64, 4)
+    remaining = (1 << accuracy_log) + 1
+    threshold = 1 << accuracy_log
+    nb_bits = accuracy_log + 1
+    index = 0
+    while index < normalized.size
+      count = normalized[index]
+      if count == 0
+        # Count the zero run starting here, then emit the first zero
+        # as a count and the rest via repeat flags -- but the reader
+        # only processes repeat flags *after* a zero count, so emit
+        # this zero as a normal count first.
+        run = 0
+        while index + run < normalized.size && normalized[index + run] == 0
+          run += 1
+        end
+        write_count(writer, 0, remaining, threshold, nb_bits)
+        remaining -= 0
+        index += 1
+        run -= 1
+        # The reader always parses 2-bit repeat flags after a zero
+        # count (when symbols remain), even when no *additional*
+        # zeros follow: flag 0 terminates the run.
+        if index < normalized.size
+          repeats_left = run
+          loop do
+            if repeats_left >= 3
+              writer.write_bits(3_u64, 2)
+              repeats_left -= 3
+            else
+              writer.write_bits(repeats_left.to_u64, 2)
+              break
+            end
+          end
+          index += run
+        end
+      else
+        write_count(writer, count, remaining, threshold, nb_bits)
+        remaining -= count.abs
+        index += 1
+      end
+      if remaining < threshold
+        break if remaining <= 1
+        nb_bits = highbit(remaining) + 1
+        threshold = 1 << (nb_bits - 1)
+      end
+      # The reader stops as soon as remaining reaches 1; trailing
+      # zero counts are never read.
+      break if remaining == 1
+    end
+    written = writer.bits_written
+    finished = writer.finish
+    # Table descriptions are forward bitstreams without the
+    # backward-stream sentinel bit: when the bit count is a
+    # multiple of 8 the sentinel occupies a whole extra byte,
+    # which the reader's consumed-byte count excludes -- drop it.
+    if written > 0 && (written % 8) == 0
+      finished[0, finished.size - 1].dup
+    else
+      finished
+    end
+  end
+
+  def self.validate_normalized!(normalized : Array(Int32), accuracy_log : Int32) : Nil
+    raise ArgumentError.new("invalid FSE accuracy log") if accuracy_log < 5 || accuracy_log > 15
+    raise ArgumentError.new("empty FSE distribution") if normalized.empty?
+    size = 1 << accuracy_log
+    total = 0
+    last_nonzero = -1
+    normalized.each_with_index do |count, i|
+      raise ArgumentError.new("invalid FSE normalized count") if count < -1
+      total += count == -1 ? 1 : count
+      last_nonzero = i if count != 0
+    end
+    raise ArgumentError.new("FSE distribution sum mismatch") unless total == size
+    raise ArgumentError.new("FSE distribution has no nonzero symbol") if last_nonzero < 0
+    nil
+  end
+
+  private def self.write_count(writer : BitWriter, count : Int32, remaining : Int32,
+                               threshold : Int32, nb_bits : Int32) : Nil
+    max = (2 * threshold - 1) - remaining
+    value = count + 1
+    if value < max
+      writer.write_bits(value.to_u64, nb_bits - 1)
+    else
+      raw = value
+      raw += max if raw >= threshold
+      writer.write_bits(raw.to_u64, nb_bits)
+    end
+    nil
   end
 end

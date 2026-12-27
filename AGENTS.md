@@ -33,14 +33,21 @@ Hard constraints:
 - `src/zstd/xxhash64.cr` xxHash64 implementation used for frame
   checksums (low 32 bits of XXH64, little-endian).
 - `src/zstd/bitstream.cr` forward and backward bitstream helpers.
-- `src/zstd/fse.cr` finite-state entropy table decoding and predefined
-  table construction; the encoder implements predefined-table state encoding.
+- `src/zstd/fse.cr` finite-state entropy table decoding, predefined table
+  construction, and encoder-side support: normalized-count building
+  (`build_normalized`, with `-1` low-probability counts), table-description
+  writing (`write_table_description`, exact inverse of
+  `read_table_description`), backward state encoding (`EncodeCodec`), and
+  per-symbol-type mode selection (`plan_encoding`: repeat/RLE/predefined/
+  custom by encoded cost, accuracy logs LL/ML <= 9, OF <= 8).
 - `src/zstd/huffman.cr` Huffman table decoding, literal decoding, and
   direct-tree length-limited encoding.
 - `src/zstd/decoder.cr` frame/block decoding, literals and sequences,
   repeat offsets, checksum and limit enforcement, `decompress_to_io`.
 - `src/zstd/encoder.cr` frame/block encoding, LZ77 match finder,
-  sequence emission, raw/RLE/compressed block selection.
+  sequence emission (custom/RLE/predefined/repeat FSE tables via
+  `FSE.plan_encoding`, previous-block tables kept per frame for repeat
+  mode), raw/RLE/compressed block selection.
 - `src/zstd/streaming_encoder.cr` bounded-output streaming encoder
   (`StreamingEncoder` feed/flush/finish/close/abandon-result state machine): pending
   input/output buffers, LZ77 history window and repeat offsets across
@@ -68,7 +75,13 @@ Hard constraints:
   `window_log:` (1 KiB..8 MiB, rounded up to a representable
   descriptor value, exposed as `#window_size`/`#window_descriptor`;
   match history and emitted offsets are bounded by the declared
-  window). Match-finder history policy: the hash chains for each block
+  window). Sequence FSE tables: per symbol type the cheapest of
+  repeat (previous block's table in this frame), RLE (single symbol),
+  predefined, or custom normalized table is emitted; previous-block
+  tables persist across blocks within a frame and reset on
+  `reset`/`close`/`abandon`, and only advance when a compressed block
+  is actually emitted (raw fallbacks leave them untouched, like repeat
+  offsets). Match-finder history policy: the hash chains for each block
   are built over `_history` retained from previous blocks/`feed` calls
   (so repeats across feed and 128 KiB block boundaries match), then
   `_history` is trimmed to the most recent `window_size` bytes
@@ -92,6 +105,21 @@ Hard constraints:
   `finish` requires complete frames; `end_input`/`close` accept an open
   frame ending after a flushed non-final block (`OpenEnded`) while still
   rejecting truncated headers/blocks/bitstreams.
+- `src/zstd/libzstd_compat.cr` libzstd-shaped streaming compatibility
+  adapter (`Zstd::LibZstd`, issue #14): `InBuffer`/`OutBuffer`
+  (`data`/`size`/`pos` cursors, reference types, pos honored),
+  `EndDirective::{Continue, Flush, End}`, `create_cctx`/`create_dctx`,
+  `CCtx#compress_stream2` (libzstd return: bytes remaining to flush,
+  0 when drained/frame complete; `End` absorbs `src` first under
+  backpressure, `Flush` ignores `src`), `Dctx#decompress_stream`
+  (`Result` with `Status::{Hint, FrameComplete, OutputFull,
+  OpenEnded}`, `suggested_input_size` 0 at frame completion),
+  `min_clevel`/`max_clevel` (`-131072..22`, no clamping —
+  `ArgumentError` outside), `cstream_out_size`/`dstream_out_size`,
+  and `is_error`/`get_error_name` mapping `Zstd::Error` subclasses to
+  libzstd-style names (recorded in `ctx.last_error`; stream errors
+  still raise). Specs: `spec/libzstd_compat_spec.cr`. The file is
+  self-contained (relative requires) until `src/zstd.cr` requires it.
 - `spec/spec_helper.cr` minitest setup and helpers (`bytes_of`,
   `random_bytes`, `zstd_cli`, `zstd_cli_compress`, `zstd_cli_decompress`).
 - `spec/interop_spec.cr`, `spec/roundtrip_spec.cr`, `spec/error_spec.cr`

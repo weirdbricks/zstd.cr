@@ -1,0 +1,784 @@
+require "./errors"
+require "./constants"
+require "./binary"
+require "./xxhash64"
+require "./bitstream"
+require "./fse"
+require "./huffman"
+require "./frame_header"
+require "./decoder"
+require "./streaming_decoder"
+require "./encoder"
+require "./streaming_encoder"
+
+module Zstd
+  # `libzstd`-shaped streaming compatibility adapter (issue #14).
+  #
+  # This namespace lets code written against the libzstd C streaming API
+  # (as in openrsync's `ZstdEncoder`/`ZstdDecoder` wrappers) run on the
+  # pure-Crystal `StreamingEncoder`/`StreamingDecoder` engine with a
+  # small, mechanical port. It mirrors the C API's buffer structs,
+  # end directives, context objects, progress semantics, level bounds,
+  # and error-name helpers; it is not a C binding and allocates no C
+  # memory (contexts are ordinary Crystal objects).
+  #
+  # ## Name mapping
+  #
+  # | libzstd C                              | here                                  |
+  # |----------------------------------------|---------------------------------------|
+  # | `ZSTD_CCtx` / `ZSTD_createCCtx()`      | `LibZstd::CCtx` / `LibZstd.create_cctx` |
+  # | `ZSTD_DCtx` / `ZSTD_createDCtx()`      | `LibZstd::Dctx` / `LibZstd.create_dctx` |
+  # | `ZSTD_freeCCtx` / `ZSTD_freeDCtx`      | `CCtx#free` / `Dctx#free` (alias `destroy`) |
+  # | `ZSTD_CCtx_setParameter(level)`        | `CCtx#set_level` (constructor `level:`) |
+  # | `ZSTD_compressStream2(ctx, out, in, directive)` | `CCtx#compress_stream2(out, inn, directive)` |
+  # | `ZSTD_decompressStream(ctx, out, in)`  | `Dctx#decompress_stream(out, inn)`  |
+  # | `ZSTD_CStreamOutSize()`                | `LibZstd.cstream_out_size`          |
+  # | `ZSTD_DStreamOutSize()`                | `LibZstd.dstream_out_size`          |
+  # | `ZSTD_minCLevel()` / `ZSTD_maxCLevel()` | `LibZstd.min_clevel` / `max_clevel` |
+  # | `ZSTD_isError(code)`                   | `LibZstd.is_error(err)` / `Dctx#last_error` |
+  # | `ZSTD_getErrorName(code)`              | `LibZstd.get_error_name(err)`       |
+  # | `ZSTD_inBuffer` / `ZSTD_outBuffer`     | `LibZstd::InBuffer` / `OutBuffer`   |
+  # | `ZSTD_e_continue` / `_flush` / `_end`  | `LibZstd::EndDirective::Continue/Flush/End` |
+  #
+  # ## Buffer contract
+  #
+  # Like the C structs, `InBuffer` and `OutBuffer` wrap a caller-owned
+  # `Bytes` slice plus `size` (total bytes in the slice) and `pos`
+  # (cursor). A `compress_stream2`/`decompress_stream` call reads
+  # `src.data[src.pos...src.size]`, writes into
+  # `dst.data[dst.pos...dst.size]`, and advances both `pos` fields to
+  # the new cursors, so the caller's loop is the familiar C shape:
+  # reset `pos = 0` (or keep advancing `size` over fresh bytes), call,
+  # check the return value, repeat. Buffers are reference types (like
+  # the C structs passed by pointer): `pos` mutations are visible to
+  # the caller with no return-value plumbing, and one backing slice
+  # can be shared by several buffer objects. The convenience `data`
+  # overloads build temporary buffers positioned at 0, equivalent to
+  # the struct form with fresh positions; use the struct form when
+  # `pos` must be preserved across calls (partial output space, input
+  # tails, draining).
+  module LibZstd
+    # Compression levels accepted by this library, as reported by
+    # libzstd's `ZSTD_minCLevel()`/`ZSTD_maxCLevel()`. Matches the
+    # range `Zstd::Encoder`/`StreamingEncoder` validate (`MIN_LEVEL`/
+    # `MAX_LEVEL` in `constants.cr`); the adapter itself never clamps.
+    def self.min_clevel : Int32
+      MIN_LEVEL
+    end
+
+    def self.max_clevel : Int32
+      MAX_LEVEL
+    end
+
+    # `ZSTD_CStreamOutSize()`: recommended output buffer size for
+    # compression calls (128 KiB + small header slack), matching the
+    # block size this engine emits.
+    def self.cstream_out_size : Int32
+      131_591
+    end
+
+    # `ZSTD_DStreamOutSize()`: recommended output buffer size for
+    # decompression calls (one 128 KiB block). Mirrored as a constant
+    # (and by `#dstream_out_size` on `Dctx`, like the C helper).
+    def self.dstream_out_size : Int32
+      131_072
+    end
+
+    # Directive for `compress_stream2`, mirroring `ZSTD_EndDirective`.
+    enum EndDirective
+      # `ZSTD_e_continue`: consume input, emit each completed block.
+      Continue
+      # `ZSTD_e_flush`: emit the current partial block (`Last_Block = 0`)
+      # so a decoder can consume it now; the frame continues.
+      Flush
+      # `ZSTD_e_end`: emit the buffered input as the final block
+      # (`Last_Block = 1`) plus the optional checksum, ending the frame.
+      End
+    end
+
+    # `ZSTD_inBuffer`: an input cursor over a caller-owned slice.
+    #
+    # `data` is the backing slice, `size` the total bytes offered
+    # (`data.size` by default, clamped to the slice), and `pos` the
+    # read cursor. Calls consume `data[pos...size]` and advance `pos`.
+    # Construct with `InBuffer.new(bytes)` (pos 0), or drive an
+    # existing cursor with `InBuffer.new(bytes, size, pos)`.
+    class InBuffer
+      getter data : Bytes
+      getter size : Int32
+      property pos : Int32
+
+      def initialize(@data : Bytes, size : Int32? = nil, @pos : Int32 = 0)
+        @size = size || @data.size
+        validate_cursor!(@data.size, @size, @pos, "input")
+      end
+
+      # Bytes not yet consumed: `data[pos...size]`.
+      def remaining : Bytes
+        @data[@pos, @size - @pos]
+      end
+
+      # Bytes left unconsumed (`size - pos`).
+      def remaining_size : Int32
+        @size - @pos
+      end
+
+      # Rewind for reuse with the same slice (`pos = 0`).
+      def reset : Nil
+        @pos = 0
+        nil
+      end
+
+      private def validate_cursor!(data_size : Int32, size : Int32,
+                                   pos : Int32, which : String) : Nil
+        if size < 0 || size > data_size
+          raise ArgumentError.new(
+            "#{which} buffer size #{size} outside 0..#{data_size}")
+        end
+        if pos < 0 || pos > size
+          raise ArgumentError.new(
+            "#{which} buffer pos #{pos} outside 0..#{size}")
+        end
+        nil
+      end
+    end
+
+    # `ZSTD_outBuffer`: an output cursor over a caller-owned slice.
+    #
+    # `data` is the backing slice, `size` the total bytes writable
+    # (`data.size` by default, clamped to the slice), and `pos` the
+    # write cursor. Calls write into `data[pos...size]` and advance
+    # `pos`. Construct with `OutBuffer.new(bytes)` (pos 0), or drive
+    # an existing cursor with `OutBuffer.new(bytes, size, pos)`; a
+    # nonzero `pos` reserves a prefix the call leaves untouched
+    # (e.g. a buffered header) exactly like the C struct.
+    class OutBuffer
+      getter data : Bytes
+      getter size : Int32
+      property pos : Int32
+
+      def initialize(@data : Bytes, size : Int32? = nil, @pos : Int32 = 0)
+        @size = size || @data.size
+        validate_cursor!(@data.size, @size, @pos, "output")
+      end
+
+      # Bytes writable by the next call (`size - pos`).
+      def remaining_size : Int32
+        @size - @pos
+      end
+
+      # Rewind for reuse with the same slice (`pos = 0`).
+      def reset : Nil
+        @pos = 0
+        nil
+      end
+
+      private def validate_cursor!(data_size : Int32, size : Int32,
+                                   pos : Int32, which : String) : Nil
+        if size < 0 || size > data_size
+          raise ArgumentError.new(
+            "#{which} buffer size #{size} outside 0..#{data_size}")
+        end
+        if pos < 0 || pos > size
+          raise ArgumentError.new(
+            "#{which} buffer pos #{pos} outside 0..#{size}")
+        end
+        nil
+      end
+    end
+
+    # Maps a `Zstd::Error` (or a plain `Exception`) to a libzstd-style
+    # error *name* string, in the spirit of `ZSTD_getErrorName` (the
+    # exact texts in libzstd evolve between releases; the adapter
+    # guarantees a stable, documented mapping for its own failures):
+    #
+    # | Crystal exception            | libzstd-style name                          |
+    # |------------------------------|---------------------------------------------|
+    # | `CorruptionError`            | `"Corrupted block detected"`                |
+    # | `UnsupportedError`           | `"Unsupported frame parameter"`             |
+    # | `LimitError`                 | `"Frame requires too much memory for decoding"` |
+    # | other `Zstd::Error`          | `"Unknown frame descriptor"`                |
+    # | any other exception          | `"Unknown frame descriptor"`                |
+    # | `nil` (no error)             | `"No error detected"`                       |
+    #
+    # The `ArgumentError` from level validation is *not* mapped here:
+    # like invalid usage in C, it stays a programming error and is
+    # raised immediately rather than recorded as a streaming error.
+    def self.get_error_name(error : Exception?) : String
+      case error
+      when CorruptionError
+        "Corrupted block detected"
+      when UnsupportedError
+        "Unsupported frame parameter"
+      when LimitError
+        "Frame requires too much memory for decoding"
+      when Error
+        "Unknown frame descriptor"
+      when nil
+        "No error detected"
+      else
+        "Unknown frame descriptor"
+      end
+    end
+
+    # `ZSTD_isError(code)`: true when *error* represents a recorded
+    # streaming error (any non-nil exception passed here). Contexts
+    # record their last error so callers can ask `is_error(ctx.last_error)`
+    # after a call that left an error recorded; a clean context has
+    # `last_error == nil` and `is_error(nil) == false`.
+    def self.is_error(error : Exception?) : Bool # ameba:disable Naming/PredicateName
+      !error.nil?
+    end
+
+    # Creates a compression context, mirroring `ZSTD_createCCtx`.
+    # *level* must lie in `min_clevel..max_clevel` (else
+    # `ArgumentError`, like `StreamingEncoder`); *checksum* controls
+    # the frame content checksum (the pure-Crystal default, `true`,
+    # differs from libzstd's default-off — pass `checksum: false` to
+    # mirror libzstd defaults).
+    def self.create_cctx(level : Int32 = DEFAULT_LEVEL,
+                         checksum : Bool = true) : CCtx
+      CCtx.new(level: level, checksum: checksum)
+    end
+
+    # Creates a decompression context, mirroring `ZSTD_createDCtx`.
+    # *max_size* / *max_window_size* / *verify_checksum* pass through
+    # to `StreamingDecoder` unchanged.
+    def self.create_dctx(max_size : Int32? = nil,
+                         max_window_size : UInt64 = DEFAULT_MAX_WINDOW_SIZE,
+                         verify_checksum : Bool = true) : Dctx
+      Dctx.new(max_size: max_size, max_window_size: max_window_size,
+        verify_checksum: verify_checksum)
+    end
+
+    # Compression context adapter over `StreamingEncoder`, mirroring
+    # `ZSTD_CCtx` + `ZSTD_compressStream2`.
+    #
+    # Lifecycle: `LibZstd.create_cctx` (or `CCtx.new`), drive with
+    # `compress_stream2`, `free` when done (idempotent; operations on a
+    # freed context raise `Error`). `reset` starts a new frame with the
+    # same level/checksum — required after `End` completes before
+    # compressing again, and safe at any time to abandon a partial
+    # frame. `set_level` revalidates like `ZSTD_CCtx_setParameter`
+    # (out-of-range raises `ArgumentError` here instead of clamping:
+    # check `LibZstd.min_clevel..max_clevel` first if mirroring C
+    # clamping behavior matters) and applies from the next frame:
+    # level changes mid-frame are refused, as in libzstd.
+    class CCtx
+      getter level : Int32
+      getter? checksum_enabled : Bool
+      # The last streaming error recorded by this context, or `nil`
+      # when the last call(s) succeeded. Mirrors the C error-code
+      # return: check `LibZstd.is_error(ctx.last_error)` /
+      # `LibZstd.get_error_name(ctx.last_error)` after a call.
+      getter last_error : Exception?
+
+      def initialize(level : Int32 = DEFAULT_LEVEL, checksum : Bool = true)
+        validate_level!(level)
+        @level = level
+        @checksum_enabled = checksum
+        @encoder = StreamingEncoder.new(level: level, checksum: checksum)
+        @freed = false
+        @last_error = nil
+      end
+
+      # True while the underlying encoder has undrained output (an
+      # earlier `Flush`/`End` call's remainder is still buffered).
+      def has_pending_output? : Bool
+        @encoder.pending_output_size > 0
+      end
+
+      # True once `free` has been called; every operation except
+      # `free`/`destroy` then raises `Error`.
+      def freed? : Bool
+        @freed
+      end
+
+      # `ZSTD_CCtx_setParameter(ZSTD_c_compressionLevel, level)`:
+      # sets the level for the next frame. Raises `ArgumentError`
+      # outside `LibZstd.min_clevel..max_clevel`, and `Error` mid-frame
+      # (after `Continue` input was fed, before `End` completed) —
+      # call `reset` first.
+      def set_level(level : Int32) : Nil # ameba:disable Naming/AccessorMethodName
+        ensure_live!
+        validate_level!(level)
+        if !@encoder.finished? && !@encoder.closed? && @encoder.pending_input_size > 0
+          raise Error.new(
+            "cannot set level mid-frame; call reset to start a new frame")
+        end
+        @level = level
+        @encoder = StreamingEncoder.new(level: level,
+          checksum: @checksum_enabled)
+        nil
+      end
+
+      # Mirrors `ZSTD_compressStream2`:
+      #
+      # * consumes `src.data[src.pos...src.size]` (subject to the
+      #   engine's backpressure: while output from an earlier call is
+      #   still pending, no new input is consumed) and writes into
+      #   `dst.data[dst.pos...dst.size]`, advancing both cursors;
+      def compress_stream2(dst : OutBuffer, src : InBuffer,
+                           directive : EndDirective) : Int32
+        ensure_live!
+        @last_error = nil
+        begin
+          input = src.remaining
+          window = dst.data[dst.pos, dst.remaining_size]
+          result = case directive
+                   when EndDirective::Continue
+                     @encoder.feed(input, window)
+                   when EndDirective::Flush
+                     # libzstd's Flush ignores src (no input is taken
+                     # by this engine's flush either); callers that
+                     # offered input with Flush must re-offer it after.
+                     @encoder.flush(window)
+                   when EndDirective::End
+                     # libzstd's End drains src first, then the tail;
+                     # this engine's finish takes no input, so a call
+                     # that still has input to give feeds it (Continue)
+                     # first, then finishes — looped here so one End
+                     # call with fresh input mirrors the C one-call
+                     # behavior.
+                     if input.empty?
+                       @encoder.finish(window)
+                     elsif @encoder.finished?
+                       # Frame already complete; a repeat End with
+                       # leftover input is a caller error surfaced by
+                       # the engine (`feed` on a finished encoder).
+                       @encoder.feed(input, window)
+                     elsif has_pending_output?
+                       # An earlier End call left output buffered:
+                       # drain it without consuming new input (the
+                       # engine's feed with a pending block ignores
+                       # input and drains), mirroring the C loop.
+                       @encoder.feed(Bytes.empty, window)
+                     else
+                       feed_then_finish(window, input)
+                     end
+                   else
+                     raise ArgumentError.new("unknown end directive #{directive}")
+                   end
+        rescue ex : Zstd::Error
+          @last_error = ex
+          raise ex
+        end
+        src.pos += result.input_consumed
+        dst.pos += result.output_written
+        remaining_to_flush(result, directive)
+      end
+
+      # Convenience overload: builds temporary buffers at pos 0 (see the
+      # module docs). The advancement is visible in the *counts*: return
+      # value `> 0` means flush/end output remains, `0` means the
+      # directive completed and everything was emitted.
+      def compress_stream2(dst : Bytes, src : Bytes,
+                           directive : EndDirective) : Int32
+        out_buffer = OutBuffer.new(dst)
+        in_buffer = InBuffer.new(src)
+        ret = compress_stream2(out_buffer, in_buffer, directive)
+        # Re-propose unconsumed input is the caller's job; the cursors
+        # lived only in the temporaries, so surface partial consumption
+        # via `last_input_consumed`/`last_output_written` below.
+        @last_input_consumed = in_buffer.pos
+        @last_output_written = out_buffer.pos
+        ret
+      end
+
+      # Bytes consumed from the input slice of the most recent
+      # convenience (`Bytes`) `compress_stream2` overload. The
+      # struct overload advances `src.pos` instead.
+      getter last_input_consumed : Int32 = 0
+      # Bytes written into the output slice of the most recent
+      # convenience (`Bytes`) `compress_stream2` overload.
+      getter last_output_written : Int32 = 0
+
+      # Starts a new frame with the same level/checksum, discarding any
+      # partial frame or undrained output. Mirrors
+      # `ZSTD_CCtx_reset(cctx, ZSTD_reset_session_only)`; required after
+      # `EndDirective::End` completes before reuse.
+      def reset : Nil
+        ensure_live!
+        @encoder.reset
+        @last_error = nil
+        @last_input_consumed = 0
+        @last_output_written = 0
+        nil
+      end
+
+      # Releases the context (mirrors `ZSTD_freeCCtx`). Idempotent;
+      # afterwards every operation except `free` raises `Error`.
+      def free : Nil
+        @freed = true
+        nil
+      end
+
+      # Alias of `free`, mirroring `ZSTD_freeCCtx` naming variants.
+      def destroy : Nil
+        free
+      end
+
+      private def validate_level!(level : Int32) : Nil
+        if level < LibZstd.min_clevel || level > LibZstd.max_clevel
+          raise ArgumentError.new(
+            "invalid zstd compression level #{level}: must be within " \
+            "#{LibZstd.min_clevel}..#{LibZstd.max_clevel}")
+        end
+        nil
+      end
+
+      private def ensure_live! : Nil
+        raise Error.new("libzstd compat context has been freed") if @freed
+        nil
+      end
+
+      # Feeds *input*, then finishes, into one output window (the
+      # caller guarantees no output is pending at entry, so the feed
+      # can absorb input). When the feed stops early because a full
+      # block filled the internal output buffer, this call only
+      # drains into *window* and reports `NeedMoreOutput` — the frame
+      # is *not* finished, and the unconsumed input tail stays in
+      # `src` for the caller's next `End` call, exactly as in C where
+      # `e_end` with unconsumed `src` must be repeated. Once all input
+      # is consumed, `finish` appends the final block and checksum
+      # after the fed bytes, so an `End` call with fresh input yields
+      # a complete frame in as many calls as the output space allows.
+      private def feed_then_finish(window : Bytes,
+                                   input : Bytes) : StreamingEncoder::Result
+        feed_result = @encoder.feed(input, Bytes.empty)
+        if feed_result.input_consumed < input.size
+          # Output is pending internally; drain it (still no finish:
+          # the tail of input has not been absorbed yet).
+          drain_result = @encoder.feed(Bytes.empty, window)
+          return StreamingEncoder::Result.new(
+            StreamingEncoder::Status::NeedMoreOutput,
+            feed_result.input_consumed, drain_result.output_written,
+            feed_result.resume_input_offset)
+        end
+        if has_pending_output?
+          drain_result = @encoder.feed(Bytes.empty, window)
+          return StreamingEncoder::Result.new(
+            StreamingEncoder::Status::NeedMoreOutput,
+            feed_result.input_consumed, drain_result.output_written,
+            feed_result.resume_input_offset)
+        end
+        finish_result = @encoder.finish(window)
+        total_written = feed_result.output_written +
+                        finish_result.output_written
+        StreamingEncoder::Result.new(finish_result.status,
+          feed_result.input_consumed, total_written,
+          feed_result.resume_input_offset)
+      end
+
+      # libzstd return value: bytes remaining to flush. 0 once the
+      # directive is fully drained (for End: frame complete); otherwise
+      # the encoder's internally buffered remainder (> 0). For Continue
+      # the C API also returns a non-zero hint while blocks are pending;
+      # here that is exactly `pending_output_size`, 0 when all produced
+      # output was emitted this call.
+      private def remaining_to_flush(result : StreamingEncoder::Result,
+                                     directive : EndDirective) : Int32
+        pending = @encoder.pending_output_size
+        if directive == EndDirective::End && result.frame_complete?
+          0
+        elsif result.needs_more_output?
+          pending > 0 ? pending : 1
+        elsif directive == EndDirective::Flush || directive == EndDirective::End
+          pending
+        else
+          pending
+        end
+      end
+    end
+
+    # Decompression context adapter over `StreamingDecoder`, mirroring
+    # `ZSTD_DCtx` + `ZSTD_decompressStream` + `ZSTD_DStreamOutSize`.
+    #
+    # Lifecycle: `LibZstd.create_dctx` (or `Dctx.new`), drive with
+    # `decompress_stream`, `free` when done (idempotent). `reset`
+    # starts a new stream (required after `finish`/errors before
+    # reuse). The strict `finish` (complete frames only) is exposed
+    # directly; `end_input`/`close` additionally accept an open frame
+    # ending at a flushed block boundary, matching openrsync's
+    # never-finalized encoder output.
+    class Dctx
+      # Outcome of one `decompress_stream` call, letting callers
+      # distinguish the cases libzstd's single return value encodes:
+      #
+      # * `Hint` — more output could be produced / more input is
+      #   needed; `suggested_input_size` is the next `src.size` hint
+      #   (the C return value; 0 when a frame just completed — see
+      #   `FrameComplete`).
+      # * `FrameComplete` — a frame ended cleanly in this call;
+      #   equivalent to the C return value `0`.
+      # * `OutputFull` — the output window filled with decoded output
+      #   still pending; call again with empty input (or `next_output`)
+      #   and a fresh window.
+      # * `OpenEnded` — `end_input` accepted an unterminated frame at
+      #   a flushed block boundary.
+      enum Status
+        Hint
+        FrameComplete
+        OutputFull
+        OpenEnded
+      end
+
+      # Result of one `decompress_stream` call.
+      struct Result
+        getter status : Status
+        # Suggested next input size, mirroring the libzstd return
+        # value: bytes of input the decoder would like next (a block
+        # hint, `Dctx::FRAME_INPUT_HINT` before any input), or `0`
+        # when a frame completed (`status.frame_complete?`).
+        getter suggested_input_size : Int32
+        # Bytes consumed from the input offered to this call.
+        getter input_consumed : Int32
+        # Bytes written into the output window offered to this call.
+        getter output_produced : Int32
+
+        def initialize(@status : Status, @suggested_input_size : Int32,
+                       @input_consumed : Int32, @output_produced : Int32)
+        end
+
+        # True when a frame completed cleanly in this call.
+        def frame_complete? : Bool
+          @status.frame_complete?
+        end
+
+        # True when the output window filled with output pending.
+        def output_full? : Bool
+          @status.output_full?
+        end
+
+        # True when more input is expected (any non-terminal status).
+        def needs_input? : Bool
+          @status.hint?
+        end
+
+        # Bytes of `src` still unconsumed after this call
+        # (`src.size - src.pos` at return); re-offer them next call.
+        def remaining_input(src : InBuffer) : Int32
+          src.remaining_size
+        end
+      end
+
+      # Suggested input size before any data has been fed (mirrors
+      # libzstd's `ZSTD_DStreamInSize()` = 131075 bytes: one block
+      # plus header slack). Once feeding, `Result#suggested_input_size`
+      # is the current block's remaining payload hint.
+      FRAME_INPUT_HINT = 131_075
+
+      getter last_error : Exception?
+      getter last_input_consumed : Int32 = 0
+      getter last_output_written : Int32 = 0
+
+      def initialize(max_size : Int32? = nil,
+                     max_window_size : UInt64 = DEFAULT_MAX_WINDOW_SIZE,
+                     verify_checksum : Bool = true)
+        @decoder = StreamingDecoder.new(max_size: max_size,
+          max_window_size: max_window_size,
+          verify_checksum: verify_checksum)
+        @freed = false
+        @last_error = nil
+        @fed_any_input = false
+      end
+
+      # True once `free` has been called; every operation except
+      # `free`/`destroy` then raises `Error`.
+      def freed? : Bool
+        @freed
+      end
+
+      # `ZSTD_DStreamOutSize()`: recommended output window (128 KiB).
+      def dstream_out_size : Int32
+        LibZstd.dstream_out_size
+      end
+
+      class_getter dstream_out_size : Int32 = 131_072
+
+      # Mirrors `ZSTD_decompressStream`:
+      #
+      # * consumes `src.data[src.pos...src.size]`, writes into
+      #   `dst.data[dst.pos...dst.size]`, advancing both cursors;
+      # * never writes past `dst.size`; when the window fills with
+      #   output pending the status is `OutputFull` — call again with
+      #   empty input and a fresh window (the struct cursors make the
+      #   loop identical to C);
+      # * unconsumed input is left in `src` (`src.pos` stops at the
+      #   consumed prefix) and must be re-offered;
+      # * on frame completion the status is `FrameComplete` and
+      #   `suggested_input_size` is 0, exactly the C return; while
+      #   streaming it is a hint for the next input size (the
+      #   remaining block payload, or `FRAME_INPUT_HINT`).
+      #
+      # Malformed input raises the `Zstd::Error` subclass *and*
+      # records it in `last_error` (query with `LibZstd.is_error` /
+      # `LibZstd.get_error_name`, mirroring the C `ZSTD_isError` /
+      # `ZSTD_getErrorName` checks on the return value); call `reset`
+      # before reusing the context after an error.
+      def decompress_stream(dst : OutBuffer, src : InBuffer) : Result
+        ensure_live!
+        @last_error = nil
+        begin
+          result = @decoder.feed(src.remaining,
+            dst.data[dst.pos, dst.remaining_size])
+        rescue ex : Zstd::Error
+          @last_error = ex
+          raise ex
+        end
+        @fed_any_input = true if result.input_consumed > 0
+        src.pos += result.input_consumed
+        dst.pos += result.output_produced
+        map_result(result, src)
+      end
+
+      # Convenience overload: temporary buffers at pos 0 (see module
+      # docs); consumed/produced counts are in `last_input_consumed` /
+      # `last_output_written`.
+      def decompress_stream(dst : Bytes, src : Bytes) : Result
+        out_buffer = OutBuffer.new(dst)
+        in_buffer = InBuffer.new(src)
+        result = decompress_stream(out_buffer, in_buffer)
+        @last_input_consumed = in_buffer.pos
+        @last_output_written = out_buffer.pos
+        result
+      end
+
+      # Drains pending output with no new input (the C loop calls
+      # `ZSTD_decompressStream` again with an empty `src`).
+      def next_output(dst : OutBuffer) : Result
+        ensure_live!
+        @last_error = nil
+        begin
+          result = @decoder.next_output(dst.data[dst.pos, dst.remaining_size])
+        rescue ex : Zstd::Error
+          @last_error = ex
+          raise ex
+        end
+        dst.pos += result.output_produced
+        map_result(result, nil)
+      end
+
+      # Strict end-of-stream (mirrors draining a libzstd stream to
+      # 0-return completion): requires complete frames; an open frame
+      # ending at a flushed block raises `CorruptionError`. Repeat
+      # while `output_full?`.
+      def finish(dst : OutBuffer) : Result
+        ensure_live!
+        @last_error = nil
+        begin
+          result = @decoder.finish(dst.data[dst.pos, dst.remaining_size])
+        rescue ex : Zstd::Error
+          @last_error = ex
+          raise ex
+        end
+        dst.pos += result.output_produced
+        map_result(result, nil)
+      end
+
+      # Open end-of-input: also accepts an unterminated frame ending
+      # at a flushed block boundary (`Status::OpenEnded`), for
+      # openrsync-style streams that never send a final block.
+      def end_input(dst : OutBuffer) : Result
+        ensure_live!
+        @last_error = nil
+        begin
+          result = @decoder.end_input(dst.data[dst.pos, dst.remaining_size])
+        rescue ex : Zstd::Error
+          @last_error = ex
+          raise ex
+        end
+        dst.pos += result.output_produced
+        map_result(result, nil)
+      end
+
+      # Alias of `end_input`, mirroring `StreamingDecoder#close`.
+      def close(dst : OutBuffer) : Result
+        end_input(dst)
+      end
+
+      # Starts a new stream with the same limits, discarding any
+      # partial frame, buffered input, or pending output. Required
+      # after `finish` and after errors before reuse.
+      def reset : Nil
+        ensure_live!
+        @decoder.reset
+        @fed_any_input = false
+        @last_error = nil
+        @last_input_consumed = 0
+        @last_output_written = 0
+        nil
+      end
+
+      # Releases the context (mirrors `ZSTD_freeDCtx`). Idempotent.
+      def free : Nil
+        @freed = true
+        nil
+      end
+
+      # Alias of `free`.
+      def destroy : Nil
+        free
+      end
+
+      # Pass-throughs so wrappers can introspect without reaching for
+      # the inner decoder (see `StreamingDecoder` docs).
+      def frame_info : StreamingDecoder::FrameInfo?
+        @decoder.frame_info
+      end
+
+      def history_size : Int32
+        @decoder.history_size
+      end
+
+      def pending_output_size : Int32
+        @decoder.pending_output_size
+      end
+
+      private def ensure_live! : Nil
+        raise Error.new("libzstd compat context has been freed") if @freed
+        nil
+      end
+
+      private def map_result(result : StreamingDecoder::Result,
+                             src : InBuffer?) : Result
+        status = case result.status
+                 when StreamingDecoder::Status::NeedsInput
+                   Status::Hint
+                 when StreamingDecoder::Status::OutputFull
+                   Status::OutputFull
+                 when StreamingDecoder::Status::FrameComplete
+                   Status::FrameComplete
+                 when StreamingDecoder::Status::OpenEnded
+                   Status::OpenEnded
+                 else
+                   Status::Hint
+                 end
+        hint = suggested_input_size(result, src)
+        Result.new(status, hint, result.input_consumed,
+          result.output_produced)
+      end
+
+      # C return-value hint: 0 at frame completion; the remaining
+      # block payload while streaming (the decoder's buffered input
+      # is internal, so when `src` is a struct buffer the hint is its
+      # remaining tail avoiding a 0-progress spin); `FRAME_INPUT_HINT`
+      # before any input has been fed.
+      private def suggested_input_size(result : StreamingDecoder::Result,
+                                       src : InBuffer?) : Int32
+        return 0 if result.frame_complete?
+        if src && src.remaining_size > 0 && result.output_full?
+          return src.remaining_size
+        end
+        return FRAME_INPUT_HINT unless @fed_any_input
+        block = @decoder.current_block_size
+        if block
+          buffered = @decoder.buffered_input_size
+          remaining = block <= buffered.to_u64 ? 0_u64 : block - buffered.to_u64
+          return remaining.to_i32 if remaining > 0
+        end
+        src ? src.remaining_size : FRAME_INPUT_HINT
+      end
+    end
+  end
+end

@@ -10,6 +10,7 @@ require "./zstd/decoder"
 require "./zstd/streaming_decoder"
 require "./zstd/encoder"
 require "./zstd/streaming_encoder"
+require "./zstd/libzstd_compat"
 
 module Zstd
   VERSION = {{ `shards version "#{__DIR__}"`.chomp.stringify }}

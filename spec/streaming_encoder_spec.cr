@@ -263,6 +263,7 @@ class Minitest::Spec
     info = Zstd.frame_info(frame)
     pos = info.header_size
     repeats = {1, 4, 8}
+    prev_tables : {Zstd::FSE::DecodeTable?, Zstd::FSE::DecodeTable?, Zstd::FSE::DecodeTable?} = {nil, nil, nil}
     results = [] of {Int32, Int32, Int32}
     loop do
       header = Zstd.read_u24_le(frame, pos)
@@ -272,7 +273,8 @@ class Minitest::Spec
       size = (header >> 3).to_i32
       if btype == Zstd::BlockType::COMPRESSED
         payload = frame[pos, size]
-        block_results, repeats = zstd_block_sequences(payload, repeats)
+        block_results, repeats, tables = zstd_block_sequences(payload, repeats, prev_tables)
+        prev_tables = {tables[0], tables[1], tables[2]}
         results.concat(block_results)
       end
       pos += btype == Zstd::BlockType::RLE ? 1 : size
@@ -281,17 +283,76 @@ class Minitest::Spec
     results
   end
 
-  def zstd_block_sequences(payload : Bytes, repeats : {Int32, Int32, Int32}) : {Array({Int32, Int32, Int32}), {Int32, Int32, Int32}}
+  # Reads one sequences-section table mode from *payload*; returns
+  # {table, bytes_consumed}. Modes: 0 predefined, 1 RLE, 2 FSE
+  # description, 3 repeat of the previous block's table.
+
+  # Collects sequence mode bytes (ll/of/ml triples flattened) of
+  # every compressed block in *frame*.
+  def zstd_streaming_sequence_modes(frame : Bytes) : Array(UInt8)
+    info = Zstd.frame_info(frame)
+    pos = info.header_size
+    modes = [] of UInt8
+    loop do
+      header = Zstd.read_u24_le(frame, pos)
+      pos += 3
+      last = (header & 1_u32) != 0
+      btype = ((header >> 1) & 3_u32).to_u8
+      size = (header >> 3).to_i32
+      if btype == Zstd::BlockType::COMPRESSED
+        payload = frame[pos, size]
+        seq_start = zstd_literals_section_size(payload)
+        _n, seq_hdr = zstd_sequence_count(payload, seq_start)
+        flags = payload[seq_start + seq_hdr]
+        modes << ((flags >> 6) & 3_u8) << ((flags >> 4) & 3_u8) << ((flags >> 2) & 3_u8)
+      end
+      pos += btype == Zstd::BlockType::RLE ? 1 : size
+      break if last
+    end
+    modes
+  end
+
+  def zstd_sequence_table(payload : Bytes, cursor : Int32, mode : UInt8,
+                          predefined : Zstd::FSE::DecodeTable,
+                          previous : Zstd::FSE::DecodeTable?,
+                          max_symbol : Int32, max_log : Int32) : {Zstd::FSE::DecodeTable, Int32}
+    case mode
+    when 0_u8
+      {predefined, 0}
+    when 1_u8
+      {Zstd::FSE::DecodeTable.rle(payload[cursor].to_i32), 1}
+    when 2_u8
+      table, consumed = Zstd::FSE.read_table_description(
+        payload[cursor, payload.size - cursor], max_symbol, max_log)
+      {table, consumed}
+    else
+      previous_table = previous
+      raise "repeat sequence table without previous table" if previous_table.nil?
+      {previous_table.as(Zstd::FSE::DecodeTable), 0}
+    end
+  end
+
+  def zstd_block_sequences(payload : Bytes, repeats : {Int32, Int32, Int32},
+                           prev_tables : {Zstd::FSE::DecodeTable?, Zstd::FSE::DecodeTable?, Zstd::FSE::DecodeTable?}) : {Array({Int32, Int32, Int32}), {Int32, Int32, Int32}, {Zstd::FSE::DecodeTable, Zstd::FSE::DecodeTable, Zstd::FSE::DecodeTable}}
     seq_start = zstd_literals_section_size(payload)
     n, seq_hdr = zstd_sequence_count(payload, seq_start)
     flags = payload[seq_start + seq_hdr]
-    raise "expected predefined sequence tables, flags=#{flags}" unless flags == 0_u8
-    bitstream = payload[seq_start + seq_hdr + 1,
-      payload.size - seq_start - seq_hdr - 1]
+    raise "reserved sequence mode bits set, flags=#{flags}" unless (flags & 3_u8) == 0
+    ll_mode = (flags >> 6) & 3_u8
+    of_mode = (flags >> 4) & 3_u8
+    ml_mode = (flags >> 2) & 3_u8
+    cursor = seq_start + seq_hdr + 1
+    ll_table, used = zstd_sequence_table(payload, cursor, ll_mode,
+      Zstd::FSE::DecodeTable.predefined_literals_length, prev_tables[0], 35, 9)
+    cursor += used
+    of_table, used = zstd_sequence_table(payload, cursor, of_mode,
+      Zstd::FSE::DecodeTable.predefined_offset, prev_tables[1], 31, 8)
+    cursor += used
+    ml_table, used = zstd_sequence_table(payload, cursor, ml_mode,
+      Zstd::FSE::DecodeTable.predefined_match_length, prev_tables[2], 52, 9)
+    cursor += used
+    bitstream = payload[cursor, payload.size - cursor]
     reader = Zstd::BitReader.new(bitstream)
-    ll_table = Zstd::FSE::DecodeTable.predefined_literals_length
-    of_table = Zstd::FSE::DecodeTable.predefined_offset
-    ml_table = Zstd::FSE::DecodeTable.predefined_match_length
     states = {
       reader.read_bits(ll_table.accuracy_log).to_i32,
       reader.read_bits(of_table.accuracy_log).to_i32,
@@ -309,7 +370,7 @@ class Minitest::Spec
     if reader.bits_remaining != 0 || reader.overread?
       raise "sequence bitstream not fully consumed"
     end
-    {results, {r1, r2, r3}}
+    {results, {r1, r2, r3}, {ll_table, of_table, ml_table}}
   end
 
   def zstd_read_one_sequence(reader : Zstd::BitReader,
@@ -1794,5 +1855,50 @@ describe "zstd streaming encoder repeat offsets" do
       "streaming ratio offset values"
     assert frame_bytes.size < 100,
       "repeat offsets keep periodic frame small (size=#{frame_bytes.size})"
+  end
+end
+
+describe "zstd streaming encoder custom FSE sequence tables" do
+  it "roundtrips skewed data emitted with custom FSE tables" do
+    rng = Random.new(4242_u64)
+    data = Bytes.new(120_000) { (97 + ((rng.rand(5) * rng.rand(5)) % 11)).to_u8 }
+    frame_bytes = streaming_compress(data, input_chunk: 8192, output_size: 8192)
+    assert_equal data, Zstd.decompress(frame_bytes), "streaming custom FSE roundtrip"
+    assert_equal data, streaming_decode_complete(frame_bytes, 777, 333), "streaming decoder roundtrip"
+    assert_equal data, zstd_cli_decompress(frame_bytes), "CLI roundtrip" if zstd_cli
+  end
+
+  it "roundtrips single-symbol sequence distributions" do
+    data = ("abcdefgh" * 20_000).to_slice.dup
+    frame_bytes = streaming_compress(data, input_chunk: 4096)
+    assert_equal data, Zstd.decompress(frame_bytes), "streaming single-symbol roundtrip"
+    assert_equal data, zstd_cli_decompress(frame_bytes), "CLI single-symbol" if zstd_cli
+  end
+
+  it "emits repeat sequence table mode across blocks in one frame" do
+    data = Bytes.new(300_000) { |i| (97 + (i % 8)).to_u8 }
+    frame_bytes = streaming_compress(data, input_chunk: 16384)
+    assert_equal data, Zstd.decompress(frame_bytes), "streaming repeat-table roundtrip"
+    modes = zstd_streaming_sequence_modes(frame_bytes)
+    assert modes.any? { |mode| mode == 3_u8 }, "repeat mode emitted: #{modes.inspect}"
+    assert_equal data, zstd_cli_decompress(frame_bytes), "CLI repeat-table" if zstd_cli
+  end
+
+  it "resets sequence table repeat state between frames on reuse" do
+    data = Bytes.new(150_000) { |i| (97 + (i % 8)).to_u8 }
+    first = streaming_compress(data)
+    second = streaming_compress(data)
+    assert_equal first, second, "reused encoder reproduces first frame bytes"
+    assert_equal data, Zstd.decompress(second), "second frame roundtrip"
+    modes = zstd_streaming_sequence_modes(first)
+    refute modes.empty?, "modes present: #{modes.inspect}"
+  end
+
+  it "produces CLI decodable frames with custom tables at small caps" do
+    skip "zstd CLI not installed" unless zstd_cli
+    data = ("streaming custom table sample " * 3000).to_slice.dup
+    frame_bytes = capped_streaming_compress(data, 257)
+    assert_equal data, zstd_cli_decompress(frame_bytes), "CLI capped custom frame"
+    assert_equal data, Zstd.decompress(frame_bytes), "decoder capped custom frame"
   end
 end
