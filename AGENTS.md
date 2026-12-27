@@ -159,8 +159,8 @@ Hard constraints:
   (`data`/`size`/`pos` cursors, reference types, pos honored),
   `EndDirective::{Continue, Flush, End}`, `create_cctx`/`create_dctx`,
   `CCtx#compress_stream2` (libzstd return: bytes remaining to flush,
-  0 when drained/frame complete; `End` absorbs `src` first under
-  backpressure, `Flush` ignores `src`), `Dctx#decompress_stream`
+  0 when drained/frame complete; `Flush` feeds offered `src` then
+  flushes and `End` absorbs `src` first under backpressure), `Dctx#decompress_stream`
   (`Result` with `Status::{Hint, FrameComplete, OutputFull,
   OpenEnded}`, `suggested_input_size` 0 for terminal `FrameComplete`/
   `OpenEnded` and a nonzero parser-specific hint for `Hint`/`OutputFull`),
@@ -348,9 +348,10 @@ Formatting is enforced separately with `just format-check`.
   `end_input`) together.
 - `Zstd::LibZstd` adapter gotchas: buffers are reference types whose
   `pos` is honored from a nonzero start; `compress_stream2` returns
-  bytes remaining to flush (0 = drained/frame complete) and `End`
-  absorbs remaining `src` input first under backpressure, while
-  `Flush` ignores `src` (re-offer it after). `Dctx#decompress_stream`
+  bytes remaining to flush (0 = drained/frame complete only after
+  offered `src` is absorbed): `Flush` feeds offered `src` then
+  flushes pending input, and `End` absorbs remaining `src` input
+  first under backpressure. `Dctx#decompress_stream`
   returns a `Result` (`Hint`/`OutputFull`/`FrameComplete`/`OpenEnded`,
   `suggested_input_size` 0 for terminal `FrameComplete` and `OpenEnded`,
   nonzero parser-specific hints for `Hint`/`OutputFull`, `FRAME_INPUT_HINT`

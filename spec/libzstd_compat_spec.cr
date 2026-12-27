@@ -177,6 +177,124 @@ describe "Zstd::LibZstd CCtx compress_stream2" do
     dctx.free
   end
 
+  it "feeds offered input with Flush and decodes the flushed block" do
+    input = bytes_of("flush offered input now")
+    assert_equal(23, input.size, "fixture is the issue's 23-byte input")
+    cctx = Zstd::LibZstd.create_cctx
+    out_data = Bytes.new(4096)
+    out_buf = Zstd::LibZstd::OutBuffer.new(out_data)
+    inn = Zstd::LibZstd::InBuffer.new(input)
+    remaining = cctx.compress_stream2(out_buf, inn, Zstd::LibZstd::EndDirective::Flush)
+    assert_equal(0, remaining, "Flush with ample output drains")
+    assert_equal(input.size, inn.pos, "Flush consumed all offered input")
+    assert(out_buf.pos > 0, "Flush emitted a flushed block")
+    frame = out_data[0, out_buf.pos].dup
+    dctx = Zstd::LibZstd.create_dctx
+    dec_data = Bytes.new(4096)
+    dout_buf = Zstd::LibZstd::OutBuffer.new(dec_data)
+    dinn = Zstd::LibZstd::InBuffer.new(frame)
+    result = dctx.decompress_stream(dout_buf, dinn)
+    assert_equal(input, dec_data[0, dout_buf.pos],
+      "flushed block decodes to the offered input")
+    refute(result.frame_complete?, "Flush does not complete the frame")
+    assert_equal(0, dinn.remaining_size, "Dctx consumed the flushed prefix")
+    dout_buf.reset
+    ended = dctx.end_input(dout_buf)
+    assert(ended.open_ended?, "flushed prefix is accepted as an open end")
+    cctx.free
+    dctx.free
+  end
+
+  it "feeds a short input with Flush under a partial output cap and drains" do
+    input = bytes_of("flush offered input now")
+    cctx = Zstd::LibZstd.create_cctx
+    collected = IO::Memory.new
+    inn = Zstd::LibZstd::InBuffer.new(input)
+    out_data = Bytes.new(8)
+    out_buf = Zstd::LibZstd::OutBuffer.new(out_data)
+    first = cctx.compress_stream2(out_buf, inn, Zstd::LibZstd::EndDirective::Flush)
+    collected.write(out_data[0, out_buf.pos]) if out_buf.pos > 0
+    assert(first > 0, "Flush under a partial output cap reports remaining output")
+    assert_equal(input.size, inn.pos, "first Flush absorbed all offered input")
+    steps = 1
+    loop do
+      out_buf.reset
+      remaining = cctx.compress_stream2(out_buf, inn, Zstd::LibZstd::EndDirective::Flush)
+      collected.write(out_data[0, out_buf.pos]) if out_buf.pos > 0
+      steps += 1
+      break if remaining == 0
+      assert(remaining > 0, "incomplete Flush returns a nonzero remainder")
+      flunk("Flush drain loop did not terminate") if steps > 1_000
+    end
+    assert(steps > 1, "partial output cap forced repeated Flush calls")
+    assert_equal(0, inn.remaining_size, "Flush returned 0 only after draining")
+    prefix = collected.to_slice.dup
+    dctx = Zstd::LibZstd.create_dctx
+    dec_data = Bytes.new(4096)
+    dec_io = IO::Memory.new
+    dout_buf = Zstd::LibZstd::OutBuffer.new(dec_data)
+    dinn = Zstd::LibZstd::InBuffer.new(prefix)
+    loop do
+      dout_buf.reset
+      result = dctx.decompress_stream(dout_buf, dinn)
+      dec_io.write(dec_data[0, dout_buf.pos]) if dout_buf.pos > 0
+      break if dinn.remaining_size == 0 && !result.output_full?
+    end
+    dout_buf.reset
+    ended = dctx.end_input(dout_buf)
+    dec_io.write(dec_data[0, dout_buf.pos]) if dout_buf.pos > 0
+    assert(ended.open_ended?, "partial-cap Flush prefix is accepted as an open end")
+    assert_equal(input, dec_io.to_slice.dup, "partial-cap Flush prefix decodes to the input")
+    cctx.free
+    dctx.free
+  end
+
+  it "feeds large input with Flush under tiny output caps and drains" do
+    input = random_bytes(300_000, 53_u64)
+    cctx = Zstd::LibZstd.create_cctx
+    collected = IO::Memory.new
+    inn = Zstd::LibZstd::InBuffer.new(input)
+    out_data = Bytes.new(101)
+    out_buf = Zstd::LibZstd::OutBuffer.new(out_data)
+    first = cctx.compress_stream2(out_buf, inn, Zstd::LibZstd::EndDirective::Flush)
+    collected.write(out_data[0, out_buf.pos]) if out_buf.pos > 0
+    assert(first > 0, "Flush with partial input absorption reports remaining work")
+    assert(inn.pos > 0 && inn.pos < input.size,
+      "first Flush absorbed part of the offered input under backpressure")
+    steps = 1
+    loop do
+      out_buf.reset
+      remaining = cctx.compress_stream2(out_buf, inn, Zstd::LibZstd::EndDirective::Flush)
+      collected.write(out_data[0, out_buf.pos]) if out_buf.pos > 0
+      steps += 1
+      break if remaining == 0
+      assert(remaining > 0, "incomplete Flush returns a nonzero remainder")
+      flunk("Flush loop did not terminate") if steps > 20_000
+    end
+    assert(steps > 1, "tiny output caps forced repeated Flush calls")
+    assert_equal(0, inn.remaining_size, "Flush returned 0 only after input was absorbed")
+    assert_equal(input.size, inn.pos, "repeated Flush consumed all input")
+    prefix = collected.to_slice.dup
+    dctx = Zstd::LibZstd.create_dctx
+    dec_data = Bytes.new(1_000_000)
+    dec_io = IO::Memory.new
+    dout_buf = Zstd::LibZstd::OutBuffer.new(dec_data)
+    dinn = Zstd::LibZstd::InBuffer.new(prefix)
+    loop do
+      dout_buf.reset
+      result = dctx.decompress_stream(dout_buf, dinn)
+      dec_io.write(dec_data[0, dout_buf.pos]) if dout_buf.pos > 0
+      break if dinn.remaining_size == 0 && !result.output_full?
+    end
+    dout_buf.reset
+    ended = dctx.end_input(dout_buf)
+    dec_io.write(dec_data[0, dout_buf.pos]) if dout_buf.pos > 0
+    assert(ended.open_ended?, "large Flush prefix is accepted as an open end")
+    assert_equal(input, dec_io.to_slice.dup, "large Flush prefix decodes to the input")
+    cctx.free
+    dctx.free
+  end
+
   it "reports remaining to flush under tiny output windows and drains" do
     input = random_bytes(300_000, 7_u64)
     cctx = Zstd::LibZstd.create_cctx

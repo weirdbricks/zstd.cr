@@ -346,9 +346,9 @@ module StreamingDifferentialSpecHelpers
       # No End: emit any still-buffered input as a final flushed
       # (non-final) block so the prefix is a complete sequence of
       # blocks, as a libzstd Flush after the last Continue would.
-      # The adapter's Flush ignores input, so the tail was already
-      # fed by Continue; flushing here drains it without ending
-      # the frame.
+      # Flush also feeds any offered input, but the tail was already
+      # fed by Continue here, so an empty input just drains the
+      # pending input without ending the frame.
       diff_libzstd_flush(cctx, collected, out_data, out_buf)
     end
     cctx.free
@@ -357,15 +357,19 @@ module StreamingDifferentialSpecHelpers
 
   def diff_libzstd_flush(cctx : Zstd::LibZstd::CCtx, collected : IO::Memory,
                          out_data : Bytes,
-                         out_buf : Zstd::LibZstd::OutBuffer) : Nil
+                         out_buf : Zstd::LibZstd::OutBuffer,
+                         input : Bytes = Bytes.empty) : Nil
+    inn = Zstd::LibZstd::InBuffer.new(input)
     loop do
       out_buf.reset
-      remaining = cctx.compress_stream2(out_buf,
-        Zstd::LibZstd::InBuffer.new(Bytes.empty),
+      before = inn.pos
+      remaining = cctx.compress_stream2(out_buf, inn,
         Zstd::LibZstd::EndDirective::Flush)
       collected.write(out_data[0, out_buf.pos]) if out_buf.pos > 0
-      break if remaining == 0
-      flunk "LibZstd Flush made no progress" if out_buf.pos == 0
+      break if inn.remaining_size == 0 && remaining == 0
+      if out_buf.pos == 0 && inn.pos == before
+        flunk "LibZstd Flush made no progress"
+      end
     end
     nil
   end
@@ -663,6 +667,43 @@ describe "streaming differential zstd.cr streams to CLI" do
           "StreamingDecoder decodes LibZstd frame (#{payload[:name]} chunk=#{chunk})")
       end
     end
+  end
+
+  it "CLI decodes LibZstd Flush streams that feed the offered input" do
+    diff_skip_unavailable
+    data = random_bytes(30_000, 1715_u64)
+    cctx = Zstd::LibZstd.create_cctx(level: 3, checksum: true)
+    prefix_io = IO::Memory.new
+    out_data = Bytes.new(101)
+    out_buf = Zstd::LibZstd::OutBuffer.new(out_data)
+    diff_libzstd_flush(cctx, prefix_io, out_data, out_buf, data)
+    prefix = prefix_io.to_slice.dup
+    assert(diff_block_headers(prefix).none? { |hdr| hdr[0] },
+      "Flush-with-input prefix has no final block")
+    StreamingDifferentialSpecHelpers::DIFF_CHUNK_SIZES.each do |chunk|
+      assert_equal(data, diff_decode_open_prefix(prefix, chunk),
+        "StreamingDecoder end_input accepts Flush-with-input prefix chunk=#{chunk}")
+      assert_equal(data, diff_libzstd_decode_open(prefix, chunk),
+        "LibZstd Dctx end_input accepts Flush-with-input prefix chunk=#{chunk}")
+    end
+    diff_cli_decompress_open_prefix(prefix, data)
+
+    tail_io = IO::Memory.new
+    loop do
+      out_buf.reset
+      remaining = cctx.compress_stream2(out_buf,
+        Zstd::LibZstd::InBuffer.new(Bytes.empty),
+        Zstd::LibZstd::EndDirective::End)
+      tail_io.write(out_data[0, out_buf.pos]) if out_buf.pos > 0
+      break if remaining == 0
+      flunk "LibZstd End after Flush made no progress" if out_buf.pos == 0
+    end
+    cctx.free
+    frame = IO::Memory.new
+    frame.write(prefix)
+    frame.write(tail_io.to_slice)
+    assert_equal(data, zstd_cli_decompress(frame.to_slice.dup),
+      "CLI decodes completed Flush-with-input frame")
   end
 end
 
