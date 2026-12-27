@@ -6,6 +6,7 @@ require "./zstd/bitstream"
 require "./zstd/fse"
 require "./zstd/huffman"
 require "./zstd/frame_header"
+require "./zstd/dictionary"
 require "./zstd/decoder"
 require "./zstd/streaming_decoder"
 require "./zstd/encoder"
@@ -111,6 +112,13 @@ module Zstd
                             dictionary : Bytes? = nil) : UInt64
     Decoder.new(max_size: max_size, max_window_size: max_window_size,
       verify_checksum: verify_checksum, dictionary: dictionary).decompress_to_io(data, output)
+  end
+
+  # Parse *data* (if any) as a raw or formatted dictionary; see
+  # `Dictionary`. Returns nil for nil/empty input and raises
+  # `CorruptionError` for a malformed formatted dictionary.
+  def self.parsed_dictionary(data : Bytes?) : Dictionary?
+    Dictionary.parse(data)
   end
 
   def self.frame_info(data : Bytes) : FrameHeader

@@ -45,19 +45,25 @@ module Zstd
 
       def initialize(@block_max : UInt64, @budget : UInt64?,
                      @fcs : UInt64?, @window_size : UInt64,
-                     dictionary : Bytes? = nil)
+                     dictionary : Bytes? = nil,
+                     dict_tables : Dictionary? = nil)
         @output = Array(UInt8).new
         @history_seed = self.class.bounded_dictionary_tail(dictionary, @window_size)
         @dictionary = dictionary ? dictionary.dup : nil
         @history = Array(UInt8).new
         @history.concat(@history_seed) unless @history_seed.empty?
-        @huffman = nil
-        @ll_table = nil
-        @of_table = nil
-        @ml_table = nil
-        @r1 = 1_u64
-        @r2 = 4_u64
-        @r3 = 8_u64
+        # Formatted dictionaries seed the initial entropy/repeat
+        # state (RFC 8878 section 5): repeat-mode sequence tables
+        # and treeless Huffman literals may reference these tables
+        # in the first block, and the repeat offsets start here.
+        @huffman = dict_tables.try(&.huffman_table)
+        @ll_table = dict_tables.try(&.ll_table)
+        @of_table = dict_tables.try(&.of_table)
+        @ml_table = dict_tables.try(&.ml_table)
+        repeats = dict_tables.try(&.repeat_offsets) || {1_u32, 4_u32, 8_u32}
+        @r1 = repeats[0].to_u64
+        @r2 = repeats[1].to_u64
+        @r3 = repeats[2].to_u64
         @block_start = 0
       end
 
@@ -186,6 +192,9 @@ module Zstd
     # counted against `max_size`. See `StreamingDecoder` docs for the
     # full window semantics (RFC 8878 section 5).
     getter dictionary : Bytes?
+    # Parsed form of `dictionary` (raw or formatted), or nil when no
+    # dictionary is configured. See `Dictionary`.
+    getter parsed_dictionary : Dictionary?
 
     @predefined_ll : FSE::DecodeTable?
     @predefined_of : FSE::DecodeTable?
@@ -195,10 +204,18 @@ module Zstd
                    @max_window_size : UInt64 = DEFAULT_MAX_WINDOW_SIZE,
                    @verify_checksum : Bool = true,
                    dictionary : Bytes? = nil)
-      @dictionary = dictionary ? dictionary.dup : nil
+      @parsed_dictionary = Dictionary.parse(dictionary)
+      @dictionary = @parsed_dictionary.try(&.content)
       @predefined_ll = nil
       @predefined_of = nil
       @predefined_ml = nil
+    end
+
+    # Dictionary ID this decoder expects/supplies (0 for raw or no
+    # dictionary).
+    def dictionary_id : UInt32
+      parsed = @parsed_dictionary
+      parsed ? parsed.id : 0_u32
     end
 
     def decompress(data : Bytes) : Bytes
@@ -265,11 +282,7 @@ module Zstd
       if window_size > @max_window_size
         raise LimitError.new("window size #{window_size} exceeds maximum #{@max_window_size}")
       end
-      if did = header.dictionary_id
-        if did != 0
-          raise UnsupportedError.new("dictionary id #{did} is not supported")
-        end
-      end
+      Dictionary.validate_frame_id(header.dictionary_id, @parsed_dictionary)
       budget = frame_budget(total_before)
       fcs = header.frame_content_size
       if fcs
@@ -292,7 +305,8 @@ module Zstd
       window_size = header.window_size
       max_block = MAX_BLOCK_SIZE.to_u64
       block_max = window_size < max_block ? window_size : max_block
-      state = FrameState.new(block_max, budget, fcs, window_size, @dictionary)
+      state = FrameState.new(block_max, budget, fcs, window_size, @dictionary,
+        @parsed_dictionary)
       pos = decode_frame_blocks(data, pos, state)
       pos = decode_frame_checksum(data, pos, state, header)
       validate_frame_size(state, fcs)

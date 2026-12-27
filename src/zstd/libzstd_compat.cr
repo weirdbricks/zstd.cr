@@ -6,6 +6,7 @@ require "./bitstream"
 require "./fse"
 require "./huffman"
 require "./frame_header"
+require "./dictionary"
 require "./decoder"
 require "./streaming_decoder"
 require "./encoder"
@@ -272,6 +273,10 @@ module Zstd
       # Raw-content dictionary configured for this context, if any
       # (copied; re-seeded by `reset`, retained across `set_level`).
       getter dictionary : Bytes?
+      # Parsed dictionary (raw content for formatted dictionaries);
+      # see `Dictionary`. The underlying encoder emits the formatted
+      # dictionary ID and seeds repeat offsets from it.
+      getter parsed_dictionary : Dictionary?
       # The last streaming error recorded by this context, or `nil`
       # when the last call(s) succeeded. Mirrors the C error-code
       # return: check `LibZstd.is_error(ctx.last_error)` /
@@ -283,11 +288,18 @@ module Zstd
         validate_level!(level)
         @level = level
         @checksum_enabled = checksum
-        @dictionary = dictionary ? dictionary.dup : nil
+        @parsed_dictionary = Dictionary.parse(dictionary)
+        @dictionary = @parsed_dictionary.try(&.content)
         @encoder = StreamingEncoder.new(level: level, checksum: checksum,
           dictionary: dictionary)
         @freed = false
         @last_error = nil
+      end
+
+      # Dictionary ID in effect (formatted dictionaries only, else 0).
+      def dictionary_id : UInt32
+        parsed = @parsed_dictionary
+        parsed && parsed.formatted? ? parsed.id : 0_u32
       end
 
       # True while the underlying encoder has undrained output (an
@@ -316,7 +328,8 @@ module Zstd
         end
         @level = level
         @encoder = StreamingEncoder.new(level: level,
-          checksum: @checksum_enabled, dictionary: @dictionary)
+          checksum: @checksum_enabled,
+          dictionary: @parsed_dictionary.try(&.bytes))
         nil
       end
 
@@ -580,14 +593,25 @@ module Zstd
       # Raw-content dictionary configured for this context, if any
       # (copied; retained across `reset`).
       getter dictionary : Bytes?
+      # Parsed dictionary; see `Dictionary`. The underlying decoder
+      # initializes entropy/repeat state from it per frame.
+      getter parsed_dictionary : Dictionary?
       getter last_input_consumed : Int32 = 0
+
+      # Dictionary ID in effect (formatted dictionaries only, else 0).
+      def dictionary_id : UInt32
+        parsed = @parsed_dictionary
+        parsed && parsed.formatted? ? parsed.id : 0_u32
+      end
+
       getter last_output_written : Int32 = 0
 
       def initialize(max_size : Int32? = nil,
                      max_window_size : UInt64 = DEFAULT_MAX_WINDOW_SIZE,
                      verify_checksum : Bool = true,
                      dictionary : Bytes? = nil)
-        @dictionary = dictionary ? dictionary.dup : nil
+        @parsed_dictionary = Dictionary.parse(dictionary)
+        @dictionary = @parsed_dictionary.try(&.content)
         @decoder = StreamingDecoder.new(max_size: max_size,
           max_window_size: max_window_size,
           verify_checksum: verify_checksum, dictionary: dictionary)

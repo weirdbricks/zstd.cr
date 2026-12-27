@@ -67,9 +67,9 @@ module Zstd
   # raise the same errors as the complete-frame `Decoder`: reserved
   # descriptor bits, invalid magic, and reserved block type 3 raise
   # `CorruptionError` as soon as the offending field is complete;
-  # oversized window/content sizes raise `LimitError` and nonzero
-  # dictionary ids raise `UnsupportedError` when the frame header
-  # completes.
+  # oversized window/content sizes raise `LimitError` and a nonzero
+  # dictionary id without the matching formatted dictionary raises
+  # `CorruptionError` when the frame header completes.
   #
   # Memory is bounded: at most one compressed block payload (<= 128 KiB),
   # one decoded block of pending output (<= 128 KiB), the caller-supplied
@@ -121,9 +121,13 @@ module Zstd
   # whose match offset exceeds dictionary + decoded output raises
   # `CorruptionError` naming the missing/wrong dictionary; with no
   # dictionary configured the classic bounds apply unchanged.
-  # Frames declaring a nonzero dictionary id still raise
-  # `UnsupportedError` (formatted dictionaries are issue #24); raw
-  # dictionaries are for frames without a dictionary id.
+  # Formatted dictionaries (issue #24) are parsed by `Dictionary`:
+  # their content seeds history, their entropy tables seed the
+  # initial Huffman/FSE state, and their repeat offsets seed the
+  # repeat slots, re-initialized at every frame boundary. A frame
+  # declaring a nonzero dictionary id requires a formatted
+  # dictionary with that id (else `CorruptionError`); absent/zero
+  # frame ids accept any supplied dictionary.
   #
   # Checksum and frame-content-size verification (issue #13): when a
   # frame's header sets the checksum flag, a fresh `XXH64::State` is
@@ -335,17 +339,21 @@ module Zstd
       def initialize(@block_max : UInt64, @budget : UInt64?,
                      @fcs : UInt64?, @window_size : UInt64,
                      checksum_state : XXH64::State?,
-                     dictionary : Bytes? = nil)
+                     dictionary : Bytes? = nil,
+                     dict_tables : Dictionary? = nil)
         @checksum_state = checksum_state
         @dictionary = dictionary ? dictionary.dup : nil
         @output = Array(UInt8).new
-        @huffman = nil
-        @ll_table = nil
-        @of_table = nil
-        @ml_table = nil
-        @r1 = 1_u64
-        @r2 = 4_u64
-        @r3 = 8_u64
+        # Formatted dictionaries seed initial entropy/repeat state
+        # per frame (RFC 8878 section 5); see `Decoder::FrameState`.
+        @huffman = dict_tables.try(&.huffman_table)
+        @ll_table = dict_tables.try(&.ll_table)
+        @of_table = dict_tables.try(&.of_table)
+        @ml_table = dict_tables.try(&.ml_table)
+        repeats = dict_tables.try(&.repeat_offsets) || {1_u32, 4_u32, 8_u32}
+        @r1 = repeats[0].to_u64
+        @r2 = repeats[1].to_u64
+        @r3 = repeats[2].to_u64
         @history = Array(UInt8).new
         seed = self.class.bounded_dictionary_tail(dictionary, @window_size)
         @history.concat(seed) unless seed.empty?
@@ -561,6 +569,9 @@ module Zstd
     # counted in output sizes, checksummed, or counted against
     # `max_size`. See the class docs for the full window semantics.
     getter dictionary : Bytes?
+    # Parsed form of `dictionary` (raw or formatted), or nil when no
+    # dictionary is configured. See `Dictionary`.
+    getter parsed_dictionary : Dictionary?
     # Total decoded bytes emitted (queued or written) across all frames
     # of this stream, including bytes still pending delivery.
     getter total_produced : UInt64
@@ -603,7 +614,8 @@ module Zstd
                    @max_window_size : UInt64 = DEFAULT_MAX_WINDOW_SIZE,
                    @verify_checksum : Bool = true,
                    dictionary : Bytes? = nil)
-      @dictionary = dictionary ? dictionary.dup : nil
+      @parsed_dictionary = Dictionary.parse(dictionary)
+      @dictionary = @parsed_dictionary.try(&.content)
       @predefined_ll = nil
       @predefined_of = nil
       @predefined_ml = nil
@@ -626,6 +638,12 @@ module Zstd
       @open_ended = false
       @last_block_non_final = false
       reset_state
+    end
+
+    # Dictionary ID this decoder expects/supplies (0 for raw or none).
+    def dictionary_id : UInt32
+      parsed = @parsed_dictionary
+      parsed ? parsed.id : 0_u32
     end
 
     # True after `finish` succeeded at a clean frame boundary, or after
@@ -1316,12 +1334,7 @@ module Zstd
         raise LimitError.new(
           "window size #{window_size} exceeds maximum #{@max_window_size}")
       end
-      if did = header.dictionary_id
-        if did != 0
-          raise UnsupportedError.new(
-            "dictionary id #{did} is not supported")
-        end
-      end
+      Dictionary.validate_frame_id(header.dictionary_id, @parsed_dictionary)
       budget = frame_budget(@total_before_frame)
       fcs = header.frame_content_size
       if fcs
@@ -1338,7 +1351,7 @@ module Zstd
       block_max = window_size < max_block ? window_size : max_block
       checksum_state = header.content_checksum? ? XXH64::State.new : nil
       @frame = FrameState.new(block_max, budget, fcs, window_size,
-        checksum_state, @dictionary)
+        checksum_state, @dictionary, @parsed_dictionary)
       @frame_header = header
       # A freshly parsed frame with no block yet also ended at its
       # header's flushed boundary admits an open end (see `end_input`).

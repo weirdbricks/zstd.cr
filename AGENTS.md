@@ -324,17 +324,25 @@ Formatting is enforced separately with `just format-check`.
   invalid for the first block. Keep `encoder.cr` and
   `streaming_encoder.cr` emission in lockstep (they are deliberately
   duplicated, self-contained implementations).
-- Raw content dictionaries are supported via `dictionary : Bytes? = nil`
-  on module APIs, `Encoder`/`Decoder`, `StreamingEncoder`/`StreamingDecoder`,
-  and `LibZstd` contexts. Dictionary bytes are history before frame output:
-  never emitted, never counted in output/FCS/checksum/`max_size`, copied at
-  construction (caller slice immutable), re-seeded per frame (`reset`).
-  Decoders may address the whole dictionary while decoded output <= window,
-  then only the last `window_size` bytes of dictionary/history; missing/wrong
+- Raw and formatted (`0xEC30A437`) dictionaries are supported via
+  `dictionary : Bytes? = nil` on module APIs, `Encoder`/`Decoder`,
+  `StreamingEncoder`/`StreamingDecoder`, and `LibZstd` contexts.
+  Dictionary bytes are history before frame output: never emitted, never
+  counted in output/FCS/checksum/`max_size`, copied at construction
+  (caller slice immutable), re-seeded per frame (`reset`).
+  `Zstd::Dictionary.parse` parses formatted dictionaries (magic, ID,
+  Huffman tree, offsets/match-length/literals FSE tables, three repeat
+  offsets, content); decoders seed Huffman/FSE tables and repeat offsets
+  per frame and validate frame dictionary IDs (absent/zero accepts any
+  dictionary; nonzero requires matching formatted ID else
+  `CorruptionError`; missing dictionary `UnsupportedError`). Encoders
+  accept raw/formatted dicts, seed content/repeats, and emit formatted
+  dictionary IDs but do not reuse dictionary entropy tables. Decoders may
+  address the whole dictionary while decoded output <= window, then only
+  the last `window_size` bytes of dictionary/history; missing/wrong
   dictionary raises clear `CorruptionError`. Encoders emit only offsets
-  within the declared window. Nonzero dictionary ids (formatted dictionaries)
-  are unsupported and must raise `UnsupportedError`; trailing garbage after a
-  frame and truncated input raise `CorruptionError`.
+  within the declared window. Trailing garbage after a frame and truncated
+  input raise `CorruptionError`.
 - Encoder output must be standard frames decodable by the `zstd` CLI; keep
   raw, RLE, and compressed block support, raw/RLE/Huffman literals (including
   FSE-compressed weight headers), and predefined/RLE/custom/repeat FSE
@@ -343,6 +351,21 @@ Formatting is enforced separately with `just format-check`.
 ## Release process
 
 Tags must be `v<version>` matching `version:` in `shard.yml` exactly; the
-release workflow checks `GITHUB_REF_NAME = v${version}` before creating or
-updating the GitHub release. Bump the version in `shard.yml`, update docs if
-needed, land on the default branch, then push the matching tag.
+release workflow (`.github/workflows/release.yml`, triggered on `v*` tag
+pushes) checks `GITHUB_REF_NAME = v${version}` before creating or
+updating the GitHub release, and generates its release notes from commits
+(`gh release create/edit --generate-notes`) — it does not read
+`CHANGELOG.md`. Manual release checklist:
+
+1. Bump `version:` in `shard.yml` (if needed) and add a matching section
+   to `CHANGELOG.md` (Keep-a-Changelog style; release highlights,
+   limitations, and the consumer `tag: v<version>` pin).
+2. Update README/docs if the release changes installation or API notes,
+   run `just test` / `just lint` / `just format-check`.
+3. Land on the default branch (`main`), then create and push the
+   annotated tag, e.g.: `git tag -a v0.1.0 -m "v0.1.0"` and
+   `git push origin v0.1.0`.
+4. Verify: `gh run list --workflow Release` (or `gh run watch`), then
+   `gh release view v0.1.0`. A consumer can then resolve the tag via
+   `shards install` with `tag: v0.1.0` in its `shard.yml` (see README
+   "Installation" / "openrsync migration notes").

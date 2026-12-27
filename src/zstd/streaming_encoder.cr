@@ -197,6 +197,9 @@ module Zstd
     # Raw-content dictionary configured for this encoder, if any
     # (copied at construction; never mutated, never emitted).
     getter dictionary : Bytes?
+    # Parsed form of `dictionary` (raw or formatted), or nil; see
+    # `Encoder#parsed_dictionary` for the encoder policy.
+    getter parsed_dictionary : Dictionary?
     # Effective window size advertised in the frame header (UInt64
     # bytes), after rounding any requested `window_size`/`window_log`
     # up to the nearest representable window descriptor value.
@@ -311,7 +314,8 @@ module Zstd
     def initialize(@level : Int32 = DEFAULT_LEVEL, @checksum : Bool = true,
                    window_size : UInt64? = nil, window_log : Int32? = nil,
                    dictionary : Bytes? = nil)
-      @dictionary = dictionary ? dictionary.dup : nil
+      @parsed_dictionary = Dictionary.parse(dictionary)
+      @dictionary = @parsed_dictionary.try(&.content)
       if @level < MIN_LEVEL || @level > MAX_LEVEL
         raise ArgumentError.new("invalid zstd compression level #{@level}")
       end
@@ -332,7 +336,7 @@ module Zstd
       @pending_output = IO::Memory.new
       @pending_output_pos = 0
       @history = seeded_dictionary_history
-      @repeat_offsets = {1, 4, 8}
+      @repeat_offsets = initial_repeats
       @sequence_tables = SequencesState.new
       @header_emitted = false
       @frame_tail_emitted = false
@@ -341,6 +345,20 @@ module Zstd
       @total_input_size = 0_u64
       @total_output_size = 0_u64
       @xxh = XXH64::State.new
+    end
+
+    # Dictionary ID emitted in the frame header (formatted only).
+    def dictionary_id : UInt32
+      parsed = @parsed_dictionary
+      return 0_u32 unless parsed && parsed.formatted?
+      parsed.id
+    end
+
+    private def initial_repeats : {Int32, Int32, Int32}
+      parsed = @parsed_dictionary
+      return {1, 4, 8} unless parsed && parsed.formatted?
+      r = parsed.repeat_offsets
+      {r[0].to_i32, r[1].to_i32, r[2].to_i32}
     end
 
     # Tail of the configured dictionary usable as initial match
@@ -483,7 +501,7 @@ module Zstd
       @pending_output = IO::Memory.new
       @pending_output_pos = 0
       @history = seeded_dictionary_history
-      @repeat_offsets = {1, 4, 8}
+      @repeat_offsets = initial_repeats
       @sequence_tables = SequencesState.new
       @header_emitted = false
       @frame_tail_emitted = false
@@ -894,9 +912,12 @@ module Zstd
       return if @header_emitted
 
       Zstd.write_u32_le(@pending_output, MAGIC)
+      did = dictionary_id
       descriptor = @checksum ? 0x04_u8 : 0x00_u8
+      descriptor |= 0x03_u8 if did != 0
       @pending_output.write_byte(descriptor)
       @pending_output.write_byte(@window_descriptor)
+      Zstd.write_u32_le(@pending_output, did) if did != 0
       @header_emitted = true
       nil
     end

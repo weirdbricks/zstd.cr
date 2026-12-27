@@ -30,7 +30,17 @@ C bindings or runtime dependency on libzstd.
 
 ## Installation
 
-Add the shard to `shard.yml`:
+Add the shard to `shard.yml`. Pin the released tag `v0.1.0` (which matches
+`version: 0.1.0` in this repo's `shard.yml`) for reproducible installs:
+
+```yaml
+dependencies:
+  zstd:
+    github: weirdbricks/zstd.cr
+    tag: v0.1.0
+```
+
+Or accept compatible releases with a version constraint instead:
 
 ```yaml
 dependencies:
@@ -39,7 +49,7 @@ dependencies:
     version: ~> 0.1.0
 ```
 
-Then run `shards install`.
+Then run `shards install`. See `CHANGELOG.md` for release notes.
 
 ## Usage
 
@@ -513,7 +523,7 @@ end
 | Repeat offsets | Yes | Yes (codes 1..3 emitted when they resolve to the match offset) |
 | Frame content size field | Parsed and checked | Emitted |
 | xxHash64 content checksum | Verified when enabled | Optional (`checksum: true` by default) |
-| Dictionaries | Raw content dictionaries: Yes (`dictionary:` keyword on decoders — offsets may reference dictionary bytes; nonzero dictionary id still raises `UnsupportedError`; formatted dictionaries pending) | Raw content dictionaries: Yes (history seeded from `dictionary:`; emits no dictionary id; frames stay standard) |
+| Dictionaries | Raw content and formatted (`0xEC30A437`) dictionaries via `dictionary:`: formatted dictionaries seed Huffman/FSE tables and repeat offsets, validate dictionary IDs, and expose metadata via `Zstd::Dictionary.parse` / `parsed_dictionary` / `dictionary_id` | Raw and formatted dictionaries: history and repeat offsets seeded from dictionary; formatted dictionaries emit the matching frame dictionary ID; frames stay self-describing apart from ID/content matches |
 | Streaming input (compress) / output (decompress) | Yes (`StreamingDecoder`: `feed`/`next_output`/`decompress_chunk`/`finish`/`end_input`/`close`, resumable headers/blocks, bounded history) | Yes (`StreamingEncoder`: `feed`/`feed_into`/`flush`/`flush_into`/`finish`/`finish_into`/`close`/`close_into`/`abandon`/`reset`, bounded output cap + resume cursor, IO overloads, `compress_to_io`) |
 | Open (never-finalized) frames | Yes (`end_input`/`close` => `Status::OpenEnded` at a flushed block boundary; strict `finish` rejects) | Yes (`flush` per boundary; `close`/`abandon` seal without final block/checksum) |
 | Streaming frame header / configurable window | n/a (parses any header; history bounded by declared window, capped by `max_window_size`) | Yes (unknown content size, non-single-segment; `window_size:`/`window_log:` 1 KiB..8 MiB, default 8 MiB, exposed as `#window_size`/`#window_descriptor`/`#window_log`) |
@@ -524,7 +534,7 @@ end
 
 Notes and limitations:
 
-- Raw content dictionaries are supported via `dictionary : Bytes? = nil` on `Zstd.compress`/`decompress`/`decompress_to_io`, `Encoder`/`Decoder`, `StreamingEncoder`/`StreamingDecoder`, and `LibZstd.create_cctx`/`create_dctx` (`CCtx`/`Dctx`). Dictionary bytes are treated as history preceding the frame output: they are never emitted, never counted in output/`max_size`/FCS, and never checksummed. Decoders accept offsets into the dictionary including overlapping copies across the dictionary/output boundary; while decoded output is at or below the frame window, offsets may address the whole dictionary, and the sliding history retains its last `window_size` bytes (after output exceeds the window, dictionary-only offsets raise `CorruptionError`). Encoders seed history from the window-bounded dictionary tail and emit only offsets within the declared window. A missing or wrong dictionary yields a clear `CorruptionError` (e.g. unmatched offset or checksum failure), never out-of-bounds behavior. Dictionary bytes are copied at construction, and `StreamingEncoder#reset` re-seeds them for the next frame. Formatted (magic-prefixed) dictionaries are not supported; a frame declaring a nonzero dictionary id raises `Zstd::UnsupportedError` (one-shot and streaming decoders alike); the encoders never emit a dictionary id.
+- Raw content dictionaries are supported via `dictionary : Bytes? = nil` on `Zstd.compress`/`decompress`/`decompress_to_io`, `Encoder`/`Decoder`, `StreamingEncoder`/`StreamingDecoder`, and `LibZstd.create_cctx`/`create_dctx` (`CCtx`/`Dctx`). Dictionary bytes are treated as history preceding the frame output: they are never emitted, never counted in output/`max_size`/FCS, and never checksummed. Decoders accept offsets into the dictionary including overlapping copies across the dictionary/output boundary; while decoded output is at or below the frame window, offsets may address the whole dictionary, and the sliding history retains its last `window_size` bytes (after output exceeds the window, dictionary-only offsets raise `CorruptionError`). Encoders seed history from the window-bounded dictionary tail and emit only offsets within the declared window. A missing or wrong dictionary yields a clear `CorruptionError` (e.g. unmatched offset or checksum failure), never out-of-bounds behavior. Dictionary bytes are copied at construction, and `StreamingEncoder#reset` re-seeds them for the next frame. Formatted dictionaries (magic `0xEC30A437`) are parsed by `Zstd::Dictionary.parse` into dictionary ID, Huffman tree, offset/match-length/literal-length FSE tables, three repeat offsets, and content; decoders seed Huffman/FSE tables and repeat offsets per frame so treeless literal blocks, repeat-mode sequence tables, and repeat-offset codes work from the first block, and validate the frame dictionary ID (absent/zero frame ID accepts any supplied dictionary; a nonzero frame ID requires a formatted dictionary with the matching ID; wrong ID raises `CorruptionError`; missing dictionary raises `UnsupportedError`). Encoders accept raw or formatted dictionaries (using content as history and repeat offsets, and emitting the formatted dictionary ID) but do not reuse dictionary entropy tables for emission. `parsed_dictionary`/`dictionary_id` expose metadata; `#dictionary` returns dictionary content.
 - The encoder favours a small, clear implementation over ratio: for
   sequences it picks, per symbol type and block, the cheapest of repeat,
   RLE, predefined, or custom normalized FSE tables (accuracy logs up to
@@ -779,7 +789,18 @@ this shard the migration is:
 - Delete the dynamic lib loader (`LibZstd`/`dlopen`-style binding
   resolution, `ZSTD_isError`-on-load checks, and any
   "libzstd not found" fallback path); add `zstd` as a normal shard
-  dependency and `require "zstd"`.
+  dependency pinned to the released tag and `require "zstd"`:
+
+  ```yaml
+  dependencies:
+    zstd:
+      github: weirdbricks/zstd.cr
+      tag: v0.1.0
+  ```
+
+  (`openrsync-crystal-core` has not yet added this dependency as of
+  v0.1.0 — it still probes libzstd dynamically — so the pin above is
+  the consumer-side follow-up to apply after this tag is pushed.)
 - Replace the loader's availability probe with `Zstd.available?`
   (always `true`), and remove every skip conditioned on libzstd
   presence (`skip "libzstd not available" unless ...` and friends):

@@ -218,6 +218,10 @@ describe "zstd raw dictionary missing and wrong dictionary errors" do
   it "still rejects nonzero dictionary ids with a raw dictionary configured" do
     # Single-segment frame with dictionary-id flag 1 and id 0xAB,
     # then one raw last block (mirrors decoder_spec's nonzero-id case).
+    # Issue #24: a supplied-but-wrong (raw) dictionary is a
+    # CorruptionError dictionary-ID mismatch; with no dictionary at
+    # all the pre-existing UnsupportedError is preserved (see
+    # formatted_dictionary_spec).
     io = IO::Memory.new
     io.write_bytes(Zstd::MAGIC, IO::ByteFormat::LittleEndian)
     io.write_byte(0x21_u8) # FCS flag 0 + single-segment + did flag 1
@@ -225,8 +229,13 @@ describe "zstd raw dictionary missing and wrong dictionary errors" do
     io.write_byte(5_u8)    # frame content size
     io.write_byte(0x29_u8) # last raw block header, size 5
     io.write("hello".to_slice)
-    assert_raises(Zstd::UnsupportedError) do
+    error = assert_raises(Zstd::CorruptionError) do
       Zstd.decompress(io.to_slice.dup, dictionary: dict_text)
+    end
+    assert(error.message.to_s.includes?("dictionary ID mismatch"),
+      "raw-dictionary mismatch message: #{error.message}")
+    assert_raises(Zstd::UnsupportedError) do
+      Zstd.decompress(io.to_slice.dup)
     end
   end
 end

@@ -8,10 +8,19 @@ module Zstd
     # tail bounded by the frame window (single-segment frames:
     # content size; otherwise the declared 8 MiB window), so
     # offsets may reference dictionary bytes; checksum and FCS
-    # cover the input only. The dictionary is not emitted and no
-    # dictionary id is written (raw dictionaries only; formatted
-    # dictionaries are issue #24).
+    # cover the input only. The dictionary is not emitted. Raw
+    # dictionaries write no dictionary id; formatted dictionaries
+    # write their ID in the frame header (issue #24) and seed the
+    # initial repeat offsets.
     getter dictionary : Bytes?
+    # Parsed form of `dictionary` (raw or formatted), or nil. For a
+    # formatted dictionary only its content is used as history and
+    # its ID is emitted in the frame header; its entropy tables are
+    # not reused for emission (frames are self-describing apart from
+    # the ID and content matches), and its repeat offsets seed the
+    # encoder's repeat state so repeat codes stay in lockstep with
+    # a decoder that initialized from the same dictionary.
+    getter parsed_dictionary : Dictionary?
 
     HASH_LOG             = 16
     HASH_SIZE            = 1 << HASH_LOG
@@ -69,7 +78,8 @@ module Zstd
       if @level < MIN_LEVEL || @level > MAX_LEVEL
         raise ArgumentError.new("invalid zstd compression level #{@level}")
       end
-      @dictionary = dictionary ? dictionary.dup : nil
+      @parsed_dictionary = Dictionary.parse(dictionary)
+      @dictionary = @parsed_dictionary.try(&.content)
       @frame_total_input = nil
     end
 
@@ -90,6 +100,20 @@ module Zstd
       @frame_total_input = nil
     end
 
+    # Dictionary ID to emit (formatted dictionaries only; 0 = none/raw).
+    def dictionary_id : UInt32
+      parsed = @parsed_dictionary
+      return 0_u32 unless parsed && parsed.formatted?
+      parsed.id
+    end
+
+    private def initial_repeats : {Int32, Int32, Int32}
+      parsed = @parsed_dictionary
+      return {1, 4, 8} unless parsed && parsed.formatted?
+      r = parsed.repeat_offsets
+      {r[0].to_i32, r[1].to_i32, r[2].to_i32}
+    end
+
     private def write_frame_header(io : IO, length : Int32) : Nil
       write_u32_le_value(io, MAGIC)
       size = length.to_u64
@@ -103,11 +127,13 @@ module Zstd
                  else
                    3_u8
                  end
+      did_flag = dictionary_id == 0 ? 0_u32 : 3_u32
       descriptor = ((fcs_flag.to_u32 << 6) |
                     (single_segment ? 0x20_u32 : 0_u32) |
-                    (@checksum ? 0x04_u32 : 0_u32)).to_u8
+                    (@checksum ? 0x04_u32 : 0_u32) | did_flag).to_u8
       io.write_byte(descriptor)
       io.write_byte(0x68_u8) unless single_segment
+      write_u32_le_value(io, dictionary_id) if did_flag != 0
       case fcs_flag
       when 0_u8
         io.write_byte(size.to_u8)
@@ -135,7 +161,7 @@ module Zstd
       # per symbol type so a later block can emit repeat-table mode
       # (mode 3) when that table is cheapest; they advance only
       # when a compressed block is actually emitted.
-      repeats = {1, 4, 8}
+      repeats = initial_repeats
       tables = SequencesState.new
       offset = 0
       while offset < data.size
