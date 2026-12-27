@@ -63,7 +63,17 @@ Hard constraints:
 - `src/zstd/encoder.cr` frame/block encoding, LZ77 match finder,
   sequence emission (custom/RLE/predefined/repeat FSE tables via
   `FSE.plan_encoding`, previous-block tables kept per frame for repeat
-  mode), raw/RLE/compressed block selection.
+  mode), raw/RLE/compressed block selection. Opt-in multithreading
+  (issue #39): `Encoder.new(workers:)` / `Zstd.compress(..., workers:)`
+  default 1 (unchanged single-thread path); for inputs >= 256 KiB and
+  workers > 1, input is split deterministically into contiguous chunks
+  of whole 128 KiB blocks (`min(workers, total_blocks)` chunks of
+  `ceil(total_blocks / workers)` blocks), each chunk encoded by a
+  Crystal `Thread` using standalone blocks (raw offset values, no
+  repeat FSE tables, fresh history; first chunk may seed dictionary),
+  block streams concatenated under one standard frame header with total
+  FCS/dictionary id and one whole-input checksum. Streaming/LibZstd
+  remain single-threaded. Specs: `spec/multithreading_spec.cr`.
 - `src/zstd/streaming_status.cr` shared streaming status vocabulary
   (issue #11): `Zstd::StreamingResult` module included by both
   `StreamingEncoder::Result` and `StreamingDecoder::Result`. Unified
@@ -186,7 +196,11 @@ Hard constraints:
   the `LibZstd` adapter specs (see that bullet above).
 - `bench/bench.cr` release benchmark (stdlib only, no minitest);
   `bench/compare.cr` and `bench/throughput.cr` compare sizes and
-  speed against the stock `zstd` CLI.
+  speed against the stock `zstd` CLI (both report single-thread and
+  opt-in multithreaded `workers` columns, with the stock default-worker
+  CLI column too; `benchmarks/bench_zstd_cr.cr --workers N` or
+  `ZSTD_WORKERS=N` emits `ours-mt` CSV rows aggregated into a
+  multithreaded section).
 - `scripts/interop.cr` runs the CLI interoperability specs
   (`crystal spec spec/interop_spec.cr`, warning + skips without the
   `zstd` CLI). Differential streaming verification beyond that lives

@@ -38,10 +38,11 @@ module ZstdCompare
     {% end %}
   end
 
-  def self.measure_ours(data : Bytes, level : Int32, reps : Int32) : Tuple(Int32, Float64, Float64, Bool)
+  def self.measure_ours(data : Bytes, level : Int32, reps : Int32,
+                        workers : Int32 = 1) : Tuple(Int32, Float64, Float64, Bool)
     compressed = Bytes.empty
     started = now
-    reps.times { compressed = Zstd.compress(data, level, true) }
+    reps.times { compressed = Zstd.compress(data, level: level, checksum: true, workers: workers) }
     compress_ms = (now - started).total_milliseconds / reps
     decoded = Bytes.empty
     started = now
@@ -50,10 +51,13 @@ module ZstdCompare
     {compressed.size, compress_ms, decompress_ms, decoded == data}
   end
 
-  def self.stock_compress(exe : String, data : Bytes, level : Int32) : Bytes
+  def self.stock_compress(exe : String, data : Bytes, level : Int32,
+                          threads : String = "-T1") : Bytes
     output = IO::Memory.new
     error = IO::Memory.new
-    status = Process.run(exe, ["-#{level}", "-T1", "-q", "-c"], input: IO::Memory.new(data),
+    args = ["-#{level}", "-q", "-c"]
+    args.insert(1, threads) unless threads.empty?
+    status = Process.run(exe, args, input: IO::Memory.new(data),
       output: output, error: error)
     unless status.success?
       raise "zstd failed (#{status.exit_code}): #{error}"
@@ -72,10 +76,11 @@ module ZstdCompare
     output.to_slice.dup
   end
 
-  def self.measure_stock(exe : String, data : Bytes, level : Int32, reps : Int32) : Tuple(Int32, Float64, Float64, Bool)
+  def self.measure_stock(exe : String, data : Bytes, level : Int32, reps : Int32,
+                         threads : String = "-T1") : Tuple(Int32, Float64, Float64, Bool)
     compressed = Bytes.empty
     started = now
-    reps.times { compressed = stock_compress(exe, data, level) }
+    reps.times { compressed = stock_compress(exe, data, level, threads) }
     compress_ms = (now - started).total_milliseconds / reps
     decoded = Bytes.empty
     started = now
@@ -84,9 +89,10 @@ module ZstdCompare
     {compressed.size, compress_ms, decompress_ms, decoded == data}
   end
 
-  def self.parse_args(args : Array(String)) : Tuple(Int32, Array(Int32))
+  def self.parse_args(args : Array(String)) : Tuple(Int32, Array(Int32), Int32)
     level = 3
     sizes = SIZES.dup
+    workers = 4
     i = 0
     while i < args.size
       case args[i]
@@ -96,12 +102,15 @@ module ZstdCompare
       when "--size"
         i += 1
         sizes = [(args[i]? || raise "--size needs a value").to_i]
+      when "--workers"
+        i += 1
+        workers = (args[i]? || raise "--workers needs a value").to_i
       else
         raise "unknown argument #{args[i]}"
       end
       i += 1
     end
-    {level, sizes}
+    {level, sizes, workers}
   end
 
   def self.print_stock_version(exe : String?) : Nil
@@ -115,43 +124,50 @@ module ZstdCompare
     end
   end
 
-  def self.report_row(exe : String?, name : String, data : Bytes, level : Int32, reps : Int32) : Bool
+  def self.report_row(exe : String?, name : String, data : Bytes, level : Int32,
+                      reps : Int32, workers : Int32 = 4) : Bool
     ours_size, ours_c, ours_d, ours_ok = measure_ours(data, level, reps)
+    _mt_size, ours_mt_c, _mt_d, mt_ok = measure_ours(data, level, reps, workers)
     stock_size = 0
     stock_c = 0.0
+    stock_mt_c = 0.0
     stock_d = 0.0
     stock_ok = true
     if exe
       stock_size, stock_c, stock_d, stock_ok = measure_stock(exe, data, level, reps)
+      _stock_mt_size, stock_mt_c, _stock_mt_d, stock_mt_ok =
+        measure_stock(exe, data, level, reps, "")
+      stock_ok = stock_ok && stock_mt_ok
     end
     ratio = ours_size.to_f / data.size.to_f
-    status = ours_ok && stock_ok ? "ok" : "MISMATCH"
-    STDOUT.puts "%12s %9d %6d %9d %9d %8.4fx %7.2fms %7.2fms %7.2fms %7.2fms %s" % [
+    status = ours_ok && mt_ok && stock_ok ? "ok" : "MISMATCH"
+    STDOUT.puts "%12s %9d %6d %9d %9d %8.4fx %7.2fms %7.2fms %7.2fms %7.2fms %7.2fms %7.2fms %s" % [
       name, data.size, level, ours_size, exe ? stock_size : 0, ratio,
-      ours_c, stock_c, ours_d, stock_d, status,
+      ours_c, ours_mt_c, stock_c, stock_mt_c, ours_d, stock_d, status,
     ]
-    ours_ok && stock_ok
+    ours_ok && mt_ok && stock_ok
   end
 
   def self.run(args : Array(String)) : Bool
     if args.includes?("--help") || args.includes?("-h")
-      STDOUT.puts "usage: compare [--level N] [--size BYTES]"
+      STDOUT.puts "usage: compare [--level N] [--size BYTES] [--workers N]"
       return true
     end
 
-    level, sizes = parse_args(args)
+    level, sizes, workers = parse_args(args)
     exe = Process.find_executable("zstd")
     print_stock_version(exe)
-    STDOUT.puts "%12s %9s %6s %9s %9s %9s %8s %8s %8s %8s %s" % [
-      "pattern", "input", "level", "ours", "stock", "ratio", "ours-c", "stock-c",
-      "ours-d", "stock-d", "status",
+    STDOUT.puts "ours-mt uses #{workers} worker(s); stock-c uses -T1 and stock-mt-c uses the CLI default"
+    STDOUT.puts "%12s %9s %6s %9s %9s %9s %9s %9s %9s %9s %9s %9s %s" % [
+      "pattern", "input", "level", "ours", "stock", "ratio", "ours-c", "ours-mt-c",
+      "stock-c", "stock-mt-c", "ours-d", "stock-d", "status",
     ]
 
     all_ok = true
     sizes.each do |size|
       PATTERNS.each do |name|
         reps = size <= 65_536 ? 5 : 3
-        all_ok = false unless report_row(exe, name, generate(name, size), level, reps)
+        all_ok = false unless report_row(exe, name, generate(name, size), level, reps, workers)
       end
     end
     STDOUT.puts "timings include zstd CLI process startup for stock; -d columns omit compression"

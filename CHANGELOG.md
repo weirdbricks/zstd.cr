@@ -13,6 +13,21 @@ human-readable record and is not read by the workflow.
 
 ## [Unreleased]
 
+### Added
+
+- Opt-in multithreaded one-shot compression (issue #39): `workers:` on
+  `Zstd.compress` and `Zstd::Encoder` (default `1` keeps the existing
+  single-threaded path and output unchanged). Large inputs (>= 256 KiB)
+  split deterministically into contiguous 128 KiB-block chunks encoded on
+  Crystal `Thread` workers as standalone blocks and concatenated into one
+  standard frame with total FCS and whole-input checksum. `workers < 1`
+  raises `ArgumentError`; streaming and `LibZstd` remain single-threaded.
+  Level-1 16 MiB text-like throughput reaches ~1,530 MB/s with 4 workers
+  versus ~854 MB/s for the default multithreaded stock CLI (issue #38).
+- Multithreaded columns in `bench/compare.cr`, `bench/throughput.cr`, and
+  the `benchmarks/` harness (`--workers N` / `ZSTD_WORKERS=N`, aggregated
+  as an `ours-mt` report section), plus `spec/multithreading_spec.cr`.
+
 ## [0.1.4] - 2026-12-27
 
 Performance parity release on top of v0.1.3. No public API or wire-format

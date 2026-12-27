@@ -75,15 +75,17 @@ module Zstd
   # history with bytes preceding the input; it is never emitted and
   # the checksum/FCS cover only `data`. See `Encoder`.
   def self.compress(data : Bytes, level : Int32 = DEFAULT_LEVEL,
-                    checksum : Bool = true, dictionary : Bytes? = nil) : Bytes
+                    checksum : Bool = true, dictionary : Bytes? = nil,
+                    workers : Int32 = 1) : Bytes
     Encoder.new(level: level, checksum: checksum,
-      dictionary: dictionary).compress(data)
+      dictionary: dictionary, workers: workers).compress(data)
   end
 
   def self.compress(data : String, level : Int32 = DEFAULT_LEVEL,
-                    checksum : Bool = true, dictionary : Bytes? = nil) : Bytes
+                    checksum : Bool = true, dictionary : Bytes? = nil,
+                    workers : Int32 = 1) : Bytes
     compress(data.to_slice, level: level, checksum: checksum,
-      dictionary: dictionary)
+      dictionary: dictionary, workers: workers)
   end
 
   # *dictionary* (optional raw-content dictionary) seeds match

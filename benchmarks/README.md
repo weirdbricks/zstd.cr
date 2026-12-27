@@ -54,11 +54,24 @@ for r in 1 2 3; do
   fi
 done
 
+# Optional multithreaded zstd.cr rows (4 workers), aggregated into a
+# "Multithreaded zstd.cr" section with single-thread vs mt speedups.
+for r in 1 2 3; do
+  /tmp/bench_zstd_cr --workers 4 1 3 9 > benchmarks/results/mt_${r}.csv
+done
+
 /tmp/bench_didactic_drunk_prealloc 3 > benchmarks/results/drunk_prealloc_1.csv
 
 crystal run benchmarks/aggregate.cr -- benchmarks/results \
   --out benchmarks/results/report.md
 ```
+
+`bench_zstd_cr` also accepts `ZSTD_WORKERS=4` instead of `--workers 4`.
+`aggregate.cr` recognizes `mt_*.csv` rows with lib name `ours-mt` and
+adds the multithreaded comparison table. The stock-CLI comparison
+scripts (`bench/compare.cr`, `bench/throughput.cr`) report both
+single-threaded and multithreaded zstd.cr columns alongside the stock
+CLI's `-T1` and default-worker columns (`--workers N`, default 4).
 
 Pass explicit levels to the harnesses if needed (for example
 `/tmp/bench_zstd_cr 3`). `aggregate.cr` takes the minimum time per

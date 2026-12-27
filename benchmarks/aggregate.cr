@@ -184,6 +184,31 @@ module BenchmarkReport
     end
   end
 
+  def self.append_multithreaded(lines : Array(String), ours : Table, mt : Table) : Nil
+    return if mt.empty?
+    lines << ""
+    lines << "## Multithreaded zstd.cr"
+    lines << ""
+    lines << "Compress speed with the opt-in worker count (`ours-mt` CSV rows) " \
+             "against the default single-threaded encoder; both use one standard frame."
+    lines << ""
+    lines << "| level | pattern | size | single c MB/s | mt c MB/s | speedup | single d MB/s | mt d MB/s |"
+    lines << "| --- | --- | --- | --- | --- | --- | --- | --- |"
+    keys = mt.keys.select { |key| ours.has_key?(key) }
+    keys.sort_by! { |key| {key[0], key[1], key[2]} }
+    keys.each do |key|
+      osamp = ours[key]
+      msamp = mt[key]
+      oc = mbps(key[2], osamp.compress_ms)
+      mc = mbps(key[2], msamp.compress_ms)
+      speedup = mc > 0 ? mc / oc : 0.0
+      lines << "| #{key[0]} | #{key[1]} | #{key[2]} | #{oc.round(1)} | " \
+               "#{mc.round(1)} | #{speedup.round(2)}x | " \
+               "#{mbps(key[2], osamp.decompress_ms).round(1)} | " \
+               "#{mbps(key[2], msamp.decompress_ms).round(1)} |"
+    end
+  end
+
   def self.append_level_table(lines : Array(String), ours : Table, drunk : Table, level : Int32) : Nil
     level_keys = ours.keys.select { |key| key[0] == level } +
                  drunk.keys.select { |key| key[0] == level }
@@ -213,7 +238,8 @@ module BenchmarkReport
     end
   end
 
-  def self.build_report(ours : Table, drunk : Table, prealloc : Table) : String
+  def self.build_report(ours : Table, drunk : Table, prealloc : Table,
+                        mt : Table = Table.new) : String
     lines = [] of String
     lines << "# zstd.cr (pure Crystal) vs didactic-drunk/zstd.cr (libzstd binding)"
     lines << ""
@@ -223,6 +249,7 @@ module BenchmarkReport
     levels = levels_for(ours, drunk)
     append_ratio_summary(lines, ours, drunk, levels)
     append_prealloc(lines, ours, prealloc)
+    append_multithreaded(lines, ours, mt)
     unless levels.empty?
       lines << ""
       lines << "## Full level tables"
@@ -237,10 +264,11 @@ module BenchmarkReport
     ours = load_lib(dir, "ours", "ours")
     drunk = load_lib(dir, "drunk", "drunk")
     prealloc = load_lib(dir, "drunk_prealloc", "drunk-prealloc")
-    if ours.empty? && drunk.empty? && prealloc.empty?
+    mt = load_lib(dir, "mt", "ours-mt")
+    if ours.empty? && drunk.empty? && prealloc.empty? && mt.empty?
       raise "no benchmark CSV files found in #{dir}"
     end
-    report = build_report(ours, drunk, prealloc)
+    report = build_report(ours, drunk, prealloc, mt)
     if out_path
       File.write(out_path, report)
       puts "wrote #{out_path}"

@@ -2,6 +2,12 @@ module Zstd
   class Encoder
     getter level : Int32
     getter? checksum : Bool
+    # Number of compression workers. `1` (the default) keeps the
+    # single-threaded path and byte-identical output. Values above 1
+    # split large one-shot inputs into deterministic contiguous chunks
+    # (whole 128 KiB blocks) compressed in parallel as independent
+    # blocks inside one standard frame.
+    getter workers : Int32
     # Raw-content dictionary configured for this encoder, if any
     # (copied at construction; never mutated, never emitted).
     # Match history on the first block is seeded with the dictionary
@@ -196,11 +202,17 @@ module Zstd
       end
     end
 
+    PARALLEL_MIN_SIZE = MAX_BLOCK_SIZE * 2
+
     def initialize(@level : Int32 = DEFAULT_LEVEL, @checksum : Bool = true,
-                   dictionary : Bytes? = nil)
+                   dictionary : Bytes? = nil, @workers : Int32 = 1)
       if @level < MIN_LEVEL || @level > MAX_LEVEL
         raise ArgumentError.new("invalid zstd compression level #{@level}")
       end
+      if @workers < 1
+        raise ArgumentError.new("invalid worker count #{@workers}: must be >= 1")
+      end
+      @standalone_blocks = false
       @parsed_dictionary = Dictionary.parse(dictionary)
       @dictionary = @parsed_dictionary.try(&.content)
       @frame_total_input = nil
@@ -230,6 +242,9 @@ module Zstd
     end
 
     def compress(data : Bytes) : Bytes
+      if @workers > 1 && data.size >= PARALLEL_MIN_SIZE
+        return compress_parallel(data)
+      end
       blocks = data.size // MAX_BLOCK_SIZE
       blocks += 1 if data.size % MAX_BLOCK_SIZE != 0
       io = IO::Memory.new(data.size + 64 + blocks * 3)
@@ -254,6 +269,99 @@ module Zstd
       io.to_slice
     ensure
       @frame_total_input = nil
+    end
+
+    # Deterministic block-aligned split compressed by a worker per
+    # contiguous chunk. Each chunk is encoded as a sequence of
+    # standalone blocks (no repeat-offset codes, no repeat FSE table
+    # mode, fresh match history per chunk; the first chunk may seed
+    # matches from the dictionary) and its block payloads are
+    # concatenated under one frame header/checksum. Output is valid for
+    # any decoder and deterministic for a given worker count.
+    private def compress_parallel(data : Bytes) : Bytes
+      total_blocks = (data.size + MAX_BLOCK_SIZE - 1) // MAX_BLOCK_SIZE
+      jobs = Math.min(@workers, total_blocks)
+      blocks_per_job = (total_blocks + jobs - 1) // jobs
+      ranges = [] of Tuple(Int32, Int32, Bool)
+      block = 0
+      while block < total_blocks
+        start = block * MAX_BLOCK_SIZE
+        stop = Math.min(data.size, (block + blocks_per_job) * MAX_BLOCK_SIZE)
+        ranges << {start, stop - start, stop >= data.size}
+        block += blocks_per_job
+      end
+
+      results = Array(Bytes?).new(ranges.size, nil)
+      errors = Array(Exception?).new(ranges.size, nil)
+      threads = [] of Thread
+      ranges.each_with_index do |range, idx|
+        start, length, is_last = range
+        threads << spawn_parallel_job(idx, start, length, is_last, data, results, errors)
+      end
+      threads.each(&.join)
+      errors.each do |ex|
+        raise ex if ex
+      end
+
+      io = IO::Memory.new(data.size + 64 + total_blocks * 3)
+      @frame_total_input = data.size.to_u64
+      write_frame_header(io, data.size)
+      results.each do |chunk_blocks|
+        io.write(chunk_blocks) if chunk_blocks
+      end
+      if @checksum
+        write_u32_le_value(io, (XXH64.digest(data) & 0xFFFF_FFFF_u64).to_u32)
+      end
+      io.to_slice
+    ensure
+      @frame_total_input = nil
+    end
+
+    # Worker entrypoint; the helper method gives each thread its own
+    # captured start/length/idx values (a loop-local closure would
+    # share the mutated loop variables between threads).
+    private def spawn_parallel_job(idx : Int32, start : Int32, length : Int32,
+                                   is_last : Bool, data : Bytes,
+                                   results : Array(Bytes?),
+                                   errors : Array(Exception?)) : Thread
+      Thread.new do
+        dict = idx == 0 ? @parsed_dictionary.try(&.bytes) : nil
+        enc = Encoder.new(level: @level, checksum: false,
+          dictionary: dict, workers: 1)
+        results[idx] = enc.encode_blocks_only(data[start, length], is_last)
+      rescue ex
+        errors[idx] = ex
+      end
+    end
+
+    # Encodes *data* into block payloads only (no frame header/checksum)
+    # for one parallel chunk, with Last_Block set only when
+    # *final_block* is true. Repeat-offset codes and repeat FSE tables
+    # are disabled so every emitted block is independent of decoder
+    # state carried from earlier chunks.
+    protected def encode_blocks_only(data : Bytes, final_block : Bool) : Bytes
+      blocks = data.size // MAX_BLOCK_SIZE
+      blocks += 1 if data.size % MAX_BLOCK_SIZE != 0
+      io = IO::Memory.new(data.size + 64 + blocks * 3)
+      @standalone_blocks = true
+      if data.size >= LONG_KEY_THRESHOLD
+        if @level <= 3
+          @key_mask = LONG_KEY_MASK
+          @match_start = 7
+        else
+          @key_mask = FULL_KEY_MASK
+          @match_start = 8
+        end
+      else
+        @key_mask = SHORT_KEY_MASK
+        @match_start = 5
+      end
+      @frame_total_input = data.size.to_u64
+      write_blocks(io, data, final_block)
+      io.to_slice
+    ensure
+      @frame_total_input = nil
+      @standalone_blocks = false
     end
 
     # Dictionary ID to emit (formatted dictionaries only; 0 = none/raw).
@@ -302,13 +410,13 @@ module Zstd
       end
     end
 
-    private def write_blocks(io : IO, data : Bytes) : Nil
+    private def write_blocks(io : IO, data : Bytes, final_block : Bool = true) : Nil
       if data.empty?
-        write_block_header(io, true, BlockType::RAW, 0)
+        write_block_header(io, final_block, BlockType::RAW, 0)
         return
       end
       if all_same_byte?(data)
-        write_rle_blocks(io, data)
+        write_rle_blocks(io, data, final_block)
         return
       end
       # Repeat-offset state is per frame (RFC 8878): it starts at
@@ -333,7 +441,7 @@ module Zstd
                joined[bias, data.size].copy_from(data)
                joined
              end
-      if history.empty? && write_special_paths(io, data, repeats, tables)
+      if history.empty? && write_special_paths(io, data, repeats, tables, final_block)
         return
       end
       hash_log = data.size <= 65_536 ? 16 : 17
@@ -352,7 +460,8 @@ module Zstd
       while offset < data.size
         chunk_size = Math.min(MAX_BLOCK_SIZE, data.size - offset)
         chunk = data[offset, chunk_size]
-        repeats, tables = write_chunk(io, chunk, offset + chunk_size >= data.size, repeats, tables,
+        last = final_block && offset + chunk_size >= data.size
+        repeats, tables = write_chunk(io, chunk, last, repeats, tables,
           full, bias + offset, head_ptr, prev_ptr, hash_shift, chain_mask, key_mask, match_start)
         offset += chunk_size
       end
@@ -360,41 +469,42 @@ module Zstd
 
     private def write_special_paths(io : IO, data : Bytes,
                                     repeats : {Int32, Int32, Int32},
-                                    tables : SequencesState) : Bool
+                                    tables : SequencesState,
+                                    final_block : Bool = true) : Bool
       period = periodic_period(data)
       if period > 0
-        write_periodic_blocks(io, data, period, repeats, tables)
+        write_periodic_blocks(io, data, period, repeats, tables, final_block)
         return true
       end
       if data.size >= FAST_PATH_MIN_SIZE && incompressible_large?(data)
-        write_raw_blocks(io, data)
+        write_raw_blocks(io, data, final_block)
         return true
       end
       fast = (data.size >= 65_536 && @level <= 3) ||
              (data.size >= 65_536 && data.size <= 131_072 && high_entropy?(data))
       if fast
-        write_fast_blocks(io, data, tables)
+        write_fast_blocks(io, data, tables, final_block)
         return true
       end
       false
     end
 
-    private def write_rle_blocks(io : IO, data : Bytes) : Nil
+    private def write_rle_blocks(io : IO, data : Bytes, final_block : Bool = true) : Nil
       offset = 0
       while offset < data.size
         chunk_size = Math.min(MAX_BLOCK_SIZE, data.size - offset)
-        last = offset + chunk_size >= data.size
+        last = final_block && offset + chunk_size >= data.size
         write_block_header(io, last, BlockType::RLE, chunk_size)
         io.write_byte(data[offset])
         offset += chunk_size
       end
     end
 
-    private def write_raw_blocks(io : IO, data : Bytes) : Nil
+    private def write_raw_blocks(io : IO, data : Bytes, final_block : Bool = true) : Nil
       offset = 0
       while offset < data.size
         chunk_size = Math.min(MAX_BLOCK_SIZE, data.size - offset)
-        last = offset + chunk_size >= data.size
+        last = final_block && offset + chunk_size >= data.size
         write_block_header(io, last, BlockType::RAW, chunk_size)
         io.write(data[offset, chunk_size])
         offset += chunk_size
@@ -441,7 +551,8 @@ module Zstd
 
     private def write_periodic_blocks(io : IO, data : Bytes, period : Int32,
                                       repeats : {Int32, Int32, Int32},
-                                      tables : SequencesState) : Nil
+                                      tables : SequencesState,
+                                      final_block : Bool = true) : Nil
       offset = 0
       first = true
       while offset < data.size
@@ -460,7 +571,7 @@ module Zstd
         sequences = Slice.new(@seq_ptr, @seq_count)
         compressed, new_repeats, new_tables = build_compressed_block(
           literals, sequences, repeats, tables, chunk_size, literals.size <= 16)
-        last = offset + chunk_size >= data.size
+        last = final_block && offset + chunk_size >= data.size
         if compressed && compressed.size < chunk_size
           write_block_header(io, last, BlockType::COMPRESSED, compressed.size)
           io.write(compressed)
@@ -749,7 +860,8 @@ module Zstd
     end
 
     private def write_fast_blocks(io : IO, data : Bytes, # ameba:disable Metrics/CyclomaticComplexity
-                                  tables : SequencesState) : Nil
+                                  tables : SequencesState,
+                                  final_block : Bool = true) : Nil
       hash_log = data.size <= 2_097_152 ? 16 : 17
       hash_shift = 64 - hash_log
       head = @match_head
@@ -779,7 +891,7 @@ module Zstd
       total_input = data.size
       while offset < total_input
         chunk_size = Math.min(MAX_BLOCK_SIZE, total_input - offset)
-        last = offset + chunk_size >= total_input
+        last = final_block && offset + chunk_size >= total_input
         chunk = data[offset, chunk_size]
         if all_same_byte?(chunk)
           write_block_header(io, last, BlockType::RLE, chunk_size)
@@ -807,12 +919,13 @@ module Zstd
           io.write(chunk)
         else
           literals = Slice.new(@lit_buf.to_unsafe, @lit_size)
-          compressed, new_tables = build_from_codes_fused(literals, count, tables,
+          block_tables = @standalone_blocks ? SequencesState.new : tables
+          compressed, new_tables = build_from_codes_fused(literals, count, block_tables,
             chunk_size, extras_bits, fast_seq_ptr)
           if compressed && new_tables && compressed.size < chunk_size
             write_block_header(io, last, BlockType::COMPRESSED, compressed.size)
             io.write(compressed)
-            tables = new_tables
+            tables = new_tables unless @standalone_blocks
           else
             write_block_header(io, last, BlockType::RAW, chunk_size)
             io.write(chunk)
@@ -1400,10 +1513,15 @@ module Zstd
       of_s.ensure(n, 32)
       ml_s.ensure(n, 53)
       extras_bits, new_repeats = compute_sequence_codes(sequences, n, repeats, ll_s, of_s, ml_s)
-      compressed, new_tables = build_from_codes(literals, n, tables, chunk_size, extras_bits, raw_literals_only)
+      block_tables = @standalone_blocks ? SequencesState.new : tables
+      compressed, new_tables = build_from_codes(literals, n, block_tables, chunk_size, extras_bits, raw_literals_only)
       return {nil, repeats, tables} unless compressed
       return {nil, repeats, tables} unless new_tables
-      {compressed, new_repeats, new_tables}
+      if @standalone_blocks
+        {compressed, repeats, SequencesState.new}
+      else
+        {compressed, new_repeats, new_tables}
+      end
     end
 
     private def build_from_codes(literals : Bytes, n : Int32,
@@ -1448,7 +1566,7 @@ module Zstd
       {io.to_slice, tables.with_tables(ll_plan.table, of_plan.table, ml_plan.table)}
     end
 
-    private def compute_sequence_codes(sequences : Slice(Sequence), n : Int32,
+    private def compute_sequence_codes(sequences : Slice(Sequence), n : Int32, # ameba:disable Metrics/CyclomaticComplexity
                                        repeats : {Int32, Int32, Int32},
                                        ll_s : SeqScratch, of_s : SeqScratch,
                                        ml_s : SeqScratch) : {Int32, {Int32, Int32, Int32}}
@@ -1500,8 +1618,12 @@ module Zstd
         end
         # Repeat-offset resolution inlined with plain locals (mirrors
         # the decoder's resolution and canonical update exactly).
+        # Standalone (parallel-block) mode always uses raw offsets so
+        # the block decodes independently of earlier chunks' state.
         offset = seq.offset
-        if ll_len == 0
+        if @standalone_blocks
+          offset_value = offset &+ 3
+        elsif ll_len == 0
           if offset == r2
             offset_value = 1
             r1, r2, r3 = r2, r1, r3
