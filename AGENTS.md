@@ -170,7 +170,8 @@ Hard constraints:
   still raise). Specs: `spec/libzstd_compat_spec.cr`. The file is
   self-contained (relative requires) until `src/zstd.cr` requires it.
 - `spec/spec_helper.cr` minitest setup and helpers (`bytes_of`,
-  `random_bytes`, `zstd_cli`, `zstd_cli_compress`, `zstd_cli_decompress`).
+  `random_bytes`, `zstd_cli`, `zstd_cli_compress`, `zstd_cli_decompress`);
+  `zstd_cli` returns nil when the CLI is absent or `ZSTD_SKIP_CLI=1`.
 - `spec/interop_spec.cr`, `spec/roundtrip_spec.cr`, `spec/error_spec.cr`
   integration, roundtrip/fuzz, and error specs.
 - `spec/streaming_encoder_spec.cr` / `spec/streaming_decoder_spec.cr`
@@ -182,8 +183,8 @@ Hard constraints:
   status transition, paired counts, alias predicates/enums, typed
   errors instead of statuses, `LibZstd` mapping). `spec/streaming_differential_spec.cr`
   differentially tests streaming (incl. flush/open-frame bytes)
-  against the `zstd` CLI; it skips without the CLI and honors
-  `ZSTD_SKIP_CLI=1` to disable all CLI use in the file.
+  against the `zstd` CLI; it skips without the CLI, and all
+  CLI-dependent specs honor `ZSTD_SKIP_CLI=1` through `zstd_cli`.
 - `spec/openrsync_wire_spec.cr` openrsync wire contract (issue #16):
   one persistent context across files, `MAX_DATA_COUNT` (16,383-byte)
   chunking, `flush` after each file, never-finalized open frames,
@@ -205,8 +206,8 @@ Hard constraints:
   (`crystal spec spec/interop_spec.cr`, warning + skips without the
   `zstd` CLI). Differential streaming verification beyond that lives
   in `spec/streaming_differential_spec.cr` (see above) -- CLI specs
-  must `skip "zstd CLI not installed" unless zstd_cli` and honor
-  `ZSTD_SKIP_CLI=1` where the file already does.
+  must `skip "zstd CLI not installed" unless zstd_cli`; because `zstd_cli`
+  returns nil when `ZSTD_SKIP_CLI=1`, that skips all CLI specs uniformly.
 
 ## Build, test, lint
 
@@ -256,7 +257,8 @@ Formatting is enforced separately with `just format-check`.
 - Tests run in parallel (`--parallel 4`), so keep state per-test and avoid
   shared mutable globals. Use deterministic seeds for random data.
 - CLI-dependent specs must `skip "zstd CLI not installed" unless zstd_cli` and
-  use the helper methods rather than invoking the CLI directly.
+  use the helper methods rather than invoking the CLI directly. The `zstd_cli`
+  helper returns nil when `ZSTD_SKIP_CLI=1`, so that disables all CLI specs.
 - `skip` raises, and `assert_raises` returns the caught exception.
 
 ## Format gotchas
