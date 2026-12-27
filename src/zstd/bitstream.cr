@@ -154,6 +154,15 @@ module Zstd
       @finished = nil
     end
 
+    # Rewinds the writer for reuse, keeping the allocated buffer.
+    # Any `Bytes` previously returned by `finish` is invalid afterwards.
+    def reset : Nil
+      @length = 0
+      @bit_buf = 0_u64
+      @bit_count = 0
+      @finished = nil
+    end
+
     def write_bits(value : UInt64, count : Int32) : Nil
       raise Error.new("bit writer already finished") if @finished
       raise ArgumentError.new("negative bit count") if count < 0

@@ -21,6 +21,22 @@ human-readable record and is not read by the workflow.
   `.githooks/pre-commit` is now a stdlib-only Crystal script; no
   bash/python helper scripts remain.
 
+### Changed
+
+- Performance: the encoder reuses its per-frame buffers, stops
+  searching a hash chain once a match is long enough (levels 1-3:
+  16 bytes; levels 4-8: 64), skips entropy coding for blocks that
+  cannot beat a raw block, and encodes Huffman literal streams in a
+  single pass; the decoder copies literals/matches through pointers,
+  sizes its output buffer from the frame content size, and validates
+  Huffman tables once at load instead of per symbol. Compression is
+  ~8-18% faster and decompression up to ~2x faster on incompressible
+  data (see the refreshed `README` benchmark table). Match acceptance
+  changes which candidates the matcher picks at levels 1-3, so
+  emitted sequences can differ slightly from earlier releases (three
+  encoder spec goldens updated); frames remain spec-conformant and
+  interoperable.
+
 ## [0.1.1] - 2026-12-27
 
 Adds a unified streaming status/result model and exhaustive

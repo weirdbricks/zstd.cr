@@ -486,7 +486,7 @@ describe Zstd::Encoder do
     compressed = Zstd::Encoder.new(3, true).compress(data)
     assert_equal data, Zstd.decompress(compressed), "offset one roundtrip"
     sequences = zstd_repeat_offset_sequences(compressed)
-    assert_equal([{1, 1, 1}, {1, 22, 19}, {0, 1, 1}], sequences,
+    assert_equal([{1, 1, 1}, {1, 20, 17}, {0, 1, 1}], sequences,
       "offset one emitted as repeat code 1")
   end
 
@@ -500,11 +500,11 @@ describe Zstd::Encoder do
     compressed = Zstd::Encoder.new(3, true).compress(data)
     assert_equal data, Zstd.decompress(compressed), "ll0 repeated offsets roundtrip"
     sequences = zstd_repeat_offset_sequences(compressed)
-    assert_equal([{8, 3, 8}, {8, 1, 8}, {0, 4131, 4128}, {0, 1, 8}, {0, 1, 4128}, {0, 1, 8}],
+    assert_equal([{8, 3, 8}, {8, 1, 8}, {0, 4019, 4016}, {0, 1, 8}, {0, 1, 4016}, {0, 1, 8}],
       sequences, "ll0 matches reuse repeat offsets")
     ll_zero = sequences.select { |seq| seq[0] == 0 }
-    assert_equal [4131, 1, 1, 1], ll_zero.map { |seq| seq[1] }, "ll0 offset values"
-    assert_equal [4128, 8, 4128, 8], ll_zero.map { |seq| seq[2] }, "ll0 resolved offsets"
+    assert_equal [4019, 1, 1, 1], ll_zero.map { |seq| seq[1] }, "ll0 offset values"
+    assert_equal [4016, 8, 4016, 8], ll_zero.map { |seq| seq[2] }, "ll0 resolved offsets"
   end
 
   it "handles zero literals with the r1 minus one rule" do
@@ -583,7 +583,7 @@ describe Zstd::Encoder do
     assert_equal data, Zstd.decompress(compressed), "ratio corpus roundtrip"
     sequences = zstd_repeat_offset_sequences(compressed)
     assert_equal 6, sequences.size, "ratio corpus sequence count"
-    assert_equal [3, 1, 16131, 1, 1, 1], sequences.map { |seq| seq[1] },
+    assert_equal [3, 1, 16019, 1, 1, 1], sequences.map { |seq| seq[1] },
       "ratio corpus offset values"
     # Explicit-only emission of these sequences was 58 bytes;
     # repeat codes bring the frame to 55 bytes.

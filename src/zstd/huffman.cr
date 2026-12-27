@@ -22,8 +22,12 @@ module Zstd::Huffman
     @packed : Array(UInt32)
 
     def initialize(@max_bits, @entries)
+      max_bits = @max_bits
       packed = Array(UInt32).new(@entries.size) do |i|
         entry = @entries[i]
+        unless Zstd::Huffman.valid_entry_bits?(entry.nb_bits, max_bits)
+          raise CorruptionError.new("invalid Huffman table entry")
+        end
         (entry.nb_bits.to_u32 << 8) | entry.symbol.to_u32
       end
       @packed = packed
@@ -59,7 +63,6 @@ module Zstd::Huffman
             index = ((word >> (start & 7)) & mask).to_u32
             entry = packed_ptr[index]
             nb_bits = (entry >> 8).to_i32
-            raise CorruptionError.new("invalid Huffman table entry") unless Zstd::Huffman.valid_entry_bits?(nb_bits, max_bits)
             dest[out_offset + i] = (entry & 0xFF_u32).to_u8
             cursor -= nb_bits
             if cursor < 0
@@ -89,7 +92,6 @@ module Zstd::Huffman
       index = peek_index_slow(ptr, data_size, cursor, max_bits, mask)
       entry = packed_ptr[index]
       nb_bits = (entry >> 8).to_i32
-      raise CorruptionError.new("invalid Huffman table entry") unless Zstd::Huffman.valid_entry_bits?(nb_bits, max_bits)
       symbol = (entry & 0xFF_u32).to_u8
       if nb_bits > cursor
         overread = true

@@ -119,6 +119,11 @@ module Zstd
       @match_head = nil
       @match_prev = nil
       @match_epoch = 0
+      @seqs = [] of Sequence
+      @lit_buf = Bytes.empty
+      @lit_size = 0
+      @writer = BitWriter.new
+      @block_io = IO::Memory.new
     end
 
     def compress(data : String) : Bytes
@@ -133,7 +138,7 @@ module Zstd
       if @checksum
         write_u32_le_value(io, (XXH64.digest(data) & 0xFFFF_FFFF_u64).to_u32)
       end
-      io.to_slice.dup
+      io.to_slice
     ensure
       @frame_total_input = nil
     end
@@ -310,6 +315,18 @@ module Zstd
       end
     end
 
+    # Stop searching for a longer match once one this long is found:
+    # deeper chain entries rarely pay for their probes at low levels.
+    private def match_accept_length : Int32
+      if @level <= 3
+        16
+      elsif @level <= 8
+        64
+      else
+        MAX_MATCH_LENGTH
+      end
+    end
+
     # Dictionary tail prepended as match-only history, bounded by
     # the effective frame window. Empty unless `first_block`.
     private def dictionary_history(first_block : Bool) : Bytes
@@ -364,8 +381,8 @@ module Zstd
                    joined
                  end
       len = chunk.size
-      literals = IO::Memory.new
-      sequences = [] of Sequence
+      @lit_size = 0
+      @seqs.clear
       hash_log = if combined.size <= 8_192
                    16
                  elsif combined.size <= 65_536
@@ -379,6 +396,7 @@ module Zstd
       data_ptr = combined.to_unsafe
       data_size = combined.size
       depth = chain_depth
+      accept = match_accept_length
       hist = combined.size - len
       max_offset_u64 = effective_max_offset_for(chunk)
       max_offset = max_offset_u64 > Int32::MAX.to_u64 ? Int32::MAX : max_offset_u64.to_i32
@@ -390,89 +408,80 @@ module Zstd
       end
       anchor = hist
       pos = hist
-      pos, anchor = scan_fast_matches(combined, literals, sequences,
-        data_ptr, data_size, fast_limit, anchor, pos,
-        head_ptr, prev_ptr, epoch, epoch_bits, hash_shift, depth, max_offset)
-      anchor = scan_tail_matches(combined, literals, sequences,
-        data_ptr, data_size, anchor, pos,
-        head_ptr, prev_ptr, epoch, epoch_bits, hash_shift, depth, max_offset)
-      return {nil, repeats, tables} if sequences.empty?
+      pos, anchor = scan_fast_matches(data_ptr, data_size, fast_limit, anchor, pos,
+        head_ptr, prev_ptr, epoch, epoch_bits, hash_shift, depth, max_offset, accept)
+      anchor = scan_tail_matches(data_ptr, data_size, anchor, pos,
+        head_ptr, prev_ptr, epoch, epoch_bits, hash_shift, depth, max_offset, accept)
+      return {nil, repeats, tables} if @seqs.empty?
       if anchor < data_size
-        literals.write(combined[anchor, data_size - anchor])
+        append_literals(data_ptr + anchor, data_size - anchor)
       end
-      build_compressed_block(literals.to_slice, sequences, repeats, tables)
+      build_compressed_block(Slice.new(@lit_buf.to_unsafe, @lit_size), @seqs, repeats, tables, len)
     end
 
-    private def scan_fast_matches(combined : Bytes, literals : IO::Memory,
-                                  sequences : Array(Sequence),
-                                  data_ptr : Pointer(UInt8), data_size : Int32,
+    private def scan_fast_matches(data_ptr : Pointer(UInt8), data_size : Int32,
                                   fast_limit : Int32, anchor : Int32, pos : Int32,
                                   head_ptr : Pointer(Int32), prev_ptr : Pointer(Int32),
                                   epoch : Int32, epoch_bits : Int32, hash_shift : Int32,
-                                  depth : Int32, max_offset : Int32) : {Int32, Int32}
+                                  depth : Int32, max_offset : Int32, accept : Int32) : {Int32, Int32}
       while pos < fast_limit
         key = (data_ptr + pos).as(UInt32*)[0]
         h = hash_key(key, hash_shift)
-        candidate = candidate_for(head_ptr[h], epoch)
-        if candidate >= 0
-          match_pos, match_len = find_match(data_ptr, data_size, pos, key, candidate, prev_ptr, depth, max_offset)
-        else
-          match_pos = -1
-          match_len = 2
-        end
+        head_value = head_ptr[h]
+        candidate = (head_value >> 24) == epoch ? (head_value & 0x00FF_FFFF) - 1 : -1
         prev_ptr[pos] = candidate
         head_ptr[h] = epoch_bits | (pos + 1)
-        if match_pos >= 0
-          lit_len = pos - anchor
-          literals.write(combined[anchor, lit_len]) if lit_len > 0
-          sequences << Sequence.new(lit_len, pos - match_pos, match_len)
-          insert_end = pos + match_len
-          limit = insert_end < fast_limit ? insert_end : fast_limit
-          i = pos + 1
-          while i < limit
-            key = (data_ptr + i).as(UInt32*)[0]
-            hash = hash_key(key, hash_shift)
-            prev_ptr[i] = candidate_for(head_ptr[hash], epoch)
-            head_ptr[hash] = epoch_bits | (i + 1)
-            i += 1
+        if candidate >= 0
+          match_pos, match_len = find_match(data_ptr, data_size, pos, key, candidate, prev_ptr, depth, max_offset, accept)
+          if match_pos >= 0
+            lit_len = pos - anchor
+            append_literals(data_ptr + anchor, lit_len) if lit_len > 0
+            @seqs << Sequence.new(lit_len, pos - match_pos, match_len)
+            insert_end = pos + match_len
+            limit = insert_end < fast_limit ? insert_end : fast_limit
+            i = pos + 1
+            while i < limit
+              key = (data_ptr + i).as(UInt32*)[0]
+              hash = hash_key(key, hash_shift)
+              head_value = head_ptr[hash]
+              prev_ptr[i] = (head_value >> 24) == epoch ? (head_value & 0x00FF_FFFF) - 1 : -1
+              head_ptr[hash] = epoch_bits | (i + 1)
+              i += 1
+            end
+            pos = insert_end
+            anchor = pos
+            next
           end
-          pos = insert_end
-          anchor = pos
-        else
-          pos += 1
         end
+        pos += 1
       end
       {pos, anchor}
     end
 
-    private def scan_tail_matches(combined : Bytes, literals : IO::Memory,
-                                  sequences : Array(Sequence),
-                                  data_ptr : Pointer(UInt8), data_size : Int32,
+    private def scan_tail_matches(data_ptr : Pointer(UInt8), data_size : Int32,
                                   anchor : Int32, pos : Int32,
                                   head_ptr : Pointer(Int32), prev_ptr : Pointer(Int32),
                                   epoch : Int32, epoch_bits : Int32, hash_shift : Int32,
-                                  depth : Int32, max_offset : Int32) : Int32
+                                  depth : Int32, max_offset : Int32, accept : Int32) : Int32
       while pos < data_size - 2
         key = data_ptr[pos].to_u32 | (data_ptr[pos + 1].to_u32 << 8) | (data_ptr[pos + 2].to_u32 << 16)
         h = hash_key(key, hash_shift)
-        candidate = candidate_for(head_ptr[h], epoch)
-        if candidate >= 0
-          match_pos, match_len = find_match(data_ptr, data_size, pos, key, candidate, prev_ptr, depth, max_offset)
-        else
-          match_pos = -1
-          match_len = 2
-        end
+        head_value = head_ptr[h]
+        candidate = (head_value >> 24) == epoch ? (head_value & 0x00FF_FFFF) - 1 : -1
         prev_ptr[pos] = candidate
         head_ptr[h] = epoch_bits | (pos + 1)
-        if match_pos >= 0
-          lit_len = pos - anchor
-          literals.write(combined[anchor, lit_len]) if lit_len > 0
-          sequences << Sequence.new(lit_len, pos - match_pos, match_len)
-          pos += match_len
-          anchor = pos
-        else
-          pos += 1
+        if candidate >= 0
+          match_pos, match_len = find_match(data_ptr, data_size, pos, key, candidate, prev_ptr, depth, max_offset, accept)
+          if match_pos >= 0
+            lit_len = pos - anchor
+            append_literals(data_ptr + anchor, lit_len) if lit_len > 0
+            @seqs << Sequence.new(lit_len, pos - match_pos, match_len)
+            pos += match_len
+            anchor = pos
+            next
+          end
         end
+        pos += 1
       end
       anchor
     end
@@ -480,6 +489,23 @@ module Zstd
     @[AlwaysInline]
     private def candidate_for(head_value : Int32, epoch : Int32) : Int32
       (head_value >> 24) == epoch ? (head_value & 0x00FF_FFFF) - 1 : -1
+    end
+
+    @[AlwaysInline]
+    private def append_literals(src : Pointer(UInt8), n : Int32) : Nil
+      return if n <= 0
+      size = @lit_size
+      needed = size + n
+      if needed > @lit_buf.size
+        new_size = @lit_buf.size * 2
+        new_size = 4096 if new_size < 4096
+        new_size = needed if new_size < needed
+        bigger = Bytes.new(new_size)
+        bigger.to_unsafe.copy_from(@lit_buf.to_unsafe, size) if size > 0
+        @lit_buf = bigger
+      end
+      (@lit_buf.to_unsafe + size).copy_from(src, n)
+      @lit_size = needed
     end
 
     @[AlwaysInline]
@@ -514,31 +540,27 @@ module Zstd
     @[AlwaysInline]
     private def find_match(data : Pointer(UInt8), size : Int32, pos : Int32, pos_key : UInt32,
                            candidate : Int32, prev : Pointer(Int32), depth : Int32,
-                           max_offset : Int32 = MAX_OFFSET) : {Int32, Int32}
+                           max_offset : Int32 = MAX_OFFSET, accept : Int32 = 1 << 30) : {Int32, Int32}
       best_pos = -1
       best_len = 2
       remaining = size - pos
       max_len = remaining < MAX_MATCH_LENGTH ? remaining : MAX_MATCH_LENGTH
+      accept_limit = max_len < accept ? max_len : accept
       steps = 0
       pos_ptr = data + pos
       pos_key_masked = pos_key & 0x00FF_FFFF_u32
       pos_best_byte = 0_u8
       while candidate >= 0 && steps < depth
         cand_ptr = data + candidate
-        cand_word = cand_ptr.as(UInt32*)[0]
-        if (cand_word & 0x00FF_FFFF_u32) == pos_key_masked
-          unless best_len >= 3 && cand_ptr[best_len] != pos_best_byte
-            offset = pos - candidate
-            if offset <= max_offset
-              start = max_len >= 4 && cand_word == pos_key ? 4 : 3
-              len = extend_match(data, candidate, pos, start, max_len)
-              if len > best_len
-                best_len = len
-                best_pos = candidate
-                break if best_len >= max_len
-                pos_best_byte = pos_ptr[best_len]
-              end
-            end
+        if (cand_ptr.as(UInt32*)[0] & 0x00FF_FFFF_u32) == pos_key_masked &&
+           pos - candidate <= max_offset &&
+           (best_len < 3 || cand_ptr[best_len] == pos_best_byte)
+          len = extend_match(data, candidate, pos, 3, max_len)
+          if len > best_len
+            best_len = len
+            best_pos = candidate
+            break if best_len >= accept_limit
+            pos_best_byte = pos_ptr[best_len]
           end
         end
         candidate = prev[candidate]
@@ -666,7 +688,8 @@ module Zstd
 
     private def build_compressed_block(literals : Bytes, sequences : Array(Sequence),
                                        repeats : {Int32, Int32, Int32},
-                                       tables : SequencesState) : {Bytes?, {Int32, Int32, Int32}, SequencesState}
+                                       tables : SequencesState,
+                                       chunk_size : Int32) : {Bytes?, {Int32, Int32, Int32}, SequencesState}
       n = sequences.size
       return {nil, repeats, tables} if n == 0
       ll_codes = Array(Int32).new(n, 0)
@@ -683,6 +706,7 @@ module Zstd
       ml_extras_ptr = ml_extras.to_unsafe
       r1, r2, r3 = repeats
       sequences_ptr = sequences.to_unsafe
+      extras_bits = 0
       i = 0
       while i < n
         seq = sequences_ptr[i]
@@ -691,6 +715,7 @@ module Zstd
         offset_value = offset_value_for(seq.offset, seq.literals_length, r1, r2, r3)
         r1, r2, r3 = updated_repeats(offset_value, seq.literals_length, r1, r2, r3)
         of_code, of_bits, of_extra = of_code_for(offset_value)
+        extras_bits += ll_bits + ml_bits + of_bits
         ll_codes_ptr[i] = ll_code
         ll_extras_ptr[i] = {ll_extra, ll_bits}
         ml_codes_ptr[i] = ml_code
@@ -699,6 +724,15 @@ module Zstd
         of_extras_ptr[i] = {of_extra, of_bits}
         i += 1
       end
+      io = @block_io
+      io.clear
+      write_best_literals_section(io, literals)
+      # Lower bound on the sequences section: the extra bits written
+      # verbatim plus a conservative floor for the FSE state/update
+      # bits and headers. When even that floor cannot beat the raw
+      # block, skip entropy coding entirely (the caller emits raw).
+      floor = io.bytesize + ((extras_bits + 7) >> 3) + (n * 3) // 2 + 32
+      return {nil, repeats, tables} if floor >= chunk_size
       ll_plan = FSE.plan_encoding(ll_codes, 35, 9,
         FSE::DecodeTable.predefined_literals_length, tables.ll_table)
       of_plan = FSE.plan_encoding(of_codes, 31, 8,
@@ -714,7 +748,8 @@ module Zstd
       ll_updates_ptr = ll_updates.to_unsafe
       of_updates_ptr = of_updates.to_unsafe
       ml_updates_ptr = ml_updates.to_unsafe
-      writer = BitWriter.new
+      writer = @writer
+      writer.reset
       i = n - 1
       while i >= 0
         ll_extra, ll_bits = ll_extras_ptr[i]
@@ -744,13 +779,11 @@ module Zstd
       writer.write_bits_fast(of_state.to_u64, of_log)
       writer.write_bits_fast(ll_state.to_u64, ll_log)
       bitstream = writer.finish
-      io = IO::Memory.new
-      write_best_literals_section(io, literals)
       write_sequences_header(io, n)
       write_sequence_tables(io, ll_plan, of_plan, ml_plan)
       io.write(bitstream)
       new_tables = tables.with_tables(ll_plan.table, of_plan.table, ml_plan.table)
-      {io.to_slice.dup, {r1, r2, r3}, new_tables}
+      {io.to_slice, {r1, r2, r3}, new_tables}
     end
 
     # Sequences section header byte: LL mode bits [7:6], offset
@@ -867,23 +900,22 @@ module Zstd
       regen = literals.size
       segment = (regen + 3) // 4
       last_segment = regen - 3 * segment
-      size0 = huffman_stream_size(literals[0, segment], lengths)
-      size1 = huffman_stream_size(literals[segment, segment], lengths)
-      size2 = huffman_stream_size(literals[2 * segment, segment], lengths)
-      size3 = huffman_stream_size(literals[3 * segment, last_segment], lengths)
-      largest = Math.max(Math.max(size0, size1), Math.max(size2, size3))
-      return if largest > 0xFFFF
-      comp = tree.size + 6 + size0 + size1 + size2 + size3
-      header_size = huffman_four_stream_header_size(regen, comp)
-      return if header_size.nil?
-      return if header_size + comp >= best_size
       streams = [
         table.encode_stream(literals[0, segment]),
         table.encode_stream(literals[segment, segment]),
         table.encode_stream(literals[2 * segment, segment]),
         table.encode_stream(literals[3 * segment, last_segment]),
       ]
-      comp = tree.size + 6 + streams.sum(&.size)
+      size0 = streams[0].size
+      size1 = streams[1].size
+      size2 = streams[2].size
+      size3 = streams[3].size
+      largest = Math.max(Math.max(size0, size1), Math.max(size2, size3))
+      return if largest > 0xFFFF
+      comp = tree.size + 6 + size0 + size1 + size2 + size3
+      header_size = huffman_four_stream_header_size(regen, comp)
+      return if header_size.nil?
+      return if header_size + comp >= best_size
       huffman_four_stream_section(regen, tree, streams, comp, header_size)
     end
 

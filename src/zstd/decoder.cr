@@ -113,7 +113,7 @@ module Zstd
         @seed_size = seed.size
         initial = @seed_size
         if fcs = @fcs
-          reserve = fcs > 1_048_576_u64 ? 1_048_576 : fcs.to_i32
+          reserve = fcs > 16_777_216_u64 ? 16_777_216 : fcs.to_i32
           initial += reserve
         end
         @buffer = Bytes.new(initial + 8)
@@ -221,11 +221,15 @@ module Zstd
 
       @[AlwaysInline]
       def append_slice(bytes : Bytes) : Nil
-        n = bytes.size
-        return if n == 0
+        append_slice(bytes.to_unsafe, bytes.size)
+      end
+
+      @[AlwaysInline]
+      def append_slice(src : Pointer(UInt8), n : Int32) : Nil
+        return if n <= 0
         check_additional(n.to_i64)
         ensure_capacity(n)
-        @buffer[@size, n].copy_from(bytes)
+        (@buffer.to_unsafe + @size).copy_from(src, n)
         @size += n
       end
 
@@ -246,8 +250,8 @@ module Zstd
         if offset <= @size
           dest = @size
           src = dest - offset
+          buf = @buffer.to_unsafe
           if offset >= 8
-            buf = @buffer.to_unsafe
             i = 0
             while i < length
               (buf + dest + i).as(UInt64*)[0] = (buf + src + i).as(UInt64*)[0]
@@ -256,13 +260,13 @@ module Zstd
           elsif length <= 32
             copy_short_match(dest, src, offset, length)
           elsif offset >= length
-            @buffer[dest, length].copy_from(@buffer[src, length])
+            (buf + dest).copy_from(buf + src, length)
           else
-            @buffer[dest, offset].copy_from(@buffer[src, offset])
+            (buf + dest).copy_from(buf + src, offset)
             filled = offset
             while filled < length
               take = Math.min(filled, length - filled)
-              @buffer[dest + filled, take].copy_from(@buffer[dest, take])
+              (buf + dest + filled).copy_from(buf + dest, take)
               filled += take
             end
           end
@@ -889,7 +893,7 @@ module Zstd
         end
         ll_count = ll_len
         if ll_count > 0
-          state.append_slice(literals[lit_cursor, ll_count])
+          state.append_slice(literals.to_unsafe + lit_cursor, ll_count)
           lit_cursor += ll_count
         end
         check_sequence_offset(offset, state, has_dict, window_size)
