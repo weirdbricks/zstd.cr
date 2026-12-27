@@ -163,12 +163,18 @@ describe Zstd::Decoder do
   it "decodes CLI-generated frames for common inputs and levels" do
     skip "zstd CLI not installed" unless zstd_cli
     zstd_decoder_cli_inputs.each do |input|
+      data = input[:data]
       args_list = [[] of String, ["--no-check"], ["-1"], ["-3"], ["-9"], ["-19"],
-                   ["--content-size"], ["--no-check", "--content-size"]]
+                   ["--content-size", "--stream-size=#{data.size}"],
+                   ["--no-check", "--content-size", "--stream-size=#{data.size}"]]
       args_list.each do |args|
-        frame = zstd_cli_compress(input[:data], args)
-        assert_equal input[:data], Zstd::Decoder.new.decompress(frame),
+        frame = zstd_cli_compress(data, args)
+        assert_equal data, Zstd::Decoder.new.decompress(frame),
           "input=#{input[:name]} args=#{args.inspect}"
+        if args.includes?("--content-size")
+          assert_equal data.size.to_u64, Zstd.frame_info(frame).frame_content_size,
+            "input=#{input[:name]} args=#{args.inspect} FCS"
+        end
       end
     end
   end
@@ -181,15 +187,21 @@ describe Zstd::Decoder do
              else
                Bytes.new(size) { |i| ((i * 37 + 11) % 256).to_u8 }
              end
-      [["-3"], ["-3", "--content-size"], ["--no-check"]].each do |args|
+      [["-3"], ["-3", "--content-size", "--stream-size=#{size}"], ["--no-check"]].each do |args|
         frame = zstd_cli_compress(data, args)
         assert_equal data, Zstd::Decoder.new.decompress(frame),
           "size=#{size} args=#{args.inspect}"
+        if args.includes?("--content-size")
+          assert_equal size.to_u64, Zstd.frame_info(frame).frame_content_size,
+            "size=#{size} args=#{args.inspect} FCS"
+        end
       end
     end
     random = random_bytes(70_000, 88_u64)
-    frame = zstd_cli_compress(random, ["-3", "--content-size"])
+    frame = zstd_cli_compress(random, ["-3", "--content-size", "--stream-size=#{random.size}"])
     assert_equal random, Zstd::Decoder.new.decompress(frame)
+    assert_equal random.size.to_u64, Zstd.frame_info(frame).frame_content_size,
+      "random content size"
   end
 
   it "decodes CLI frames without checksums" do
