@@ -339,6 +339,86 @@ describe "Zstd::LibZstd Dctx decompress_stream" do
     dctx.free
   end
 
+  it "returns nonzero parser hints for partial magic and header" do
+    data = bytes_of("partial header payload " * 50)
+    compressed = Zstd.compress(data)
+    header_size = Zstd.frame_info(compressed).header_size
+
+    dctx = Zstd::LibZstd.create_dctx
+    out_buf = Zstd::LibZstd::OutBuffer.new(Bytes.new(64))
+    partial_magic = dctx.decompress_stream(out_buf,
+      Zstd::LibZstd::InBuffer.new(compressed[0, 2]))
+    assert(partial_magic.needs_input?, "partial magic awaits input")
+    assert_equal(2, partial_magic.suggested_input_size,
+      "partial magic hint is remaining magic bytes")
+    dctx.reset
+
+    partial_header = dctx.decompress_stream(out_buf,
+      Zstd::LibZstd::InBuffer.new(compressed[0, 4]))
+    assert(partial_header.needs_input?, "magic-only frame awaits header")
+    assert(partial_header.suggested_input_size > 0,
+      "partial header hint is nonzero")
+    dctx.reset
+
+    partial_header_tail = dctx.decompress_stream(out_buf,
+      Zstd::LibZstd::InBuffer.new(compressed[0, header_size - 1]))
+    assert(partial_header_tail.needs_input?, "short frame header awaits input")
+    assert(partial_header_tail.suggested_input_size > 0,
+      "partial frame header hint is nonzero")
+    dctx.free
+  end
+
+  it "returns nonzero parser hints for partial block header and payload" do
+    data = bytes_of("partial block payload " * 100)
+    compressed = Zstd.compress(data)
+    header_size = Zstd.frame_info(compressed).header_size
+
+    dctx = Zstd::LibZstd.create_dctx
+    out_buf = Zstd::LibZstd::OutBuffer.new(Bytes.new(64))
+    partial_block_header = dctx.decompress_stream(out_buf,
+      Zstd::LibZstd::InBuffer.new(compressed[0, header_size + 1]))
+    assert(partial_block_header.needs_input?, "partial block header awaits input")
+    assert_equal(2, partial_block_header.suggested_input_size,
+      "partial block header hint is remaining block header bytes")
+    dctx.reset
+
+    # Block header is 3 bytes; offer it plus one byte of payload.
+    payload_len = compressed.size - (header_size + 3)
+    assert(payload_len > 1, "test frame has a multi-byte block payload")
+    partial_payload = dctx.decompress_stream(out_buf,
+      Zstd::LibZstd::InBuffer.new(compressed[0, header_size + 4]))
+    assert(partial_payload.needs_input?, "partial block payload awaits input")
+    assert(partial_payload.suggested_input_size > 0,
+      "partial block payload hint is nonzero")
+    dctx.free
+  end
+
+  it "returns nonzero hints while output-full with exhausted input" do
+    data = bytes_of("output full exhausted input " * 200)
+    compressed = Zstd.compress(data)
+    dctx = Zstd::LibZstd.create_dctx
+    out_data = Bytes.new(64)
+    out_buf = Zstd::LibZstd::OutBuffer.new(out_data)
+    inn = Zstd::LibZstd::InBuffer.new(compressed)
+    steps = 0
+    result = dctx.decompress_stream(out_buf, inn)
+    assert(result.output_full?, "small output window backpressures")
+    assert_equal(0, result.remaining_input(inn), "input exhausted")
+    assert(result.suggested_input_size > 0, "output-full hint is nonzero")
+    while result.output_full?
+      steps += 1
+      flunk("output drain did not terminate") if steps > 10_000
+      out_buf.reset
+      result = dctx.decompress_stream(out_buf,
+        Zstd::LibZstd::InBuffer.new(Bytes.empty))
+      if result.output_full?
+        assert(result.suggested_input_size > 0,
+          "empty-input drain hint is nonzero")
+      end
+    end
+    dctx.free
+  end
+
   it "handles output-full with empty-input drains" do
     data = random_bytes(200_000, 3_u64)
     compressed = Zstd.compress(data)
@@ -423,6 +503,9 @@ describe "Zstd::LibZstd Dctx decompress_stream" do
     result = lax.end_input(dout_buf)
     assert_equal(Zstd::LibZstd::Dctx::Status::OpenEnded, result.status,
       "open end accepted")
+    assert(result.terminal?, "open end is terminal")
+    assert_equal(0, result.suggested_input_size,
+      "terminal open-ended hint is zero like frame completion")
     lax.free
   end
 

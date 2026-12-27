@@ -337,7 +337,7 @@ dctx = Zstd::LibZstd.create_dctx
 dout_buf = Zstd::LibZstd::OutBuffer.new(Bytes.new(Zstd::LibZstd.dstream_out_size))
 dinn = Zstd::LibZstd::InBuffer.new(compressed)
 result = dctx.decompress_stream(dout_buf, dinn) # repeat while !result.frame_complete?
-result.suggested_input_size # => 0 at frame completion, like the C return
+result.suggested_input_size # => 0 at frame completion (and open-ended end), like the C return; nonzero parser hint otherwise
 dctx.free
 ```
 
@@ -350,7 +350,10 @@ The name mapping is mechanical: `ZSTD_createCCtx` →
 `ZSTD_getErrorName` → `LibZstd.is_error(err)` /
 `LibZstd.get_error_name(err)`. `compress_stream2` returns bytes still
 to flush (`0` when drained/complete); `End` absorbs any remaining
-input first, exactly like `ZSTD_e_end`. Contexts are reusable after
+input first, exactly like `ZSTD_e_end`. `decompress_stream` reports
+`suggested_input_size` as `0` for terminal states (`FrameComplete`
+and `OpenEnded`) and a nonzero parser-specific input hint for
+nonterminal states (`Hint` and `OutputFull`). Contexts are reusable after
 `reset` (required after `End`, `finish`, or an error); `set_level`
 applies from the next frame. Suggested buffer sizes:
 `cstream_out_size` is 131,591 and `dstream_out_size` is 131,072 —
