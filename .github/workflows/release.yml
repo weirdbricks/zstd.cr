@@ -9,7 +9,24 @@ permissions:
   contents: write
 
 jobs:
+  checks:
+    name: Test, lint, and format
+    runs-on: ubuntu-latest
+    container: crystallang/crystal:1.22.2-alpine
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Install shards and zstd CLI
+        run: apk add --no-cache zstd && shards install
+      - name: Run specs
+        run: crystal spec
+      - name: Check formatting
+        run: crystal tool format src spec bench scripts benchmarks --check
+      - name: Run ameba
+        run: crystal lib/ameba/bin/ameba.cr
+
   release:
+    needs: checks
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository

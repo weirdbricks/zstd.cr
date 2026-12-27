@@ -396,8 +396,9 @@ Formatting is enforced separately with `just format-check`.
 
 Tags must be `v<version>` matching `version:` in `shard.yml` exactly; the
 release workflow (`.github/workflows/release.yml`, triggered on `v*` tag
-pushes) checks `GITHUB_REF_NAME = v${version}` before creating or
-updating the GitHub release, and generates its release notes from commits
+pushes) runs the test, lint, and format checks and checks
+`GITHUB_REF_NAME = v${version}` before creating or updating the GitHub
+release, and generates its release notes from commits
 (`gh release create/edit --generate-notes`) — it does not read
 `CHANGELOG.md`. Manual release checklist:
 

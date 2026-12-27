@@ -13,6 +13,10 @@ human-readable record and is not read by the workflow.
 
 ## [Unreleased]
 
+### Fixed
+
+- Release publication is gated on the test, lint, and format checks (issue #59): the release workflow runs `crystal spec`, the formatting check, and ameba before verifying the tag/version match and creating or updating the GitHub release, so a failing tag cannot publish a release.
+
 ## [0.2.0] - 2026-12-27
 
 Minor release on top of v0.1.4 adding opt-in multithreaded one-shot
