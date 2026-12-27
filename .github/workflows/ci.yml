@@ -26,6 +26,6 @@ jobs:
       - name: Install shards
         run: shards install
       - name: Check formatting
-        run: crystal tool format src spec bench scripts --check
+        run: crystal tool format src spec bench scripts benchmarks --check
       - name: Run ameba
         run: crystal lib/ameba/bin/ameba.cr

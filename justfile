@@ -23,10 +23,10 @@ lint:
     ameba
 
 format:
-    crystal tool format src spec bench scripts
+    crystal tool format src spec bench scripts benchmarks
 
 format-check:
-    crystal tool format --check src spec bench scripts
+    crystal tool format --check src spec bench scripts benchmarks
 
 bench:
     crystal run bench/bench.cr --release

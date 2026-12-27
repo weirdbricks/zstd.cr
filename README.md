@@ -388,8 +388,8 @@ shards install
 just test            # build once, run specs in parallel
 just test-serial     # build once, run specs serially
 just lint            # ameba
-just format          # crystal tool format src spec bench scripts
-just format-check    # crystal tool format --check src spec bench scripts
+just format          # crystal tool format src spec bench scripts benchmarks
+just format-check    # crystal tool format --check src spec bench scripts benchmarks
 just bench           # crystal run bench/bench.cr --release
 just bench-compare   # vs the stock zstd CLI
 just interop         # scripts/interop.cr — CLI interoperability specs

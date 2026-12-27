@@ -201,8 +201,8 @@ shards install
 just test            # build once, run specs with --parallel 4
 just test-serial     # build once, run specs serially
 just lint            # ameba
-just format          # crystal tool format src spec bench scripts
-just format-check    # crystal tool format --check src spec bench scripts
+just format          # crystal tool format src spec bench scripts benchmarks
+just format-check    # crystal tool format --check src spec bench scripts benchmarks
 just bench           # crystal run bench/bench.cr --release
 just bench-compare   # crystal run bench/compare.cr --release (vs stock zstd CLI)
 just bench-throughput # crystal run bench/throughput.cr --release (MB/s vs CLI)
