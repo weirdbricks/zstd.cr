@@ -349,6 +349,27 @@ describe Zstd::Encoder do
     end
   end
 
+  it "compresses 64 KiB periodic payloads to compact frames at all levels" do
+    pattern = bytes_of("0123456789abcdef")
+    data = Bytes.new(65_536) { |i| pattern[i % pattern.size] }
+    [1, 3, 9].each do |level|
+      compressed = Zstd::Encoder.new(level, true).compress(data)
+      assert compressed.size <= 38, "level=#{level} size=#{compressed.size}"
+      assert_equal data, Zstd.decompress(compressed), "level=#{level} roundtrip"
+      assert_equal data, zstd_cli_decompress(compressed), "level=#{level} CLI" if zstd_cli
+    end
+  end
+
+  it "emits raw-sized frames for 64 KiB high-entropy payloads at all levels" do
+    data = random_bytes(65_536, 2027_u64)
+    [1, 3, 9].each do |level|
+      compressed = Zstd::Encoder.new(level, true).compress(data)
+      assert_equal data.size + 14, compressed.size, "level=#{level} size=#{compressed.size}"
+      assert_equal data, Zstd.decompress(compressed), "level=#{level} roundtrip"
+      assert_equal data, zstd_cli_decompress(compressed), "level=#{level} CLI" if zstd_cli
+    end
+  end
+
   it "roundtrips large non-periodic text payloads through the fused path" do
     words = ["the", "quick", "brown", "fox", "jumps", "over", "lazy",
              "dog", "zstandard", "compression", "frame", "sequence"]

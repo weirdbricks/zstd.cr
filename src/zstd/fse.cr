@@ -735,11 +735,42 @@ module Zstd::FSE
     nil
   end
 
+  private def self.single_symbol_plan(codes : Slice(Int32), max_symbol : Int32,
+                                      predefined : DecodeTable,
+                                      previous : DecodeTable?,
+                                      updates : Slice(UInt32)) : EncodePlan?
+    return unless codes.size == 1
+    symbol = codes[0]
+    return unless symbol >= 0 && symbol <= max_symbol
+    if prev = previous
+      begin
+        prev_codec = EncodeCodec.for(prev)
+        prev_state, _ = prev_codec.encode_into(codes, updates)
+        if prev.accuracy_log <= predefined.accuracy_log
+          return EncodePlan.new(MODE_REPEAT, prev, nil, nil, prev_state,
+            Slice(UInt32).empty, prev.accuracy_log)
+        end
+      rescue ArgumentError
+      end
+    end
+    begin
+      codec = EncodeCodec.for(predefined)
+      initial_state, _ = codec.encode_into(codes, updates)
+      EncodePlan.new(MODE_PREDEFINED, predefined, nil, nil, initial_state,
+        Slice(UInt32).empty, predefined.accuracy_log)
+    rescue ArgumentError
+      nil
+    end
+  end
+
   def self.plan_encoding(codes : Slice(Int32), max_symbol : Int32,
                          max_accuracy_log : Int32, predefined : DecodeTable,
                          previous : DecodeTable?, updates : Slice(UInt32),
                          frequencies : Slice(Int32)? = nil) : EncodePlan
     raise ArgumentError.new("cannot plan encoding for empty symbol stream") if codes.empty?
+    if plan = single_symbol_plan(codes, max_symbol, predefined, previous, updates)
+      return plan
+    end
     if codes.size >= LARGE_STREAM_THRESHOLD
       if plan = fast_plan_for_large_stream(codes, max_symbol, max_accuracy_log,
            previous, updates, frequencies)

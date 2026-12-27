@@ -274,6 +274,10 @@ module Zstd
         write_block_header(io, true, BlockType::RAW, 0)
         return
       end
+      if all_same_byte?(data)
+        write_rle_blocks(io, data)
+        return
+      end
       # Repeat-offset state is per frame (RFC 8878): it starts at
       # {1, 4, 8} here and persists across the blocks of this frame.
       # Only a compressed block actually emitted advances it (see
@@ -296,16 +300,8 @@ module Zstd
                joined[bias, data.size].copy_from(data)
                joined
              end
-      if history.empty?
-        period = periodic_period(data)
-        if period > 0
-          write_periodic_blocks(io, data, period, repeats, tables)
-          return
-        end
-        if data.size >= FAST_PATH_MIN_SIZE && @level <= 3
-          write_fast_blocks(io, data, tables)
-          return
-        end
+      if history.empty? && write_special_paths(io, data, repeats, tables)
+        return
       end
       hash_log = data.size <= 65_536 ? 16 : 17
       hash_shift = 64 - hash_log
@@ -329,9 +325,37 @@ module Zstd
       end
     end
 
-    PERIODIC_MIN_SIZE    = 1_048_576
-    PERIODIC_MAX_PERIOD  =       256
-    PERIODIC_SAMPLE_SIZE =      1024
+    private def write_special_paths(io : IO, data : Bytes,
+                                    repeats : {Int32, Int32, Int32},
+                                    tables : SequencesState) : Bool
+      period = periodic_period(data)
+      if period > 0
+        write_periodic_blocks(io, data, period, repeats, tables)
+        return true
+      end
+      fast = (data.size >= FAST_PATH_MIN_SIZE && @level <= 3) ||
+             (data.size >= 65_536 && data.size <= 131_072 && high_entropy?(data))
+      if fast
+        write_fast_blocks(io, data, tables)
+        return true
+      end
+      false
+    end
+
+    private def write_rle_blocks(io : IO, data : Bytes) : Nil
+      offset = 0
+      while offset < data.size
+        chunk_size = Math.min(MAX_BLOCK_SIZE, data.size - offset)
+        last = offset + chunk_size >= data.size
+        write_block_header(io, last, BlockType::RLE, chunk_size)
+        io.write_byte(data[offset])
+        offset += chunk_size
+      end
+    end
+
+    PERIODIC_MIN_SIZE    = 65_536
+    PERIODIC_MAX_PERIOD  =    256
+    PERIODIC_SAMPLE_SIZE =   1024
 
     # Smallest period p (2..PERIODIC_MAX_PERIOD) that repeats across the
     # whole input, or 0 if none. Constant data returns 0 so the existing
@@ -363,18 +387,7 @@ module Zstd
       end
       return 0 if period <= 1
       limit = size &- period
-      word_limit = limit &- 8
-      i = 0
-      while i <= word_limit
-        if (ptr + (i &+ period)).as(UInt64*)[0] != (ptr + i).as(UInt64*)[0]
-          return 0
-        end
-        i &+= 8
-      end
-      while i < limit
-        return 0 if ptr[i &+ period] != ptr[i]
-        i &+= 1
-      end
+      return 0 unless data[period, limit] == data[0, limit]
       period
     end
 
@@ -398,7 +411,7 @@ module Zstd
         literals = Slice.new(@lit_buf.to_unsafe, @lit_size)
         sequences = Slice.new(@seq_ptr, @seq_count)
         compressed, new_repeats, new_tables = build_compressed_block(
-          literals, sequences, repeats, tables, chunk_size)
+          literals, sequences, repeats, tables, chunk_size, literals.size <= 16)
         last = offset + chunk_size >= data.size
         if compressed && compressed.size < chunk_size
           write_block_header(io, last, BlockType::COMPRESSED, compressed.size)
@@ -748,25 +761,43 @@ module Zstd
         Slice.new(@seq_ptr, @seq_count), repeats, tables, len, flat)
     end
 
-    ENTROPY_GATE = 7.9
+    ENTROPY_GATE       =  7.9
+    ENTROPY_TABLE_SIZE = 1024
+    ENTROPY_TABLE      = StaticArray(Float64, 1025).new do |i|
+      i == 0 ? 0.0 : i.to_f64 * Math.log2(i.to_f64)
+    end
 
     private def high_entropy?(data : Bytes) : Bool
       counts = StaticArray(Int32, 256).new(0)
       ptr = data.to_unsafe
       i = 0
       size = data.size
+      step = size >= 65_536 && size <= 131_072 ? 8 : 4
+      stride4 = step * 4
       samples = 0
+      while i + step * 3 < size
+        counts[ptr[i]] += 1
+        counts[ptr[i + step]] += 1
+        counts[ptr[i + step * 2]] += 1
+        counts[ptr[i + step * 3]] += 1
+        samples += 4
+        i += stride4
+      end
       while i < size
         counts[ptr[i]] += 1
         samples += 1
-        i += 4
+        i += step
       end
       sum = 0.0
       256.times do |sym|
         f = counts[sym]
         if f > 0
-          ff = f.to_f64
-          sum += ff * Math.log2(ff)
+          if f <= ENTROPY_TABLE_SIZE
+            sum += ENTROPY_TABLE[f]
+          else
+            ff = f.to_f64
+            sum += ff * Math.log2(ff)
+          end
         end
       end
       n = samples.to_f64
