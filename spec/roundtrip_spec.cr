@@ -86,6 +86,19 @@ describe "zstd in-process roundtrip" do
     end
   end
 
+  it "reuses a Decoder across frames with distinct entropy tables" do
+    decoder = Zstd::Decoder.new
+    shapes = [
+      ("the quick brown fox " * 2000).to_slice.dup,
+      ("0123456789abcdef" * 1000).to_slice.dup,
+      ("zstd sequence tables " * 800).to_slice.dup,
+    ]
+    (shapes + shapes.reverse).each_with_index do |data, index|
+      compressed = Zstd.compress(data, 3, true)
+      assert_equal data, decoder.decompress(compressed), "frame #{index}"
+    end
+  end
+
   it "roundtrips through Encoder, Decoder and decompress_to_io" do
     data = ("stream to io " * 2000).to_slice.dup
     encoder = Zstd::Encoder.new(level: 3, checksum: false)

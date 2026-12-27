@@ -26,7 +26,7 @@ module Zstd::FSE
 
   class DecodeTable
     getter accuracy_log : Int32
-    getter entries : Array(Entry)
+    getter entries : Slice(Entry)
     getter max_symbol : Int32
     getter normalized_counts : Array(Int32)?
     property encode_codec : EncodeCodec?
@@ -71,6 +71,92 @@ module Zstd::FSE
       DecodeTable.new(accuracy_log, entries, max_symbol, normalized.dup)
     end
 
+    # Builds a table without allocating, writing entries/symbol/next
+    # scratch into caller-owned buffers. The returned table's
+    # `entries` slice references the first `1 << accuracy_log` slots
+    # of *entries_buf* and holds no normalized counts. Used by the
+    # decoder's per-table-type scratch buffers.
+    def self.from_normalized_into(counts : Pointer(Int32), charnum : Int32, # ameba:disable Metrics/CyclomaticComplexity
+                                  accuracy_log : Int32, entries_buf : Slice(Entry),
+                                  symbol_buf : Slice(Int32),
+                                  next_buf : Slice(Int32)) : DecodeTable
+      raise CorruptionError.new("invalid FSE accuracy log") unless accuracy_log >= 1 && accuracy_log <= 15
+      max_symbol = charnum - 1
+      raise CorruptionError.new("empty FSE distribution") if max_symbol < 0
+      raise CorruptionError.new("FSE symbol value too large") if max_symbol > 255
+      size = 1 << accuracy_log
+      raise CorruptionError.new("invalid FSE table size") if entries_buf.size < size
+      raise CorruptionError.new("invalid FSE table size") if symbol_buf.size < charnum || next_buf.size < charnum
+      total = 0
+      i = 0
+      while i < charnum
+        count = counts[i]
+        raise CorruptionError.new("invalid FSE normalized count") if count < -1
+        total += count == -1 ? 1 : count
+        i += 1
+      end
+      raise CorruptionError.new("FSE distribution sum mismatch") unless total == size
+
+      symbols_ptr = symbol_buf.to_unsafe
+      next_ptr = next_buf.to_unsafe
+      i = 0
+      while i < size
+        symbols_ptr[i] = -1
+        i += 1
+      end
+      high_threshold = size - 1
+      symbol = 0
+      while symbol < charnum
+        count = counts[symbol]
+        if count == -1
+          symbols_ptr[high_threshold] = symbol
+          high_threshold -= 1
+          next_ptr[symbol] = 1
+        elsif count > 0
+          next_ptr[symbol] = count
+        end
+        symbol += 1
+      end
+      step = (size >> 1) + (size >> 3) + 3
+      mask = size - 1
+      position = 0
+      symbol = 0
+      while symbol < charnum
+        count = counts[symbol]
+        if count > 0
+          i = 0
+          while i < count
+            raise CorruptionError.new("invalid FSE distribution") if symbols_ptr[position] != -1
+            symbols_ptr[position] = symbol
+            position = (position + step) & mask
+            while position > high_threshold
+              position = (position + step) & mask
+            end
+            i += 1
+          end
+        end
+        symbol += 1
+      end
+      raise CorruptionError.new("invalid FSE distribution") unless position == 0
+      i = 0
+      while i < size
+        raise CorruptionError.new("incomplete FSE table") if symbols_ptr[i] < 0
+        i += 1
+      end
+      entries_ptr = entries_buf.to_unsafe
+      i = 0
+      while i < size
+        sym = symbols_ptr[i]
+        next_state = next_ptr[sym]
+        next_ptr[sym] = next_state + 1
+        nb_bits = accuracy_log - (31 &- next_state.leading_zeros_count)
+        baseline = (next_state << nb_bits) - size
+        entries_ptr[i] = Entry.new(sym, nb_bits, baseline)
+        i += 1
+      end
+      DecodeTable.new(accuracy_log, Slice(Entry).new(entries_ptr, size), max_symbol, nil)
+    end
+
     def self.predefined_literals_length : DecodeTable
       PREDEFINED_LITERALS_LENGTH
     end
@@ -85,14 +171,19 @@ module Zstd::FSE
 
     def self.rle(symbol : Int32) : DecodeTable
       raise CorruptionError.new("invalid FSE RLE symbol") unless symbol >= 0 && symbol <= 255
-      DecodeTable.new(0, [Entry.new(symbol, 0, 0)], symbol)
+      DecodeTable.new(0, Slice[Entry.new(symbol, 0, 0)], symbol)
     end
 
     private def self.normalized_total(normalized : Array(Int32)) : Int32
       total = 0
-      normalized.each do |count|
+      ptr = normalized.to_unsafe
+      i = 0
+      size = normalized.size
+      while i < size
+        count = ptr[i]
         raise CorruptionError.new("invalid FSE normalized count") if count < -1
         total += count == -1 ? 1 : count
+        i += 1
       end
       total
     end
@@ -101,14 +192,21 @@ module Zstd::FSE
                                           table_symbols : Array(Int32),
                                           symbol_next : Array(Int32)) : Int32
       high_threshold = table_symbols.size - 1
-      normalized.each_with_index do |count, symbol|
+      norm_ptr = normalized.to_unsafe
+      symbols_ptr = table_symbols.to_unsafe
+      next_ptr = symbol_next.to_unsafe
+      symbol = 0
+      size = normalized.size
+      while symbol < size
+        count = norm_ptr[symbol]
         if count == -1
-          table_symbols[high_threshold] = symbol
+          symbols_ptr[high_threshold] = symbol
           high_threshold -= 1
-          symbol_next[symbol] = 1
+          next_ptr[symbol] = 1
         elsif count > 0
-          symbol_next[symbol] = count
+          next_ptr[symbol] = count
         end
+        symbol += 1
       end
       high_threshold
     end
@@ -120,48 +218,52 @@ module Zstd::FSE
       step = (size >> 1) + (size >> 3) + 3
       mask = size - 1
       position = 0
-      normalized.each_with_index do |count, symbol|
-        next unless count > 0
-        position = spread_symbol_run(symbol, count, position, table_symbols,
-          high_threshold, mask, step)
+      norm_ptr = normalized.to_unsafe
+      symbols_ptr = table_symbols.to_unsafe
+      symbol = 0
+      norm_size = normalized.size
+      while symbol < norm_size
+        count = norm_ptr[symbol]
+        if count > 0
+          i = 0
+          while i < count
+            raise CorruptionError.new("invalid FSE distribution") if symbols_ptr[position] != -1
+            symbols_ptr[position] = symbol
+            position = (position + step) & mask
+            while position > high_threshold
+              position = (position + step) & mask
+            end
+            i += 1
+          end
+        end
+        symbol += 1
       end
       raise CorruptionError.new("invalid FSE distribution") unless position == 0
       i = 0
       while i < table_symbols.size
-        raise CorruptionError.new("incomplete FSE table") if table_symbols[i] < 0
+        raise CorruptionError.new("incomplete FSE table") if symbols_ptr[i] < 0
         i += 1
       end
-    end
-
-    private def self.spread_symbol_run(symbol : Int32, count : Int32, position : Int32,
-                                       table_symbols : Array(Int32),
-                                       high_threshold : Int32, mask : Int32,
-                                       step : Int32) : Int32
-      i = 0
-      while i < count
-        raise CorruptionError.new("invalid FSE distribution") if table_symbols[position] != -1
-        table_symbols[position] = symbol
-        position = (position + step) & mask
-        while position > high_threshold
-          position = (position + step) & mask
-        end
-        i += 1
-      end
-      position
     end
 
     private def self.build_entries(table_symbols : Array(Int32),
                                    symbol_next : Array(Int32),
-                                   accuracy_log : Int32) : Array(Entry)
+                                   accuracy_log : Int32) : Slice(Entry)
       size = table_symbols.size
-      Array(Entry).new(size) do |state_index|
-        symbol = table_symbols[state_index]
-        next_state = symbol_next[symbol]
-        symbol_next[symbol] = next_state + 1
-        nb_bits = accuracy_log - highbit(next_state)
+      entries_ptr = GC.malloc_atomic(size * sizeof(Entry)).as(Entry*)
+      symbols_ptr = table_symbols.to_unsafe
+      next_ptr = symbol_next.to_unsafe
+      i = 0
+      while i < size
+        symbol = symbols_ptr[i]
+        next_state = next_ptr[symbol]
+        next_ptr[symbol] = next_state + 1
+        nb_bits = accuracy_log - (31 &- next_state.leading_zeros_count)
         baseline = (next_state << nb_bits) - size
-        Entry.new(symbol, nb_bits, baseline)
+        entries_ptr[i] = Entry.new(symbol, nb_bits, baseline)
+        i += 1
       end
+      Slice(Entry).new(entries_ptr, size)
     end
 
     private def self.highbit(value : Int32) : Int32
@@ -228,7 +330,7 @@ module Zstd::FSE
     @direct : Slice(UInt16)?
     # symbol -> row base (`row * @table_size`) in `@direct`, `-1` absent
     @row_for : Array(Int32)
-    @entries : Array(Entry)
+    @entries : Slice(Entry)
     @counts : Array(Int32)
     @step_table : Slice(UInt32)?
 
@@ -1004,6 +1106,32 @@ module Zstd::FSE
     raise CorruptionError.new("truncated FSE table description") if consumed > data.size
 
     table = DecodeTable.from_normalized(parsed[:counts][0, parsed[:charnum]], accuracy_log)
+    {table, consumed}
+  end
+
+  def self.read_table_description_into(data : Bytes, max_symbol : Int32,
+                                       max_accuracy_log : Int32,
+                                       entries_buf : Slice(Entry),
+                                       symbol_buf : Slice(Int32),
+                                       next_buf : Slice(Int32)) : {DecodeTable, Int32}
+    raise CorruptionError.new("truncated FSE table description") if data.empty?
+    raise CorruptionError.new("invalid FSE max symbol") if max_symbol < 0 || max_symbol > 255
+    max_sv1 = max_symbol + 1
+
+    accuracy_log = read_le_bits(data, 0, 4).to_i32 + 5
+    if accuracy_log > 15 || accuracy_log > max_accuracy_log
+      raise CorruptionError.new("FSE accuracy log too large")
+    end
+
+    parsed = parse_counts(data, max_sv1, accuracy_log)
+    raise CorruptionError.new("invalid FSE table description") unless parsed[:remaining] == 1
+    raise CorruptionError.new("FSE symbols exceed maximum") if parsed[:charnum] > max_sv1
+    raise CorruptionError.new("empty FSE table description") if parsed[:charnum] <= 0
+    consumed = (parsed[:pos] + 7) >> 3
+    raise CorruptionError.new("truncated FSE table description") if consumed > data.size
+
+    table = DecodeTable.from_normalized_into(parsed[:counts].to_unsafe, parsed[:charnum],
+      accuracy_log, entries_buf, symbol_buf, next_buf)
     {table, consumed}
   end
 
