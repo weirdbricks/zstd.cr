@@ -650,8 +650,9 @@ module StreamingDecoderSpecHelpers
   # Feeds all of `compressed`, then ends input via `end_input`,
   # collecting everything decoded. Returns `{bytes, final_status}`.
   def sd_decode_open(compressed : Bytes, input_chunk : Int32 = 4096,
-                     output_size : Int32 = 64) : {Bytes, Zstd::StreamingDecoder::Status}
-    decoder = Zstd::StreamingDecoder.new
+                     output_size : Int32 = 64,
+                     max_size : Int32? = nil) : {Bytes, Zstd::StreamingDecoder::Status}
+    decoder = Zstd::StreamingDecoder.new(max_size: max_size)
     collected = IO::Memory.new
     collected.write(sd_collect(decoder, compressed, output_size))
     final_status = Zstd::StreamingDecoder::Status::NeedsInput
@@ -2762,6 +2763,119 @@ describe "zstd streaming decoder open stream end" do
     result = decoder.end_input(Bytes.new(64))
     assert result.open_ended?, "end_input after rejected finish"
     assert decoder.finished?, "finished via end_input"
+  end
+
+  it "accepts open prefixes with declared FCS above max_size" do
+    payload = bytes_of("0123456789")
+    # Declared FCS 100 exceeds max_size 16, but only 10 bytes are ever
+    # emitted by the flushed non-final block: the open prefix is valid.
+    open_frame = sd_hand_open_frame(payload, 0x80_u8,
+      content_size: 100_u64)
+    bytes, status = sd_decode_open(open_frame, input_chunk: 1, output_size: 3,
+      max_size: 16)
+    assert_equal payload, bytes, "open prefix bytes with FCS above max_size"
+    assert_equal Zstd::StreamingDecoder::Status::OpenEnded, status,
+      "open prefix status with FCS above max_size"
+    # Header-only open frame declaring FCS 100 also ends OpenEnded.
+    header_only = open_frame[0, Zstd.frame_info(open_frame).header_size]
+    bytes2, status2 = sd_decode_open(header_only, max_size: 16)
+    assert_equal Bytes.empty, bytes2, "header-only open prefix output"
+    assert_equal Zstd::StreamingDecoder::Status::OpenEnded, status2,
+      "header-only open prefix status"
+    # Strict finish still rejects the open frame as truncated.
+    decoder = Zstd::StreamingDecoder.new(max_size: 16)
+    assert_equal payload, sd_collect(decoder, open_frame, 4),
+      "fed open prefix output"
+    assert_raises(Zstd::CorruptionError) { decoder.finish(Bytes.new(16)) }
+  end
+
+  it "accepts open prefixes with declared FCS below max_size" do
+    payload = bytes_of("0123456789")
+    # Declared FCS 12 is below max_size 16 and >= emitted 10 bytes.
+    open_frame = sd_hand_open_frame(payload, 0x80_u8,
+      content_size: 12_u64)
+    bytes, status = sd_decode_open(open_frame, input_chunk: 1, output_size: 3,
+      max_size: 16)
+    assert_equal payload, bytes, "open prefix bytes with FCS below max_size"
+    assert_equal Zstd::StreamingDecoder::Status::OpenEnded, status,
+      "open prefix status with FCS below max_size"
+    # Emitting past a declared FCS below the cap is corruption, even open.
+    over_fcs = sd_hand_open_frame(payload, 0x80_u8,
+      content_size: 8_u64)
+    assert_raises(Zstd::CorruptionError) do
+      sd_decode_open(over_fcs, max_size: 16)
+    end
+    # Emitting past the max_size cap raises LimitError incrementally,
+    # even when the declared FCS is above the cap.
+    too_much = sd_hand_open_frame(bytes_of("0123456789abcdefg"), 0x80_u8,
+      content_size: 100_u64)
+    assert_raises(Zstd::LimitError) do
+      sd_decode_open(too_much, input_chunk: 1, output_size: 3, max_size: 16)
+    end
+  end
+
+  it "rejects declared FCS above max_size once the final block arrives" do
+    payload = bytes_of("0123456789")
+    # Complete frames with declared FCS above budget still raise
+    # LimitError, as at final block header, before payload mismatch.
+    finished_over = sd_hand_frame(payload, 0x80_u8, content_size: 100_u64)
+    assert_raises(Zstd::LimitError) do
+      streaming_decode(finished_over, max_size: 16)
+    end
+    decoder = Zstd::StreamingDecoder.new(max_size: 16)
+    header_size = Zstd.frame_info(finished_over).header_size
+    # Header + final block header (3 bytes) is enough to reject.
+    assert_raises(Zstd::LimitError) do
+      decoder.feed(finished_over[0, header_size + 3], Bytes.new(16))
+    end
+    # Declared FCS below the cap on a complete frame succeeds, and an
+    # in-budget FCS mismatch is still CorruptionError.
+    finished_ok = sd_hand_frame(payload, 0x80_u8,
+      content_size: payload.size.to_u64)
+    assert_equal payload, streaming_decode(finished_ok, max_size: 16),
+      "complete frame declared FCS below max_size"
+    finished_mismatch = sd_hand_frame(payload, 0x80_u8,
+      content_size: (payload.size + 2).to_u64)
+    assert_raises(Zstd::CorruptionError) do
+      streaming_decode(finished_mismatch, max_size: 16)
+    end
+  end
+
+  it "carries remaining max_size budget across concatenated frames" do
+    first_payload = bytes_of("0123456789")
+    first = sd_hand_frame(first_payload, 0x80_u8,
+      content_size: first_payload.size.to_u64)
+    # After 10 bytes decoded, 6 bytes of a max_size 16 budget remain.
+    second_open = sd_hand_open_frame(bytes_of("abcdef"), 0x80_u8,
+      content_size: 100_u64)
+    bytes, status = sd_decode_open(join_frames([first, second_open]),
+      input_chunk: 1, output_size: 4, max_size: 16)
+    assert_equal first_payload + bytes_of("abcdef"), bytes,
+      "concatenated open frame within remaining budget"
+    assert_equal Zstd::StreamingDecoder::Status::OpenEnded, status,
+      "concatenated open status"
+    # The same open second frame with 7 actual bytes exceeds remaining 6
+    # budget even though declared FCS is far above it.
+    second_too_big = sd_hand_open_frame(bytes_of("abcdefg"), 0x80_u8,
+      content_size: 100_u64)
+    assert_raises(Zstd::LimitError) do
+      sd_decode_open(join_frames([first, second_too_big]),
+        input_chunk: 1, output_size: 4, max_size: 16)
+    end
+    # Concatenated complete frames: second within remaining budget works;
+    # second with declared FCS above remaining budget raises LimitError.
+    second_ok = sd_hand_frame(bytes_of("abcdef"), 0x80_u8,
+      content_size: 6_u64)
+    assert_equal first_payload + bytes_of("abcdef"),
+      streaming_decode(join_frames([first, second_ok]), input_chunk: 5,
+        output_size: 3, max_size: 16),
+      "concatenated complete frames within cumulative budget"
+    second_over = sd_hand_frame(bytes_of("abc"), 0x80_u8,
+      content_size: 7_u64)
+    assert_raises(Zstd::LimitError) do
+      streaming_decode(join_frames([first, second_over]), input_chunk: 5,
+        output_size: 3, max_size: 16)
+    end
   end
 end
 
