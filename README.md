@@ -30,14 +30,14 @@ C bindings or runtime dependency on libzstd.
 
 ## Installation
 
-Add the shard to `shard.yml`. Pin the released tag `v0.1.0` (which matches
-`version: 0.1.0` in this repo's `shard.yml`) for reproducible installs:
+Add the shard to `shard.yml`. Pin the released tag `v0.1.1` (which matches
+`version: 0.1.1` in this repo's `shard.yml`) for reproducible installs:
 
 ```yaml
 dependencies:
   zstd:
     github: weirdbricks/zstd.cr
-    tag: v0.1.0
+    tag: v0.1.1
 ```
 
 Or accept compatible releases with a version constraint instead:
@@ -46,7 +46,7 @@ Or accept compatible releases with a version constraint instead:
 dependencies:
   zstd:
     github: weirdbricks/zstd.cr
-    version: ~> 0.1.0
+    version: ~> 0.1.1
 ```
 
 Then run `shards install`. See `CHANGELOG.md` for release notes.
@@ -909,12 +909,11 @@ this shard the migration is:
   dependencies:
     zstd:
       github: weirdbricks/zstd.cr
-      tag: v0.1.0
+      tag: v0.1.1
   ```
 
-  (`openrsync-crystal-core` has not yet added this dependency as of
-  v0.1.0 — it still probes libzstd dynamically — so the pin above is
-  the consumer-side follow-up to apply after this tag is pushed.)
+  (The dependency pin above targets the released tag; update the
+  consumer's `shard.yml` accordingly.)
 - Replace the loader's availability probe with `Zstd.available?`
   (always `true`), and remove every skip conditioned on libzstd
   presence (`skip "libzstd not available" unless ...` and friends):

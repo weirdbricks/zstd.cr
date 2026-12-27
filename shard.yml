@@ -1,5 +1,5 @@
 name: zstd
-version: 0.1.0
+version: 0.1.1
 
 repository: weirdbricks/zstd.cr
 homepage: https://github.com/weirdbricks/zstd.cr

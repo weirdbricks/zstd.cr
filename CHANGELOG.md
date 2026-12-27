@@ -11,6 +11,35 @@ release workflow generates its GitHub release notes automatically from
 commits (`gh release create --generate-notes`); this file is the curated
 human-readable record and is not read by the workflow.
 
+## [0.1.1] - 2026-12-27
+
+Adds a unified streaming status/result model and exhaustive
+multi-frame/skippable streaming coverage on top of v0.1.0.
+
+### Added
+
+- **Unified streaming result model** (`Zstd::StreamingResult`): both
+  `StreamingEncoder::Result` and `StreamingDecoder::Result` expose
+  consistent predicates (`need_more_input?`, `output_full?`,
+  `need_more_output?`, `flush_complete?`, `frame_complete?`,
+  `open_ended?`, `closed?`, `operation_complete?`/`drained?`,
+  `terminal?`) with uniform counts (`bytes_consumed`/`bytes_produced`)
+  alongside the existing status enums and fields. Encoder enum aliases
+  (`NeedsInput`, `OutputFull`) and `Status::FlushComplete` make drained
+  flushes explicit; `LibZstd::Dctx::Result` gains matching predicates
+  and counts. Status/model docs include live encoder and decoder loops
+  and the openrsync drained/rest mapping.
+- **Multi-frame/skippable streaming spec**
+  (`spec/streaming_multiframe_spec.cr`): concatenated encoder/CLI
+  frames at every chunk split and tiny buffers, multiple frames in one
+  chunk, skippable frames at every byte boundary (including boundary
+  magics and large payloads), per-frame state reset, open-frame vs
+  complete-frame endings, and CLI interop.
+
+### Notes
+
+- 505 `it` spec examples at release time.
+
 ## [0.1.0] - 2026-12-26
 
 First tagged release. A pure-Crystal Zstandard (RFC 8878) codec — no C
@@ -77,7 +106,7 @@ sufficient for openrsync-style consumers to pin and migrate to.
   by `spec/openrsync_wire_spec.cr` (native and adapter forms, no CLI
   needed), plus differential CLI streaming tests in
   `spec/streaming_differential_spec.cr`.
-- **Tests**: 505 `it` spec examples at release time (unit, roundtrip,
+- **Tests**: 450 `it` spec examples at release time (unit, roundtrip,
   error, streaming, compat, capabilities, dictionary, openrsync-wire,
   CLI interop, and differential streaming specs). CLI-dependent specs
   skip when the `zstd` CLI is absent (or with `ZSTD_SKIP_CLI=1`).
@@ -113,14 +142,10 @@ Pin the released tag in the consumer's `shard.yml`:
 dependencies:
   zstd:
     github: weirdbricks/zstd.cr
-    tag: v0.1.0
+    tag: v0.1.1
 ```
 
-(or `version: ~> 0.1.0`; then `shards install`). The external
-`openrsync-crystal-core` repository does not yet depend on this shard —
-it still probes libzstd dynamically — so updating its `shard.yml` to
-the pin above (and applying the migration notes in `README.md`) is a
-consumer-side follow-up after this tag is pushed; it is not part of
-this repository's release commit.
+(or `version: ~> 0.1.1`; then `shards install`).
 
+[0.1.1]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.1.1
 [0.1.0]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.1.0
