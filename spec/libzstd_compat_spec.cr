@@ -213,12 +213,117 @@ describe "Zstd::LibZstd CCtx compress_stream2" do
       remaining = cctx.compress_stream2(out_buf, inn, Zstd::LibZstd::EndDirective::End)
       collected.write(out_data[0, out_buf.pos]) if out_buf.pos > 0
       steps += 1
-      break if remaining == 0 && inn.remaining_size == 0
+      break if remaining == 0
       flunk("end loop did not terminate") if steps > 10_000
     end
+    assert_equal(0, inn.remaining_size, "End returned 0 only after input was consumed")
     assert_equal(input.size, inn.pos, "repeated end consumed all input")
     assert_equal(input, Zstd.decompress(collected.to_slice.dup),
       "end-only stream decompresses to the input")
+    cctx.free
+  end
+
+  it "keeps End pending across partial input absorption until the frame is complete" do
+    input = random_bytes(300_000, 41_u64)
+    cctx = Zstd::LibZstd.create_cctx
+    collected = IO::Memory.new
+    inn = Zstd::LibZstd::InBuffer.new(input)
+    small_data = Bytes.new(4096)
+    small_buf = Zstd::LibZstd::OutBuffer.new(small_data)
+    first = cctx.compress_stream2(small_buf, inn, Zstd::LibZstd::EndDirective::End)
+    collected.write(small_data[0, small_buf.pos]) if small_buf.pos > 0
+    assert(first > 0, "first End with a small window reports remaining work")
+    assert(inn.pos > 0 && inn.pos < input.size,
+      "first End absorbed part of the input under backpressure")
+    assert_raises(Zstd::CorruptionError) do
+      Zstd.decompress(collected.to_slice.dup)
+    end
+
+    ample_data = Bytes.new(1_000_000)
+    ample_buf = Zstd::LibZstd::OutBuffer.new(ample_data)
+    second = cctx.compress_stream2(ample_buf, inn, Zstd::LibZstd::EndDirective::End)
+    collected.write(ample_data[0, ample_buf.pos]) if ample_buf.pos > 0
+    assert_equal(0, second, "second End with ample output completes the frame")
+    assert_equal(0, inn.remaining_size, "second End consumed the input tail")
+    assert_equal(input, Zstd.decompress(collected.to_slice.dup),
+      "accumulated multi-call End frame decodes to the input")
+    cctx.free
+  end
+
+  it "returns nonzero from every incomplete End call under tiny output windows" do
+    input = random_bytes(300_000, 43_u64)
+    cctx = Zstd::LibZstd.create_cctx
+    collected = IO::Memory.new
+    inn = Zstd::LibZstd::InBuffer.new(input)
+    out_data = Bytes.new(1024)
+    out_buf = Zstd::LibZstd::OutBuffer.new(out_data)
+    steps = 0
+    saw_pending_after_input = false
+    loop do
+      out_buf.reset
+      remaining = cctx.compress_stream2(out_buf, inn, Zstd::LibZstd::EndDirective::End)
+      collected.write(out_data[0, out_buf.pos]) if out_buf.pos > 0
+      steps += 1
+      break if remaining == 0
+      assert(remaining > 0, "incomplete End returns a nonzero remainder")
+      saw_pending_after_input = true if inn.remaining_size == 0
+      flunk("End loop did not terminate") if steps > 10_000
+    end
+    assert(steps > 1, "tiny windows forced repeated End calls")
+    assert(saw_pending_after_input,
+      "End stayed pending after the input was absorbed while output drained")
+    assert_equal(0, inn.remaining_size, "zero return only after input was consumed")
+    assert_equal(input, Zstd.decompress(collected.to_slice.dup),
+      "repeated-End stream decodes to the input")
+    cctx.free
+  end
+
+  it "rejects Continue and Flush while End is pending without moving cursors" do
+    input = random_bytes(300_000, 47_u64)
+    cctx = Zstd::LibZstd.create_cctx
+    collected = IO::Memory.new
+    inn = Zstd::LibZstd::InBuffer.new(input)
+    out_data = Bytes.new(4096)
+    out_buf = Zstd::LibZstd::OutBuffer.new(out_data)
+    first = cctx.compress_stream2(out_buf, inn, Zstd::LibZstd::EndDirective::End)
+    collected.write(out_data[0, out_buf.pos]) if out_buf.pos > 0
+    assert(first > 0, "first End leaves work pending")
+    assert(inn.pos > 0 && inn.pos < input.size,
+      "first End absorbed part of the input")
+    in_pos = inn.pos
+    out_buf.reset
+    out_buf.pos = 16
+
+    assert_raises(Zstd::Error) do
+      cctx.compress_stream2(out_buf, inn, Zstd::LibZstd::EndDirective::Continue)
+    end
+    assert_equal(in_pos, inn.pos, "Continue rejection leaves input cursor")
+    assert_equal(16, out_buf.pos, "Continue rejection leaves output cursor")
+    assert(Zstd::LibZstd.is_error(cctx.last_error),
+      "rejected Continue is recorded as an error")
+
+    assert_raises(Zstd::Error) do
+      cctx.compress_stream2(out_buf, inn, Zstd::LibZstd::EndDirective::Flush)
+    end
+    assert_equal(in_pos, inn.pos, "Flush rejection leaves input cursor")
+    assert_equal(16, out_buf.pos, "Flush rejection leaves output cursor")
+    assert(Zstd::LibZstd.is_error(cctx.last_error),
+      "rejected Flush is recorded as an error")
+
+    ample_data = Bytes.new(1_000_000)
+    ample_buf = Zstd::LibZstd::OutBuffer.new(ample_data)
+    steps = 0
+    loop do
+      ample_buf.reset
+      remaining = cctx.compress_stream2(ample_buf, inn, Zstd::LibZstd::EndDirective::End)
+      collected.write(ample_data[0, ample_buf.pos]) if ample_buf.pos > 0
+      steps += 1
+      break if remaining == 0
+      flunk("pending End loop did not terminate") if steps > 100
+    end
+    assert_equal(0, inn.remaining_size, "pending End consumed the input tail")
+    assert_equal(input, Zstd.decompress(collected.to_slice.dup),
+      "frame still decodes after rejected transitions")
     cctx.free
   end
 

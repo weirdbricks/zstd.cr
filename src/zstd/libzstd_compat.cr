@@ -294,6 +294,7 @@ module Zstd
           dictionary: dictionary)
         @freed = false
         @last_error = nil
+        @end_in_progress = false
       end
 
       # Dictionary ID in effect (formatted dictionaries only, else 0).
@@ -338,6 +339,7 @@ module Zstd
         @encoder = StreamingEncoder.new(level: level,
           checksum: @checksum_enabled,
           dictionary: @parsed_dictionary.try(&.bytes))
+        @end_in_progress = false
         nil
       end
 
@@ -347,11 +349,20 @@ module Zstd
       #   engine's backpressure: while output from an earlier call is
       #   still pending, no new input is consumed) and writes into
       #   `dst.data[dst.pos...dst.size]`, advancing both cursors;
+      # * `End` opens an explicit end-in-progress phase: until the
+      #   final block and frame tail are fully delivered and all
+      #   offered input has been consumed, the return value stays
+      #   nonzero and `Continue`/`Flush` are rejected (raising `Error`
+      #   without advancing either cursor); repeat `End` to make
+      #   progress, and only a call returning 0 completes the frame.
+      #   Partial input absorption under output backpressure is
+      #   reported through `src.pos` and the nonzero remainder.
       def compress_stream2(dst : OutBuffer, src : InBuffer,
                            directive : EndDirective) : Int32
         ensure_live!
         @last_error = nil
         begin
+          validate_directive!(directive)
           input = src.remaining
           window = dst.data[dst.pos, dst.remaining_size]
           result = case directive
@@ -363,28 +374,7 @@ module Zstd
                      # offered input with Flush must re-offer it after.
                      @encoder.flush(window)
                    when EndDirective::End
-                     # libzstd's End drains src first, then the tail;
-                     # this engine's finish takes no input, so a call
-                     # that still has input to give feeds it (Continue)
-                     # first, then finishes — looped here so one End
-                     # call with fresh input mirrors the C one-call
-                     # behavior.
-                     if input.empty?
-                       @encoder.finish(window)
-                     elsif @encoder.finished?
-                       # Frame already complete; a repeat End with
-                       # leftover input is a caller error surfaced by
-                       # the engine (`feed` on a finished encoder).
-                       @encoder.feed(input, window)
-                     elsif has_pending_output?
-                       # An earlier End call left output buffered:
-                       # drain it without consuming new input (the
-                       # engine's feed with a pending block ignores
-                       # input and drains), mirroring the C loop.
-                       @encoder.feed(Bytes.empty, window)
-                     else
-                       feed_then_finish(window, input)
-                     end
+                     end_step(window, input)
                    else
                      raise ArgumentError.new("unknown end directive #{directive}")
                    end
@@ -432,6 +422,7 @@ module Zstd
         @last_error = nil
         @last_input_consumed = 0
         @last_output_written = 0
+        @end_in_progress = false
         nil
       end
 
@@ -461,58 +452,85 @@ module Zstd
         nil
       end
 
-      # Feeds *input*, then finishes, into one output window (the
-      # caller guarantees no output is pending at entry, so the feed
-      # can absorb input). When the feed stops early because a full
-      # block filled the internal output buffer, this call only
-      # drains into *window* and reports `NeedMoreOutput` — the frame
-      # is *not* finished, and the unconsumed input tail stays in
-      # `src` for the caller's next `End` call, exactly as in C where
-      # `e_end` with unconsumed `src` must be repeated. Once all input
-      # is consumed, `finish` appends the final block and checksum
-      # after the fed bytes, so an `End` call with fresh input yields
-      # a complete frame in as many calls as the output space allows.
-      private def feed_then_finish(window : Bytes,
-                                   input : Bytes) : StreamingEncoder::Result
-        feed_result = @encoder.feed(input, Bytes.empty)
-        if feed_result.input_consumed < input.size
-          # Output is pending internally; drain it (still no finish:
-          # the tail of input has not been absorbed yet).
-          drain_result = @encoder.feed(Bytes.empty, window)
-          return StreamingEncoder::Result.new(
-            StreamingEncoder::Status::NeedMoreOutput,
-            feed_result.input_consumed, drain_result.output_written,
-            feed_result.resume_input_offset)
+      # Rejects directive transitions that are invalid while an `End`
+      # phase is pending: `Continue` and `Flush` would otherwise drop or
+      # reorder the frame completion the caller already requested. Runs
+      # before any buffer cursor is touched so a rejected call leaves
+      # both `src.pos` and `dst.pos` unchanged.
+      private def validate_directive!(directive : EndDirective) : Nil
+        return unless @end_in_progress
+        return if directive == EndDirective::End
+        raise Error.new(
+          "cannot issue #{directive} while an End directive is in progress; " \
+          "repeat End until the frame is complete")
+      end
+
+      # One `End` step, maintaining the explicit end-in-progress phase.
+      #
+      # `End` first absorbs offered input (draining any pending output
+      # as `feed` goes, so backpressured output and unconsumed input are
+      # accounted for across calls), and only once every offered input
+      # byte has been consumed does it call `finish` to emit the final
+      # block and frame tail. A partial drain or a feed that stops at a
+      # full block keeps the phase active and reports `NeedMoreOutput`;
+      # the caller repeats `End` with the remaining `src` tail and a
+      # fresh output window. The phase clears only when `finish` reports
+      # `FrameComplete` (all final bytes delivered, frame sealed), so
+      # `remaining_to_flush` can never report 0 with input left over or
+      # with the final block still unemitted.
+      private def end_step(window : Bytes, input : Bytes) : StreamingEncoder::Result
+        if @encoder.finished?
+          @end_in_progress = false
+          # Frame already complete: a repeat End with no input just
+          # reports completion; leftover input is a caller error
+          # surfaced by the engine (`feed` on a finished encoder).
+          return input.empty? ? @encoder.finish(window) : @encoder.feed(input, window)
         end
-        if has_pending_output?
-          drain_result = @encoder.feed(Bytes.empty, window)
-          return StreamingEncoder::Result.new(
-            StreamingEncoder::Status::NeedMoreOutput,
-            feed_result.input_consumed, drain_result.output_written,
-            feed_result.resume_input_offset)
+
+        @end_in_progress = true
+        if input.empty?
+          finish_result = @encoder.finish(window)
+          @end_in_progress = false if finish_result.frame_complete?
+          return finish_result
         end
-        finish_result = @encoder.finish(window)
-        total_written = feed_result.output_written +
-                        finish_result.output_written
+
+        feed_result = @encoder.feed(input, window)
+        consumed = feed_result.input_consumed
+        written = feed_result.output_written
+        if feed_result.needs_more_output? || consumed < input.size
+          # Output filled or the input tail was not absorbed yet; the
+          # frame is deliberately not finished here.
+          return StreamingEncoder::Result.new(
+            StreamingEncoder::Status::NeedMoreOutput, consumed, written, consumed)
+        end
+
+        tail_window = written >= window.size ? Bytes.empty : window[written, window.size - written]
+        finish_result = @encoder.finish(tail_window)
+        @end_in_progress = false if finish_result.frame_complete?
         StreamingEncoder::Result.new(finish_result.status,
-          feed_result.input_consumed, total_written,
-          feed_result.resume_input_offset)
+          consumed, written + finish_result.output_written, consumed)
       end
 
       # libzstd return value: bytes remaining to flush. 0 once the
-      # directive is fully drained (for End: frame complete); otherwise
-      # the encoder's internally buffered remainder (> 0). For Continue
-      # the C API also returns a non-zero hint while blocks are pending;
-      # here that is exactly `pending_output_size`, 0 when all produced
-      # output was emitted this call. A completed `flush` now reports
+      # directive is fully drained (for End: frame complete with the
+      # end phase cleared); otherwise a nonzero value (the encoder's
+      # internally buffered remainder, or 1 as a progress hint while the
+      # remaining work is not yet buffered output). For Continue the C
+      # API also returns a non-zero hint while blocks are pending; here
+      # that is exactly `pending_output_size`, 0 when all produced output
+      # was emitted this call. A completed `flush` now reports
       # `Status::FlushComplete` (`operation_complete?` true,
       # `flush_complete?` true); it still maps to a `0` return here
       # because nothing remains to flush.
       private def remaining_to_flush(result : StreamingEncoder::Result,
                                      directive : EndDirective) : Int32
         pending = @encoder.pending_output_size
-        if directive == EndDirective::End && result.frame_complete?
-          0
+        if directive == EndDirective::End
+          if result.frame_complete? && !@end_in_progress
+            0
+          else
+            pending > 0 ? pending : 1
+          end
         elsif result.needs_more_output?
           pending > 0 ? pending : 1
         else
