@@ -533,7 +533,7 @@ module Zstd
     # frame (the dictionary itself is retained for the encoder's life).
     def reset : Nil
       @pending_input = IO::Memory.new
-      @pending_output = IO::Memory.new
+      @pending_output.clear
       @pending_output_pos = 0
       @history = seeded_dictionary_history
       @repeat_offsets = initial_repeats
@@ -864,7 +864,7 @@ module Zstd
         result(Status::FrameComplete, 0, 0)
       else
         @pending_input = IO::Memory.new
-        @pending_output = IO::Memory.new
+        @pending_output.clear
         @pending_output_pos = 0
         seal_closed
         result(Status::Closed, 0, 0)
@@ -940,7 +940,7 @@ module Zstd
       @pending_output_pos += take
       @total_output_size += take.to_u64
       if @pending_output_pos >= @pending_output.size
-        @pending_output = IO::Memory.new
+        @pending_output.clear
         @pending_output_pos = 0
       end
       offset + take
