@@ -25,7 +25,7 @@ What you get:
 dependencies:
   zstd:
     github: weirdbricks/zstd.cr
-    tag: v0.1.3
+    tag: v0.1.4
 ```
 
 Then run `shards install`. Requires Crystal `>= 1.10.0`. See

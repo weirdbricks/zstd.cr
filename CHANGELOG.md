@@ -13,6 +13,62 @@ human-readable record and is not read by the workflow.
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-27
+
+Performance parity release on top of v0.1.3. No public API or wire-format
+changes; frames remain standard zstd frames decodable by the `zstd` CLI
+and libzstd, with smaller output on the large text-like fixtures.
+
+### Added
+
+- Large-input fused encoder fast path for levels 1-3 (`write_fast_blocks`):
+  single 12-byte-key hash table, explicit offsets, packed 16-byte sequence
+  records, per-block frequency counting, and FSE state updates written
+  straight into the sequence bitstream. Large text-like compression now
+  beats both in-process libzstd and single-threaded stock `zstd` CLI across
+  the issue #27 cells (~606-635 MB/s at 16 MiB levels 1/3 vs ~470-515 MB/s
+  libzstd and ~347-396 MB/s single-thread CLI; ~558/568 MB/s at 1 MiB), with
+  smaller output (2,444,595 bytes at 16 MiB vs stock 2,685,820/2,733,036).
+- Regression spec covering the large non-periodic fused path at levels 1
+  and 3, including CLI interoperability.
+- Periodic fast path for large low-period inputs (issue #29): 16 MiB
+  repetitive compression reaches multi-GB/s with unchanged output size.
+
+### Changed
+
+- FSE encoder planning for large streams reuses previous tables and skips
+  needless custom table reconstruction; the fused path derives FSE table
+  state transitions in one reverse pass. Bitstream writes use a reserved
+  buffer with unchecked bit packing, and small fast-path literal sections
+  skip Huffman table construction.
+- Level 9 uses an 8-byte match key with a 32-step chain, improving both
+  speed and ratio (~89-90 MB/s at 16 MiB vs 76.3 MB/s target; 2,088,118
+  bytes vs stock 2,274,621).
+- Decoder hot paths use packed FSE state tables, a split literal-length
+  RLE fast path, quiet match copies, and outlined cold error paths
+  (issue #28), matching libzstd decompression speed on text-like frames.
+- `bench/compare.cr` and `bench/throughput.cr` pin the stock `zstd` CLI to
+  one worker (`-T1`) so CLI comparisons match the single-threaded in-process
+  measurements.
+
+### Limitations
+
+- Pure Crystal only: no C bindings or `libzstd` linkage. On hosts where the
+  stock `zstd` CLI defaults to multiple workers, its default level-1
+  throughput can exceed this single-threaded encoder; the benchmark
+  harnesses pass `-T1` for an apples-to-apples comparison.
+- Benchmarks comparing with didactic-drunk/zstd.cr require a local system
+  libzstd and a git-ignored clone of that shard (`benchmarks/README.md`).
+
+### Consumer pin
+
+```yaml
+dependencies:
+  zstd:
+    github: weirdbricks/zstd.cr
+    tag: v0.1.4
+```
+
 ## [0.1.3] - 2026-12-27
 
 Performance, correctness, and benchmark-tooling release on top of v0.1.2.
@@ -259,6 +315,7 @@ dependencies:
 
 (or `version: ~> 0.1.1`; then `shards install`).
 
+[0.1.4]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.1.4
 [0.1.3]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.1.3
 [0.1.1]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.1.1
 [0.1.0]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.1.0
