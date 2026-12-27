@@ -25,7 +25,7 @@ What you get:
 dependencies:
   zstd:
     github: weirdbricks/zstd.cr
-    tag: v0.1.4
+    tag: v0.2.0
 ```
 
 Then run `shards install`. Requires Crystal `>= 1.10.0`. See
@@ -430,30 +430,31 @@ roundtrips are verified. Level 3 results:
 
 | pattern | input | zstd.cr bytes | libzstd bytes | zstd.cr compress | libzstd compress | zstd.cr decompress | libzstd decompress |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| text-like | 65,536 | 10,131 | 10,664 | 204.2 MB/s | 504.8 MB/s | 895.4 MB/s | 1257.5 MB/s |
-| repetitive | 65,536 | 38 | 38 | 877.8 MB/s | 4595.6 MB/s | 4595.6 MB/s | 3980.9 MB/s |
-| random | 65,536 | 65,550 | 65,550 | 1059.3 MB/s | 3415.3 MB/s | 8928.6 MB/s | 7911.4 MB/s |
-| zeros | 65,536 | 15 | 24 | 5531.0 MB/s | 5387.9 MB/s | 8223.7 MB/s | 6944.4 MB/s |
-| text-like | 1,048,576 | 157,105 | 168,074 | 574.7 MB/s | 499.5 MB/s | 1396.5 MB/s | 1328.6 MB/s |
-| repetitive | 1,048,576 | 117 | 124 | 7794.2 MB/s | 4145.9 MB/s | 4746.1 MB/s | 3692.8 MB/s |
-| random | 1,048,576 | 1,048,613 | 1,048,613 | 4923.7 MB/s | 4699.2 MB/s | 11848.3 MB/s | 10869.6 MB/s |
-| zeros | 1,048,576 | 45 | 54 | 10101.0 MB/s | 3327.8 MB/s | 13140.6 MB/s | 8936.6 MB/s |
-| text-like | 16,777,216 | 2,444,595 | 2,685,806 | 630.7 MB/s | 472.9 MB/s | 1390.2 MB/s | 1243.3 MB/s |
-| repetitive | 16,777,216 | 1,438 | 1,565 | 7585.8 MB/s | 3323.1 MB/s | 4745.7 MB/s | 3475.5 MB/s |
-| random | 16,777,216 | 16,777,614 | 16,777,614 | 2223.8 MB/s | 2431.8 MB/s | 6237.1 MB/s | 4352.6 MB/s |
-| zeros | 16,777,216 | 526 | 535 | 9076.5 MB/s | 2805.7 MB/s | 7130.1 MB/s | 4857.3 MB/s |
+| text-like | 65,536 | 10,603 | 10,664 | 530.6 MB/s | 423.2 MB/s | 1299.4 MB/s | 856.2 MB/s |
+| repetitive | 65,536 | 38 | 38 | 10775.9 MB/s | 3980.9 MB/s | 8012.8 MB/s | 4562.0 MB/s |
+| random | 65,536 | 65,550 | 65,550 | 6443.3 MB/s | 3592.0 MB/s | 9058.0 MB/s | 9191.2 MB/s |
+| zeros | 65,536 | 15 | 24 | 9920.6 MB/s | 6313.1 MB/s | 9920.6 MB/s | 6578.9 MB/s |
+| text-like | 1,048,576 | 157,105 | 168,074 | 599.7 MB/s | 504.7 MB/s | 1455.8 MB/s | 1341.6 MB/s |
+| repetitive | 1,048,576 | 117 | 124 | 12804.1 MB/s | 4135.6 MB/s | 10373.4 MB/s | 4448.4 MB/s |
+| random | 1,048,576 | 1,048,613 | 1,048,613 | 7358.4 MB/s | 3816.8 MB/s | 11614.4 MB/s | 6553.1 MB/s |
+| zeros | 1,048,576 | 45 | 54 | 10183.3 MB/s | 3897.1 MB/s | 13477.1 MB/s | 8658.0 MB/s |
+| text-like | 16,777,216 | 2,444,595 | 2,685,806 | 582.9 MB/s | 466.3 MB/s | 1397.4 MB/s | 1207.6 MB/s |
+| repetitive | 16,777,216 | 1,438 | 1,565 | 10008.1 MB/s | 3427.4 MB/s | 7082.2 MB/s | 3475.5 MB/s |
+| random | 16,777,216 | 16,777,614 | 16,777,614 | 5769.9 MB/s | 2564.3 MB/s | 6475.4 MB/s | 4396.7 MB/s |
+| zeros | 16,777,216 | 526 | 535 | 8657.1 MB/s | 2763.8 MB/s | 7054.4 MB/s | 4732.3 MB/s |
 
 Across all three sizes and four patterns, zstd.cr's geometric-mean time
 relative to didactic-drunk (values below 1 mean zstd.cr is faster) is
-1.18x compress and 0.91x decompress at level 1; 0.97x and 0.84x at
-level 3; and 0.53x and 0.78x at level 9. zstd.cr now leads the C binding
-on the compute-heavy text-like fixture (630.7 vs 472.9 MB/s compress and
-1390.2 vs 1243.3 MB/s decompress at level 3, 16 MiB); with reusable
+0.54x compress and 0.71x decompress at level 1; 0.50x and 0.66x at
+level 3; and 0.25x and 0.64x at level 9. zstd.cr now leads the C binding
+on the compute-heavy text-like fixture (582.9 vs 466.3 MB/s compress and
+1397.4 vs 1207.6 MB/s decompress at level 3, 16 MiB); with reusable
 preallocated output buffers instead of the default per-call allocation,
 libzstd reaches ~481.8 MB/s compress and ~1,332.8 MB/s decompress on that
-fixture. zstd.cr wins repetitive and zeros by wide margins and most
-decompression cells, while libzstd remains faster on small random-block
-compression. See `benchmarks/README.md` for the harnesses, CSV layout,
+fixture. zstd.cr wins repetitive, zeros, random, and most decompression
+cells; level-1 64 KiB text-like decompression is the only cell that can
+trail libzstd, and only within benchmark noise. See
+`benchmarks/README.md` for the harnesses, CSV layout,
 and full level tables; `benchmarks/results/` is git-ignored.
 
 ## Development

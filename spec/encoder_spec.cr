@@ -412,6 +412,18 @@ describe Zstd::Encoder do
     assert compressed.size < 32
   end
 
+  it "emits a minimal RLE frame for 64 KiB zeros at level 1" do
+    data = Bytes.new(65_536, 0_u8)
+    compressed = Zstd::Encoder.new(1, true).compress(data)
+    assert_equal 15, compressed.size
+    header = zstd_encoder_first_block_header(compressed)
+    assert_equal Zstd::BlockType::RLE, ((header >> 1) & 3_u32).to_u8
+    assert_equal 1_u32, header & 1_u32
+    assert_equal 65_536, (header >> 3).to_i32
+    assert_equal data, Zstd.decompress(compressed)
+    assert_equal data, zstd_cli_decompress(compressed) if zstd_cli
+  end
+
   it "writes minimal frame headers with matching content sizes" do
     [0, 1, 255, 256, 1000, 65_791, 65_792, 131_072].each do |size|
       data = Bytes.new(size, 0_u8)

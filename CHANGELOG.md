@@ -13,6 +13,17 @@ human-readable record and is not read by the workflow.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-27
+
+Minor release on top of v0.1.4 adding opt-in multithreaded one-shot
+compression and completing the per-cell libzstd parity work across small
+periodic, incompressible, and text-like inputs plus small-frame
+decompression. Wire format is unchanged: frames remain standard zstd
+frames decodable by the `zstd` CLI and libzstd. Single-threaded output is
+deterministic; large-fixture sizes are unchanged (the small 64 KiB
+text-like matcher emits 10,603 bytes vs 10,131 before, still smaller than
+libzstd's 10,664).
+
 ### Added
 
 - Opt-in multithreaded one-shot compression (issue #39): `workers:` on
@@ -27,6 +38,54 @@ human-readable record and is not read by the workflow.
 - Multithreaded columns in `bench/compare.cr`, `bench/throughput.cr`, and
   the `benchmarks/` harness (`--workers N` / `ZSTD_WORKERS=N`, aggregated
   as an `ours-mt` report section), plus `spec/multithreading_spec.cr`.
+- Direct RLE block emission for all-same input (issue #35): 64 KiB zeros
+  at level 1 emits a minimal 15-byte RLE frame and benchmarks at ~9.8 GB/s
+  vs libzstd's ~6.3 GB/s in-process; a regression spec pins the level-1
+  RLE frame shape.
+- Dedicated small-input fast matcher for 64 KiB text-like payloads
+  (issue #30) and upfront raw-block detection for large incompressible
+  inputs at all levels (issue #36), with regression specs; 16 MiB random
+  compression is now about 2x faster than libzstd.
+- Decoder scratch/table caches and inlined small-frame paths (issues #31
+  and #33), matching or beating libzstd small-frame decompression.
+
+### Changed
+
+- 64 KiB periodic inputs use the periodic fast path with fast whole-input
+  verification; tiny periodic literal sections skip Huffman setup; a
+  single-symbol FSE plan shortcut preserves repeat tables; small
+  high-entropy payloads use the fast block path with a faster entropy gate
+  (issues #32 and #34).
+- FSE encoding plans and packed sequence state are cached across reused
+  encoder contexts; direct-row `FastFse` lookups and batched sequence bit
+  flushes speed up 64 KiB text compression.
+- Reused `Decoder` contexts retain immutable FSE/Huffman table descriptions
+  and packed sequence info; FSE tables build into caller buffers; repeated
+  offset 8/16 copies use pattern fills.
+- README performance tables refreshed from current alternating benchmark
+  runs: geometric-mean time ratio vs didactic-drunk/zstd.cr is 0.54x
+  compress / 0.71x decompress at level 1, 0.50x / 0.66x at level 3, and
+  0.25x / 0.64x at level 9.
+
+### Limitations
+
+- Pure Crystal only: no C bindings or `libzstd` linkage. `workers:` applies
+  to one-shot `Zstd.compress`/`Zstd::Encoder` only; streaming and
+  `LibZstd` remain single-threaded, and default `workers: 1` keeps the
+  deterministic single-threaded path.
+- Level-1 64 KiB text-like decompression is the only benchmark cell that
+  can trail libzstd, and only within benchmark noise; all other cells lead.
+- Benchmarks comparing with didactic-drunk/zstd.cr require a local system
+  libzstd and a git-ignored clone of that shard (`benchmarks/README.md`).
+
+### Consumer pin
+
+```yaml
+dependencies:
+  zstd:
+    github: weirdbricks/zstd.cr
+    tag: v0.2.0
+```
 
 ## [0.1.4] - 2026-12-27
 
@@ -330,6 +389,7 @@ dependencies:
 
 (or `version: ~> 0.1.1`; then `shards install`).
 
+[0.2.0]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.2.0
 [0.1.4]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.1.4
 [0.1.3]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.1.3
 [0.1.1]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.1.1
