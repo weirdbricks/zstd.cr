@@ -47,7 +47,7 @@ module BenchmarkReport
     {dir, out_path}
   end
 
-  def self.load_lib(dir : String, prefix : String) : Table
+  def self.load_lib(dir : String, prefix : String, lib_name : String) : Table
     data = Table.new
     files = Dir.glob(File.join(dir, "#{prefix}_*.csv")).sort
     files.each do |path|
@@ -59,6 +59,7 @@ module BenchmarkReport
         unless cols.size == 8
           raise "malformed row in #{path}: #{line}"
         end
+        next unless cols[0] == lib_name
         level = cols[1].to_i
         pattern = cols[2]
         size = cols[3].to_i64
@@ -233,9 +234,9 @@ module BenchmarkReport
 
   def self.run(args : Array(String)) : Nil
     dir, out_path = parse_args(args)
-    ours = load_lib(dir, "ours")
-    drunk = load_lib(dir, "drunk")
-    prealloc = load_lib(dir, "drunk_prealloc")
+    ours = load_lib(dir, "ours", "ours")
+    drunk = load_lib(dir, "drunk", "drunk")
+    prealloc = load_lib(dir, "drunk_prealloc", "drunk-prealloc")
     if ours.empty? && drunk.empty? && prealloc.empty?
       raise "no benchmark CSV files found in #{dir}"
     end

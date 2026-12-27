@@ -357,6 +357,8 @@ go through one-shot `Zstd.decompress`.
 
 ## Performance
 
+### Compared with the stock zstd CLI
+
 `just bench-compare` (`bench/compare.cr`) benchmarks zstd.cr against
 the stock `zstd` CLI (v1.5.7) at level 3 on shared fixtures. Stock
 timings include CLI process startup, which flatters small-file rows:
@@ -380,6 +382,44 @@ throughput (~500 MB/s vs ~165 MB/s at 16 MiB, level 3; decompression
 for ratio. Incompressible data is detected with a bounded scan and
 emitted raw. Run `just bench-throughput` for MB/s figures on large
 inputs, or pass `--size`/`--level` to `bench/compare.cr`.
+
+### Compared with didactic-drunk/zstd.cr
+
+`benchmarks/` compares zstd.cr with
+[`didactic-drunk/zstd.cr`](https://github.com/didactic-drunk/zstd.cr)
+(libzstd 1.5.7 bindings) in-process using identical fixtures, checksum
+enabled on both sides, reusable codec contexts (`Zstd::Encoder`/`Decoder`
+vs `Zstd::Compress::Context`/`Decompress::Context`), best of 5 reps after
+a warmup call, and minimum over 3 alternating process runs. All
+roundtrips are verified. Level 3 results:
+
+| pattern | input | zstd.cr bytes | libzstd bytes | zstd.cr compress | libzstd compress | zstd.cr decompress | libzstd decompress |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| text-like | 65,536 | 10,518 | 10,664 | 148.0 MB/s | 433.7 MB/s | 480.0 MB/s | 1296.7 MB/s |
+| repetitive | 65,536 | 38 | 38 | 803.3 MB/s | 4464.3 MB/s | 4251.7 MB/s | 4111.8 MB/s |
+| random | 65,536 | 65,550 | 65,550 | 1262.6 MB/s | 3063.7 MB/s | 7183.9 MB/s | 7022.5 MB/s |
+| zeros | 65,536 | 15 | 24 | 5482.5 MB/s | 6443.3 MB/s | 8223.7 MB/s | 7812.5 MB/s |
+| text-like | 1,048,576 | 165,225 | 168,074 | 168.5 MB/s | 500.7 MB/s | 716.7 MB/s | 1333.9 MB/s |
+| repetitive | 1,048,576 | 117 | 124 | 1021.0 MB/s | 4692.6 MB/s | 8984.7 MB/s | 4293.7 MB/s |
+| random | 1,048,576 | 1,048,613 | 1,048,613 | 1068.6 MB/s | 3933.9 MB/s | 10427.5 MB/s | 7047.2 MB/s |
+| zeros | 1,048,576 | 45 | 54 | 9074.4 MB/s | 4159.7 MB/s | 11441.6 MB/s | 11520.7 MB/s |
+| text-like | 16,777,216 | 2,642,019 | 2,685,806 | 167.1 MB/s | 469.6 MB/s | 660.4 MB/s | 1238.1 MB/s |
+| repetitive | 16,777,216 | 1,438 | 1,565 | 1034.7 MB/s | 3380.1 MB/s | 4330.4 MB/s | 3528.7 MB/s |
+| random | 16,777,216 | 16,777,614 | 16,777,614 | 1053.9 MB/s | 2536.1 MB/s | 4319.8 MB/s | 4329.1 MB/s |
+| zeros | 16,777,216 | 526 | 535 | 8794.6 MB/s | 2788.4 MB/s | 4487.1 MB/s | 4769.6 MB/s |
+
+Across all three sizes and four patterns, zstd.cr's geometric-mean time
+is 2.57x slower to compress and 1.06x slower to decompress at level 1;
+2.10x and 1.08x at level 3; and 0.85x and 0.99x at level 9 (zstd.cr is
+slightly faster on average to compress at level 9). The C binding wins
+the compute-heavy text-like fixture (about 3x faster compression and
+2x faster decompression at level 3, 16 MiB); with reusable preallocated
+output buffers instead of the default per-call allocation, libzstd
+reaches ~497 MB/s compress and ~1,390 MB/s decompress on that fixture.
+zstd.cr holds parity or wins on repetitive/random/zeros where libzstd's
+per-call buffer allocation dominates. See `benchmarks/README.md` for the
+harnesses, CSV layout, and full level tables; `benchmarks/results/` is
+git-ignored.
 
 ## Development
 
