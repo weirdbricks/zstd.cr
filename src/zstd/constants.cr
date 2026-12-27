@@ -5,9 +5,14 @@ module Zstd
 
   MAX_BLOCK_SIZE          = 131_072
   DEFAULT_MAX_WINDOW_SIZE = 128_u64 * 1024 * 1024
-  DEFAULT_LEVEL           =        3
-  MIN_LEVEL               = -131_072
-  MAX_LEVEL               =       22
+  # Compression-level bounds: the single source of truth for the
+  # accepted range. `Encoder`/`StreamingEncoder` validate against
+  # these, `Zstd.min_level`/`max_level` (and
+  # `Zstd::LibZstd.min_clevel`/`max_clevel`) report them, and
+  # `spec/capabilities_spec.cr` pins the boundary behavior.
+  DEFAULT_LEVEL =        3
+  MIN_LEVEL     = -131_072
+  MAX_LEVEL     =       22
 
   module BlockType
     RAW        = 0_u8

@@ -13,7 +13,61 @@ require "./zstd/streaming_encoder"
 require "./zstd/libzstd_compat"
 
 module Zstd
+  # Shard version of this library (from `shard.yml`, via the `shards`
+  # version macro at compile time). Note this is the version of this
+  # pure-Crystal library, not of any libzstd build — there is none.
   VERSION = {{ `shards version "#{__DIR__}"`.chomp.stringify }}
+
+  # Whether this library can compress/decompress.
+  #
+  # Always `true`: this is a pure-Crystal implementation with no C
+  # bindings, no dynamic loading, and no runtime dependency on
+  # libzstd, so there is no "library not found" failure mode. It
+  # exists for consumer-negotiation parity with code that loads
+  # libzstd dynamically (e.g. openrsync-crystal-core's loader), which
+  # can gate on `Zstd.available?` instead of a load-probe result and
+  # drop libzstd-missing skip conditions entirely. See the
+  # "Migrating from a dynamic libzstd loader" section of the README.
+  def self.available? : Bool
+    true
+  end
+
+  # Lowest compression level `Encoder`/`StreamingEncoder` accept
+  # (inclusive). Derived from the shared `MIN_LEVEL` constant in
+  # `constants.cr`, which is the single source of truth also used by
+  # encoder validation and `LibZstd.min_clevel`.
+  def self.min_level : Int32
+    MIN_LEVEL
+  end
+
+  # Highest compression level `Encoder`/`StreamingEncoder` accept
+  # (inclusive), mirroring `MAX_LEVEL` (see `min_level`).
+  def self.max_level : Int32
+    MAX_LEVEL
+  end
+
+  # Default compression level (`DEFAULT_LEVEL`, currently `3`).
+  def self.default_level : Int32
+    DEFAULT_LEVEL
+  end
+
+  # This library's version string; identical to the `VERSION`
+  # constant. (libzstd's `ZSTD_versionString()` equivalent for
+  # negotiation/logging; again, a pure-Crystal shard version, not a
+  # libzstd version.)
+  def self.version : String
+    VERSION
+  end
+
+  # Capability constants for compile-time-style negotiation; see the
+  # README's capability section. These are `true` by construction:
+  # streaming encoding/decoding are part of this library itself, not
+  # optional add-ons that could be missing at runtime.
+  SUPPORTS_STREAMING = true
+
+  # The `Zstd::LibZstd` adapter is always compiled in alongside the
+  # engine (there is no feature flag that could exclude it).
+  SUPPORTS_LIBZSTD_COMPAT = true
 
   def self.compress(data : Bytes, level : Int32 = DEFAULT_LEVEL,
                     checksum : Bool = true) : Bytes

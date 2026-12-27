@@ -43,8 +43,11 @@ module Zstd::Huffman
     getter codes : Array(UInt32)
     getter weights : Array(Int32)
     getter last_symbol : Int32
+    getter? fse_tree : Bool
 
-    private def initialize(@max_bits, @lengths, @codes, @weights, @last_symbol)
+    @tree_description_bytes : Bytes
+
+    private def initialize(@max_bits, @lengths, @codes, @weights, @last_symbol, @tree_description_bytes, @fse_tree)
     end
 
     def self.build(data : Bytes) : EncodeTable?
@@ -58,31 +61,35 @@ module Zstd::Huffman
         last_symbol = symbol
         nonzero += 1
       end
-      return if nonzero < 2 || last_symbol > 128
+      return if nonzero < 2
       lengths = limited_lengths(freqs, last_symbol, MAX_BITS)
-      max_bits = 0
-      lengths.each { |len| max_bits = len if len > max_bits }
+      lengths = lengths_with_uniform_perturbation(lengths, last_symbol)
+      return unless lengths
+      max_bits = lengths.max
       return if max_bits <= 0 || max_bits > MAX_BITS
-      weights = Array(Int32).new(256, 0)
-      lengths.each_with_index do |len, symbol|
-        weights[symbol] = len == 0 ? 0 : max_bits + 1 - len
-      end
+      weights = weights_for_lengths(lengths, max_bits)
       codes = assign_codes(weights, max_bits)
-      new(max_bits, lengths, codes, weights, last_symbol)
+      tree, fse_tree = build_tree_description(weights, last_symbol)
+      return unless tree
+      new(max_bits, lengths, codes, weights, last_symbol, tree, fse_tree)
+    end
+
+    # A listed-weight sequence with a single distinct value cannot be
+    # terminated by the two-state FSE weight decoder (every state
+    # read consumes 0 bits, so decoding never overreads). This
+    # arises for a contiguous full alphabet above symbol 128 with
+    # uniform lengths; perturb the lengths Kraft-neutrally so the
+    # weights take several distinct values at negligible cost.
+    private def self.lengths_with_uniform_perturbation(lengths : Array(Int32),
+                                                       last_symbol : Int32) : Array(Int32)?
+      return lengths if last_symbol <= 128
+      weights = weights_for_lengths(lengths, lengths.max)
+      return lengths unless listed_weights_uniform?(weights, last_symbol)
+      perturb_uniform_lengths(lengths, last_symbol)
     end
 
     def tree_description : Bytes
-      count = @last_symbol
-      result = Bytes.new(1 + (count + 1) // 2)
-      result[0] = (127 + count).to_u8
-      i = 0
-      while i < count
-        high = @weights[i]
-        low = i + 1 < count ? @weights[i + 1] : 0
-        result[1 + i // 2] = ((high << 4) | low).to_u8
-        i += 2
-      end
-      result
+      @tree_description_bytes.dup
     end
 
     def encode_stream(data : Bytes) : Bytes
@@ -143,6 +150,254 @@ module Zstd::Huffman
         end
       end
       lengths
+    end
+
+    private def self.weights_for_lengths(lengths : Array(Int32), max_bits : Int32) : Array(Int32)
+      weights = Array(Int32).new(256, 0)
+      lengths.each_with_index do |len, symbol|
+        weights[symbol] = len == 0 ? 0 : max_bits + 1 - len
+      end
+      weights
+    end
+
+    private def self.listed_weights_uniform?(weights : Array(Int32), last_symbol : Int32) : Bool
+      return true if last_symbol < 2
+      first = weights[0]
+      return false if first == 0
+      (0...last_symbol).each do |symbol|
+        return false unless weights[symbol] == first
+      end
+      true
+    end
+
+    # Kraft-neutral perturbation for the uniform listed-weights case:
+    # lengthen two symbols by one bit and shorten one symbol by one
+    # bit (delta: -2 * 2^-(L+1) + 2^-L = 0), yielding three distinct
+    # weights so the FSE weight stream can terminate. Returns nil
+    # when shortening is impossible (all lengths <= 2 in the
+    # candidate slots, e.g. the two-symbol alphabet -- such data
+    # falls back to raw/RLE literal sections in the encoders).
+    private def self.perturb_uniform_lengths(lengths : Array(Int32), last_symbol : Int32) : Array(Int32)?
+      return if lengths[0] < 1
+      shorts = [] of Int32
+      symbol = 0
+      while symbol <= last_symbol && shorts.size < 1
+        shorts << symbol if lengths[symbol] > 2
+        symbol += 1
+      end
+      short = shorts.first?
+      return unless short
+      # Prefer a short candidate distinct from the two lengthened
+      # symbols, which are the first two symbols != short.
+      lengthens = [] of Int32
+      sym = 0
+      while sym <= last_symbol && lengthens.size < 2
+        lengthens << sym if sym != short
+        sym += 1
+      end
+      return if lengthens.size < 2
+      perturbed = lengths.dup
+      perturbed[short] -= 1
+      lengthens.each { |lengthen| perturbed[lengthen] += 1 }
+      perturbed
+    end
+
+    # RFC 8878 section 4.2.1 tree descriptions. When the last used
+    # symbol is <= 128 the direct form (header byte `127 + n` coding
+    # `n` listed nibbles, the final weight implied) always suffices
+    # and is chosen, matching prior encoder behaviour. For larger
+    # alphabets the listed weights (symbols `0...last_symbol`, the
+    # last symbol's weight left implied) are FSE-compressed with the
+    # two-state interleaved scheme reversed from `decode_weights`:
+    # a one-byte header holding the FSE payload size (< 128 because
+    # the listed weights really compress), then the FSE table
+    # description (`FSE.write_table_description` at accuracy log 6,
+    # the log `parse_fse_table` requests as maximum), then a
+    # backward bitstream whose first-read values are the two initial
+    # states. Alternating the even/odd listed weights between the
+    # two states wastes no bits: each encoder stream's trailing
+    # update is flushed with the decoder's overread rule.
+    private def self.build_tree_description(weights : Array(Int32), last_symbol : Int32) : {Bytes?, Bool}
+      if last_symbol <= 128
+        count = last_symbol
+        result = Bytes.new(1 + (count + 1) // 2)
+        result[0] = (127 + count).to_u8
+        i = 0
+        while i < count
+          high = weights[i]
+          low = i + 1 < count ? weights[i + 1] : 0
+          result[1 + i // 2] = ((high << 4) | low).to_u8
+          i += 2
+        end
+        return {result, false}
+      end
+      listed = weights[0, last_symbol]
+      fse = encode_fse_weights(listed)
+      return {nil, true} unless fse
+      return {nil, true} if fse.size >= 127
+      io = IO::Memory.new
+      io.write_byte(fse.size.to_u8)
+      io.write(fse)
+      {io.to_slice.dup, true}
+    rescue ArgumentError
+      {nil, true}
+    end
+
+    private def self.encode_fse_weights(listed : Array(Int32)) : Bytes?
+      prepared = prepare_fse_weight_table(listed)
+      return unless prepared
+      table, description = prepared
+      encoded = encode_fse_weight_bitstream(table, listed)
+      return unless encoded
+      bitstream, _accuracy_log = encoded
+      return unless verify_fse_weights(table, bitstream, listed)
+      io = IO::Memory.new
+      io.write(description)
+      io.write(bitstream)
+      io.to_slice.dup
+    rescue ArgumentError
+      nil
+    end
+
+    private def self.prepare_fse_weight_table(listed : Array(Int32)) : {FSE::DecodeTable, Bytes}?
+      frequencies = Array(Int32).new(MAX_BITS + 1, 0)
+      listed.each do |weight|
+        return if weight < 0 || weight > MAX_BITS
+        frequencies[weight] += 1
+      end
+      distinct = frequencies.count { |freq| freq > 0 }
+      return if distinct < 2 || listed.size < 2
+      normalized = FSE.build_normalized(frequencies, 6, 6)
+      return unless normalized
+      description = FSE.write_table_description(normalized, 6)
+      table = FSE::DecodeTable.from_normalized(normalized, 6)
+      begin
+        parsed, consumed = FSE.read_table_description(description, 255, 6)
+      rescue CorruptionError
+        return
+      end
+      return unless consumed == description.size && parsed.same_as?(table)
+      {table, description}
+    end
+
+    # Decoder `decode_weights` alternates states s1, s2, s1, s2...
+    # and reads each update *after* emitting that state's symbol,
+    # so the read order is: s1 init, s2 init, upd(s1@0), upd(s2@0),
+    # upd(s1@1), upd(s2@1), ... The encoder therefore interleaves
+    # the two streams' updates pairwise; each stream's last symbol
+    # needs no emitted update, since the decoder emits the final
+    # symbol(s) after its overread check.
+    private def self.encode_fse_weight_bitstream(table : FSE::DecodeTable,
+                                                 listed : Array(Int32)) : {Bytes, Int32}?
+      evens = [] of Int32
+      odds = [] of Int32
+      listed.each_with_index do |weight, idx|
+        if idx.even?
+          evens << weight
+        else
+          odds << weight
+        end
+      end
+      return if odds.empty?
+      codec = FSE::EncodeCodec.new(table)
+      even_state, even_updates = codec.encode(evens)
+      odd_state, odd_updates = codec.encode(odds)
+      ops = Array({UInt64, Int32}).new
+      ops << {even_state.to_u64, table.accuracy_log}
+      ops << {odd_state.to_u64, table.accuracy_log}
+      append_interleaved_updates(ops, even_updates, odd_updates)
+      {write_backward_ops(ops), table.accuracy_log}
+    rescue ArgumentError
+      nil
+    end
+
+    private def self.append_interleaved_updates(ops : Array({UInt64, Int32}),
+                                                even_updates : Array({Int32, Int32}),
+                                                odd_updates : Array({Int32, Int32})) : Nil
+      pairs = Math.max(even_updates.size, odd_updates.size)
+      pairs.times do |i|
+        if i < even_updates.size && even_updates[i][1] > 0
+          ops << {even_updates[i][0].to_u64, even_updates[i][1]}
+        end
+        if i < odd_updates.size && odd_updates[i][1] > 0
+          ops << {odd_updates[i][0].to_u64, odd_updates[i][1]}
+        end
+      end
+      nil
+    end
+
+    private def self.write_backward_ops(ops : Array({UInt64, Int32})) : Bytes
+      writer = BitWriter.new
+      index = ops.size - 1
+      while index >= 0
+        value, bits = ops[index]
+        writer.write_bits(value, bits) if bits > 0
+        index -= 1
+      end
+      writer.finish
+    end
+
+    # Exact simulation of `Huffman.decode_weights` (the private
+    # decoder used by `parse_fse_table`), so a candidate bitstream
+    # is accepted only when the shipped decoder reproduces the
+    # listed weights bit-for-bit.
+    private def self.verify_fse_weights(table : FSE::DecodeTable, bitstream : Bytes,
+                                        listed : Array(Int32)) : Bool
+      decoded = simulate_fse_weight_decode(table, bitstream)
+      !decoded.nil? && decoded == listed
+    rescue CorruptionError
+      false
+    end
+
+    private def self.simulate_fse_weight_decode(table : FSE::DecodeTable,
+                                                bitstream : Bytes) : Array(Int32)?
+      reader = BitReader.new(bitstream)
+      accuracy_log = table.accuracy_log
+      s1 = reader.read_bits(accuracy_log).to_i32
+      return if reader.overread?
+      s2 = reader.read_bits(accuracy_log).to_i32
+      return if reader.overread?
+      decoded = [] of Int32
+      loop do
+        step = weight_decode_step(table, reader, s1, s2, decoded)
+        return if step.nil?
+        s1, s2, done = step
+        break if done
+      end
+      decoded
+    end
+
+    private def self.weight_decode_step(table : FSE::DecodeTable, reader : BitReader,
+                                        s1_in : Int32, s2_in : Int32,
+                                        decoded : Array(Int32)) : {Int32, Int32, Bool}?
+      s1 = s1_in
+      s2 = s2_in
+      return unless emit_weight(table, s1, decoded)
+      s1 = advance_weight_state(table, reader, s1)
+      if reader.overread?
+        return unless emit_weight(table, s2, decoded)
+        return {s1, s2, true}
+      end
+      return unless emit_weight(table, s2, decoded)
+      s2 = advance_weight_state(table, reader, s2)
+      if reader.overread?
+        return unless emit_weight(table, s1, decoded)
+        return {s1, s2, true}
+      end
+      {s1, s2, false}
+    end
+
+    private def self.emit_weight(table : FSE::DecodeTable, state : Int32,
+                                 decoded : Array(Int32)) : Bool
+      return false if state < 0 || state >= table.entries.size || decoded.size >= 255
+      decoded << table[state].symbol
+      true
+    end
+
+    private def self.advance_weight_state(table : FSE::DecodeTable, reader : BitReader,
+                                          state : Int32) : Int32
+      entry = table[state]
+      entry.baseline + reader.read_bits(entry.nb_bits).to_i32
     end
 
     private def self.assign_codes(weights : Array(Int32), max_bits : Int32) : Array(UInt32)

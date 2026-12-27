@@ -259,7 +259,7 @@ end
 | Compressed blocks | Yes | Yes |
 | Raw literals | Yes | Yes |
 | RLE literals | Yes | Yes |
-| Huffman-compressed literals | Yes | Yes (direct tree headers, 1 or 4 streams) |
+| Huffman-compressed literals | Yes | Yes (direct tree headers <=128 symbols, FSE-compressed weight headers up to 256 symbols, 1 or 4 streams) |
 | Sequences with FSE tables | Yes (predefined, RLE, compressed, repeat) | Yes (predefined, RLE, custom compressed, and repeat modes, chosen per symbol type per block by encoded cost) |
 | Repeat offsets | Yes | Yes (codes 1..3 emitted when they resolve to the match offset) |
 | Frame content size field | Parsed and checked | Emitted |
@@ -268,6 +268,7 @@ end
 | Streaming input (compress) | n/a | Yes (`StreamingEncoder`) |
 | Streaming output (decompress) | Yes | n/a |
 | libzstd-shaped streaming adapter (`Zstd::LibZstd`) | Yes | Yes |
+| Capability negotiation (`available?`, level range, `VERSION`) | Yes | Yes (always available; pure Crystal, no libzstd to load) |
 | `decompress_to_io` output streaming | Yes | n/a |
 
 Notes and limitations:
@@ -277,9 +278,11 @@ Notes and limitations:
 - The encoder favours a small, clear implementation over ratio: for
   sequences it picks, per symbol type and block, the cheapest of repeat,
   RLE, predefined, or custom normalized FSE tables (accuracy logs up to
-  9 for LL/ML and 8 for offsets), and emits direct Huffman tree headers
-  only when the literal alphabet peaks at byte 128 or below (raw literals are
-  the fallback). Its output is a valid standard frame and decompresses with
+  9 for LL/ML and 8 for offsets). Huffman-compressed literals cover the
+  full 0-255 byte range: alphabets ending at or below symbol 128 use
+  direct tree headers and larger alphabets use FSE-compressed weight
+  headers, selected against raw/RLE by actual section size in both
+  encoders (raw literals are the fallback). Its output is a valid standard frame and decompresses with
   libzstd/zstd CLI, but compressed sizes are typically larger than libzstd's,
   especially at higher levels.
 - Levels select match-search effort; the default is `3`, and the spec suite
@@ -412,6 +415,61 @@ openrsync's wrappers are thin loops over `ZSTD_compressStream2` /
 
 Deterministic specs for all of the above live in
 `spec/libzstd_compat_spec.cr`.
+
+## Capability negotiation and migrating from a dynamic libzstd loader
+
+Consumers that used to probe for a system libzstd at runtime (for
+example via `openrsync-crystal-core`'s dynamic lib loader) can
+negotiate unconditionally with this library — there is nothing to
+load, so availability is a constant answer, not a probe result:
+
+```crystal
+Zstd.available?        # => true (always; pure Crystal, no libzstd)
+Zstd.min_level         # => -131072 (inclusive)
+Zstd.max_level         # => 22 (inclusive)
+Zstd.default_level     # => 3
+Zstd.version           # => Zstd::VERSION (this shard's version, not libzstd's)
+Zstd::SUPPORTS_STREAMING      # => true (compiled in, not feature-detected)
+Zstd::SUPPORTS_LIBZSTD_COMPAT # => true
+```
+
+`min_level`/`max_level` are derived from the shared
+`Zstd::MIN_LEVEL`/`MAX_LEVEL` constants in `src/zstd/constants.cr`
+(the same constants `Encoder`/`StreamingEncoder` validate against
+and `LibZstd.min_clevel`/`max_clevel` report), so the helpers can
+never drift from the accepted range. Specs live in
+`spec/capabilities_spec.cr`.
+
+### openrsync migration notes
+
+openrsync-crystal-core currently resolves libzstd dynamically and
+skips its zstd tests/behaviour when the library is absent. Against
+this shard the migration is:
+
+- Delete the dynamic lib loader (`LibZstd`/`dlopen`-style binding
+  resolution, `ZSTD_isError`-on-load checks, and any
+  "libzstd not found" fallback path); add `zstd` as a normal shard
+  dependency and `require "zstd"`.
+- Replace the loader's availability probe with `Zstd.available?`
+  (always `true`), and remove every skip conditioned on libzstd
+  presence (`skip "libzstd not available" unless ...` and friends):
+  the zstd specs now run unconditionally.
+- Replace `ZSTD_minCLevel()`/`ZSTD_maxCLevel()` queries with
+  `Zstd.min_level`/`Zstd.max_level` (or the adapter's
+  `Zstd::LibZstd.min_clevel`/`max_clevel` — same values). Where the
+  old code clamped a user level into the libzstd range, clamp with
+  those helpers, e.g. `level.clamp(Zstd.min_level, Zstd.max_level)`;
+  where it passed levels straight to libzstd, out-of-range levels
+  now raise `ArgumentError` from `Encoder.new` instead of being
+  silently clamped by the C library.
+- Replace `ZSTD_versionString()`/`ZSTD_versionNumber()` logging with
+  `Zstd.version`/`Zstd::VERSION` (the shard version of this
+  library — reports are about zstd.cr, not a libzstd build, since
+  there is none).
+- Keep the streaming port (`Zstd::LibZstd`, see above) for the
+  `ZSTD_compressStream2`/`ZSTD_decompressStream` loops in
+  `ZstdEncoder`/`ZstdDecoder`; no C symbols, no `libzstd` link or
+  runtime dependency remains.
 
 ## CLI interoperability
 

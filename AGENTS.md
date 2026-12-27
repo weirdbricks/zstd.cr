@@ -23,10 +23,24 @@ Hard constraints:
 - `src/zstd.cr` is the public entry point and requires the files under
   `src/zstd/`.
 - `src/zstd.cr` public module API: `compress`, `decompress`,
-  `decompress_to_io`, `frame_info`, `skippable_frame?`, `VERSION`.
+  `decompress_to_io`, `frame_info`, `skippable_frame?`, `VERSION`,
+  plus capability-negotiation helpers (issue #15): `available?`
+  (always `true` — pure Crystal, no libzstd to load; exists for
+  parity with dynamic-loader consumers), `min_level`/`max_level`/
+  `default_level` (derived from `MIN_LEVEL`/`MAX_LEVEL`/
+  `DEFAULT_LEVEL` in `constants.cr`, the single source of truth
+  also used by `Encoder`/`StreamingEncoder` validation and
+  `LibZstd.min_clevel`/`max_clevel`), `version` (mirrors
+  `VERSION`), and constants `SUPPORTS_STREAMING`/
+  `SUPPORTS_LIBZSTD_COMPAT` (both always `true`). Specs:
+  `spec/capabilities_spec.cr`.
 - `src/zstd/errors.cr` error hierarchy: `Error`, `CorruptionError`,
   `UnsupportedError`, `LimitError`.
 - `src/zstd/constants.cr` magic values, block size and default limits.
+  `MIN_LEVEL`/`MAX_LEVEL` (and `DEFAULT_LEVEL`) here are the single
+  source of truth for the accepted compression-level range used by
+  encoder validation, the `Zstd.min_level`/`max_level` helpers, and
+  `LibZstd.min_clevel`/`max_clevel` — change the range here only.
 - `src/zstd/binary.cr` little-endian integer readers/writers.
 - `src/zstd/frame_header.cr` frame header parser and skippable magic
   check.
@@ -41,7 +55,9 @@ Hard constraints:
   per-symbol-type mode selection (`plan_encoding`: repeat/RLE/predefined/
   custom by encoded cost, accuracy logs LL/ML <= 9, OF <= 8).
 - `src/zstd/huffman.cr` Huffman table decoding, literal decoding, and
-  direct-tree length-limited encoding.
+  length-limited encoding (direct tree <=128 symbols, FSE-compressed
+  weight headers up to 256 symbols, accuracy log 6, verified against the
+  weight decoder).
 - `src/zstd/decoder.cr` frame/block decoding, literals and sequences,
   repeat offsets, checksum and limit enforcement, `decompress_to_io`.
 - `src/zstd/encoder.cr` frame/block encoding, LZ77 match finder,

@@ -310,9 +310,118 @@ describe "Zstd::Huffman encoding" do
     assert_equal data, decode_table.decode_stream(table.encode_stream(data), data.size)
   end
 
-  it "declines alphabets needing more than the direct tree form" do
+  it "declines empty and single-symbol alphabets" do
     assert_nil Zstd::Huffman::EncodeTable.build(Bytes.empty)
     assert_nil Zstd::Huffman::EncodeTable.build(Bytes.new(32, 65_u8))
-    assert_nil Zstd::Huffman::EncodeTable.build(Bytes[0_u8, 200_u8, 1_u8, 2_u8])
+    assert_nil Zstd::Huffman::EncodeTable.build(Bytes.new(32, 200_u8))
+  end
+
+  it "builds an FSE tree description for symbols above 128" do
+    data = Bytes[0_u8, 200_u8, 1_u8, 2_u8]
+    table = Zstd::Huffman::EncodeTable.build(data) || flunk("expected a Huffman table")
+    assert table.fse_tree?, "expected an FSE-compressed tree description"
+    assert_equal 200, table.last_symbol
+    tree = table.tree_description
+    assert tree[0] < 128_u8, "FSE header byte must be < 128, got #{tree[0]}"
+    decode_table, consumed = Zstd::Huffman.read_table(tree)
+    assert_equal tree.size, consumed
+    assert_equal data, decode_table.decode_stream(table.encode_stream(data), data.size)
+  end
+
+  it "round-trips alphabets of every size from 2 to 256 symbols" do
+    [2, 3, 4, 5, 8, 16, 17, 64, 100, 128, 129, 130, 200, 255, 256].each do |count|
+      rng = Random.new(1000_u64 + count.to_u64)
+      start = count >= 200 ? 0 : 256 - count
+      data = Bytes.new(count * 40) { (start + rng.rand(count)).to_u8 }
+      table = Zstd::Huffman::EncodeTable.build(data) ||
+              flunk("expected a Huffman table for alphabet size #{count}")
+      assert table.max_bits <= 11, "alphabet #{count}: max_bits #{table.max_bits} over 11"
+      assert_equal count, table.lengths.count { |len| len > 0 }, "alphabet #{count} lengths"
+      kraft = 0
+      table.lengths.each { |len| kraft += (1 << (11 - len)) if len > 0 }
+      assert_equal 2048, kraft, "alphabet #{count} Kraft sum"
+      tree = table.tree_description
+      expected_fse = table.last_symbol > 128
+      assert_equal expected_fse, table.fse_tree?, "alphabet #{count} tree form"
+      decode_table, consumed = Zstd::Huffman.read_table(tree)
+      assert_equal tree.size, consumed, "alphabet #{count} consumed"
+      assert_equal data, decode_table.decode_stream(table.encode_stream(data), data.size),
+        "alphabet #{count} roundtrip"
+    end
+  end
+
+  it "round-trips a uniform 256-symbol alphabet through an FSE tree" do
+    data = Bytes.new(2560) { |i| (i % 256).to_u8 }
+    table = Zstd::Huffman::EncodeTable.build(data) || flunk("expected a Huffman table")
+    assert table.fse_tree?, "expected an FSE-compressed tree description"
+    assert table.max_bits <= 11
+    tree = table.tree_description
+    decode_table, consumed = Zstd::Huffman.read_table(tree)
+    assert_equal tree.size, consumed
+    assert_equal data, decode_table.decode_stream(table.encode_stream(data), data.size)
+  end
+
+  it "keeps direct tree descriptions for last symbols at most 128" do
+    data = Bytes.new(5000) { |i| (i % 65).to_u8 }
+    table = Zstd::Huffman::EncodeTable.build(data) || flunk("expected a Huffman table")
+    refute table.fse_tree?, "expected a direct tree description"
+    assert_equal 64, table.last_symbol
+    tree = table.tree_description
+    assert_equal (127 + 64).to_u8, tree[0]
+    decode_table, consumed = Zstd::Huffman.read_table(tree)
+    assert_equal tree.size, consumed
+    assert_equal data, decode_table.decode_stream(table.encode_stream(data), data.size)
+  end
+
+  it "limits code lengths to 11 bits for Fibonacci frequencies above 128" do
+    fib = [1, 1]
+    17.times { fib << fib[-1] + fib[-2] }
+    io = IO::Memory.new
+    fib.each_with_index { |freq, i| freq.times { io.write_byte((200 + i).to_u8) } }
+    data = io.to_slice.dup
+    table = Zstd::Huffman::EncodeTable.build(data) || flunk("expected a Huffman table")
+    assert table.max_bits <= 11, "max_bits #{table.max_bits} over 11"
+    assert((table.max_bits == 11) || (table.max_bits > 8), "expected a deep tree")
+    tree = table.tree_description
+    decode_table, _ = Zstd::Huffman.read_table(tree)
+    assert_equal data, decode_table.decode_stream(table.encode_stream(data), data.size)
+  end
+end
+
+describe "Zstd::Huffman full-range frame literals" do
+  it "compresses frames whose literals use bytes above 128" do
+    rng = Random.new(42_u64)
+    data = Bytes.new(60_000) do
+      r = rng.rand(100)
+      if r < 50
+        200_u8
+      elsif r < 70
+        180_u8
+      elsif r < 85
+        255_u8
+      elsif r < 95
+        129_u8
+      else
+        170_u8
+      end
+    end
+    compressed = Zstd.compress(data)
+    assert_equal data, Zstd.decompress(compressed)
+    assert compressed.size < data.size
+    info = Zstd.frame_info(compressed)
+    block_header = Zstd.read_u24_le(compressed, info.header_size)
+    assert_equal Zstd::BlockType::COMPRESSED, ((block_header >> 1) & 3_u32).to_u8
+    first_literal_byte = compressed[info.header_size + 3]
+    assert_equal 2_u8, first_literal_byte & 3_u8, "expected Huffman literals"
+    assert_equal data, zstd_cli_decompress(compressed) if zstd_cli
+  end
+
+  it "keeps uniform random full-range data at raw size" do
+    rng = Random.new(43_u64)
+    data = Bytes.new(60_000) { rng.rand(256).to_u8 }
+    compressed = Zstd.compress(data)
+    assert_equal data, Zstd.decompress(compressed)
+    assert compressed.size >= data.size - 64, "expected near-raw size-selection output"
+    assert_equal data, zstd_cli_decompress(compressed) if zstd_cli
   end
 end

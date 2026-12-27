@@ -657,3 +657,71 @@ describe "Zstd::Encoder custom FSE sequence tables" do
     end
   end
 end
+
+describe "Zstd::Encoder full-range Huffman literals" do
+  it "uses Huffman literals for skewed bytes above 128" do
+    rng = Random.new(2024_u64)
+    data = Bytes.new(60_000) do
+      r = rng.rand(100)
+      if r < 50
+        200_u8
+      elsif r < 70
+        180_u8
+      elsif r < 85
+        255_u8
+      elsif r < 95
+        129_u8
+      else
+        170_u8
+      end
+    end
+    compressed = Zstd::Encoder.new(3, true).compress(data)
+    assert_equal data, Zstd.decompress(compressed)
+    assert compressed.size < data.size, "expected Huffman compression for skewed >128 data"
+    info = Zstd.frame_info(compressed)
+    block_header = Zstd.read_u24_le(compressed, info.header_size)
+    assert_equal Zstd::BlockType::COMPRESSED, ((block_header >> 1) & 3_u32).to_u8
+    first_literal_byte = compressed[info.header_size + 3]
+    assert_equal 2_u8, first_literal_byte & 3_u8, "expected Huffman literals"
+    tree_header = compressed[info.header_size + 4]
+    assert tree_header < 128_u8, "expected FSE-compressed Huffman tree, got header #{tree_header}"
+    assert_equal data, zstd_cli_decompress(compressed) if zstd_cli
+  end
+
+  it "roundtrips alphabets of 2 to 256 symbols through the frame encoder" do
+    [2, 3, 17, 129, 256].each do |count|
+      rng = Random.new(3000_u64 + count.to_u64)
+      start = count >= 200 ? 0 : 256 - count
+      data = Bytes.new(48_000) { (start + rng.rand(count)).to_u8 }
+      compressed = Zstd.compress(data)
+      assert_equal data, Zstd.decompress(compressed), "alphabet #{count} roundtrip"
+      assert_equal data, zstd_cli_decompress(compressed), "alphabet #{count} CLI" if zstd_cli
+    end
+  end
+
+  it "selects raw literals when Huffman coding would not shrink" do
+    rng = Random.new(2025_u64)
+    data = Bytes.new(60_000) { rng.rand(256).to_u8 }
+    compressed = Zstd.compress(data)
+    assert_equal data, Zstd.decompress(compressed)
+    assert compressed.size >= data.size - 64, "expected near-raw size-selection output"
+    info = Zstd.frame_info(compressed)
+    block_header = Zstd.read_u24_le(compressed, info.header_size)
+    refute_equal Zstd::BlockType::COMPRESSED, ((block_header >> 1) & 3_u32).to_u8
+    assert_equal data, zstd_cli_decompress(compressed) if zstd_cli
+  end
+
+  it "decodes structured full-range payloads with the CLI" do
+    skip "zstd CLI not installed" unless zstd_cli
+    payloads = [
+      Bytes.new(90_000) { |i| (128 + (i % 128)).to_u8 },
+      Bytes.new(40_000) { |i| (200 + (i % 56)).to_u8 },
+      Bytes.new(70_000) { |i| (i % 2 == 0 ? 0xAA_u8 : 0x55_u8) },
+    ]
+    payloads.each_with_index do |data, index|
+      compressed = Zstd::Encoder.new(3, true).compress(data)
+      assert_equal data, zstd_cli_decompress(compressed), "CLI payload #{index}"
+      assert_equal data, Zstd.decompress(compressed), "decoder payload #{index}"
+    end
+  end
+end

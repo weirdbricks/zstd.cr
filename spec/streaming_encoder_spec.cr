@@ -1902,3 +1902,55 @@ describe "zstd streaming encoder custom FSE sequence tables" do
     assert_equal data, Zstd.decompress(frame_bytes), "decoder capped custom frame"
   end
 end
+
+describe "zstd streaming encoder full-range Huffman literals" do
+  it "uses Huffman literals for skewed bytes above 128" do
+    rng = Random.new(2026_u64)
+    data = Bytes.new(60_000) do
+      r = rng.rand(100)
+      if r < 50
+        200_u8
+      elsif r < 70
+        180_u8
+      elsif r < 85
+        255_u8
+      elsif r < 95
+        129_u8
+      else
+        170_u8
+      end
+    end
+    frame_bytes = streaming_compress(data)
+    assert_equal data, Zstd.decompress(frame_bytes), "streaming >128 roundtrip"
+    assert frame_bytes.size < data.size, "expected Huffman compression"
+    info = Zstd.frame_info(frame_bytes)
+    block_header = Zstd.read_u24_le(frame_bytes, info.header_size)
+    assert_equal Zstd::BlockType::COMPRESSED, ((block_header >> 1) & 3_u32).to_u8
+    first_literal_byte = frame_bytes[info.header_size + 3]
+    assert_equal 2_u8, first_literal_byte & 3_u8, "expected Huffman literals"
+    assert_equal data, streaming_decode_complete(frame_bytes, 4096, 4096), "streaming decoder roundtrip"
+    assert_equal data, zstd_cli_decompress(frame_bytes), "CLI roundtrip" if zstd_cli
+  end
+
+  it "roundtrips chunked full-range alphabets through the streaming decoder" do
+    [2, 17, 129, 256].each do |count|
+      rng = Random.new(4000_u64 + count.to_u64)
+      start = count >= 200 ? 0 : 256 - count
+      data = Bytes.new(count * 200) { (start + rng.rand(count)).to_u8 }
+      frame_bytes = streaming_compress(data, input_chunk: 777, output_size: 333)
+      assert_equal data, Zstd.decompress(frame_bytes), "alphabet #{count} streaming roundtrip"
+      assert_equal data, streaming_decode_complete(frame_bytes, 1024, 1024),
+        "alphabet #{count} streaming decoder"
+      assert_equal data, zstd_cli_decompress(frame_bytes), "alphabet #{count} CLI" if zstd_cli
+    end
+  end
+
+  it "selects raw output for uniform random full-range data" do
+    rng = Random.new(2027_u64)
+    data = Bytes.new(60_000) { rng.rand(256).to_u8 }
+    frame_bytes = streaming_compress(data)
+    assert_equal data, Zstd.decompress(frame_bytes), "streaming raw-selection roundtrip"
+    assert frame_bytes.size >= data.size - 64, "expected near-raw size-selection output"
+    assert_equal data, zstd_cli_decompress(frame_bytes), "CLI raw-selection" if zstd_cli
+  end
+end
