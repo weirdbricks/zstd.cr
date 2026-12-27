@@ -376,9 +376,10 @@ Crystal API.
 
 The encoder favours a small, clear implementation over squeezing out
 the last byte: its output is always a valid standard frame. At the
-default level 3 its compressed sizes are ~1.5-2% smaller than the
-stock CLI's on text-like data and comparable on the other fixtures;
-higher levels are less tuned than libzstd's. Streaming frames declare
+default level 3 its compressed sizes are slightly smaller than the
+stock CLI's on text-like data (about 0.5% at 64 KiB and 6.5% at 1 MiB
+in the fixtures below) and comparable on the other fixtures; higher
+levels are less tuned than libzstd's. Streaming frames declare
 an unknown content size with a window descriptor (1 KiB–8 MiB, default
 8 MiB); one-shot frames carry the known size. Only complete frames can
 go through one-shot `Zstd.decompress`.
@@ -394,7 +395,7 @@ which flatters small-file rows:
 
 | pattern | input | zstd.cr bytes | stock bytes | ratio | zstd.cr compress | stock compress | zstd.cr decompress | stock decompress |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| text-like | 65,536 | 10,131 | 10,663 | 0.1546x | 0.65ms | 2.76ms | 0.08ms | 1.68ms |
+| text-like | 65,536 | 10,603 | 10,663 | 0.1618x | 0.65ms | 2.76ms | 0.08ms | 1.68ms |
 | repetitive | 65,536 | 38 | 37 | 0.0006x | 0.35ms | 2.28ms | 0.02ms | 1.82ms |
 | random | 65,536 | 65,550 | 65,549 | 1.0002x | 0.25ms | 2.65ms | 0.02ms | 1.79ms |
 | zeros | 65,536 | 15 | 23 | 0.0002x | 0.18ms | 2.48ms | 0.02ms | 1.84ms |

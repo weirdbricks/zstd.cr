@@ -380,7 +380,7 @@ sufficient for openrsync-style consumers to pin and migrate to.
 - Tests that would require calling libzstd directly are deliberately
   skipped and documented, since the library has no C bindings;
   interoperability is verified against the `zstd` CLI instead
-  (`scripts/interop.sh`, differential streaming specs).
+  (`scripts/interop.cr`, differential streaming specs).
 
 ### Consumer pin (openrsync and other shard consumers)
 
@@ -390,13 +390,14 @@ Pin the released tag in the consumer's `shard.yml`:
 dependencies:
   zstd:
     github: weirdbricks/zstd.cr
-    tag: v0.1.1
+    tag: v0.1.0
 ```
 
-(or `version: ~> 0.1.1`; then `shards install`).
+(or `version: ~> 0.1.0`; then `shards install`).
 
 [0.2.0]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.2.0
 [0.1.4]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.1.4
 [0.1.3]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.1.3
+[0.1.2]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.1.2
 [0.1.1]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.1.1
 [0.1.0]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.1.0
