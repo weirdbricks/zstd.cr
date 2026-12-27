@@ -756,6 +756,50 @@ describe "zstd formatted dictionary errors and id validation" do
       end
     end
   end
+
+  it "rejects repeat offsets above dictionary content size or UInt32 range" do
+    content = "0123456789".to_slice.dup
+    size_plus_one = (content.size + 1).to_u32
+    bad_repeats = [
+      {size_plus_one, 1_u32, 1_u32},
+      {1_u32, size_plus_one, 1_u32},
+      {1_u32, 1_u32, size_plus_one},
+      {0xFFFF_FFFF_u32, 1_u32, 1_u32},
+      {1_u32, 0xFFFF_FFFF_u32, 1_u32},
+      {1_u32, 1_u32, 0xFFFF_FFFF_u32},
+      {0x8000_0000_u32, 1_u32, 1_u32},
+      {1_u32, 0x8000_0000_u32, 1_u32},
+      {1_u32, 1_u32, 0x8000_0000_u32},
+    ]
+    bad_repeats.each do |repeats|
+      dict = fd_hand_dict(content, repeats: repeats)
+      assert_raises(Zstd::CorruptionError) do
+        Zstd::Dictionary.parse(dict)
+      end
+      assert_raises(Zstd::CorruptionError) do
+        Zstd::Encoder.new(dictionary: dict)
+      end
+      assert_raises(Zstd::CorruptionError) do
+        Zstd::StreamingEncoder.new(dictionary: dict)
+      end
+      assert_raises(Zstd::CorruptionError) do
+        Zstd.compress("payload".to_slice, dictionary: dict)
+      end
+    end
+    # Empty content cannot host any nonzero repeat offset.
+    empty_dict = fd_hand_dict(Bytes.empty, repeats: {1_u32, 4_u32, 8_u32})
+    assert_raises(Zstd::CorruptionError) do
+      Zstd::Dictionary.parse(empty_dict)
+    end
+  end
+
+  it "accepts repeat offsets equal to dictionary content size" do
+    content = "0123456789".to_slice.dup
+    repeats = {content.size.to_u32, 1_u32, content.size.to_u32}
+    dict = fd_hand_dict(content, repeats: repeats)
+    parsed = Zstd::Dictionary.parse(dict) || abort("dict failed to parse")
+    assert_equal(repeats, parsed.repeat_offsets, "content-size repeats accepted")
+  end
 end
 
 describe "zstd formatted dictionary encoder and LibZstd" do
