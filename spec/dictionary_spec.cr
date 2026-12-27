@@ -439,3 +439,25 @@ describe "zstd raw dictionary LibZstd compat" do
     dctx.free
   end
 end
+
+describe "zstd dictionary window crossing regression" do
+  it "decodes small-offset matches after output surpasses the window" do
+    # Regression: with a dictionary configured, matches whose offset
+    # points inside recent decoded data must stay legal once decoded
+    # output exceeds the frame window (RFC 8878 section 5); only
+    # offsets beyond the window are restricted after the crossing.
+    pattern = "0123456789abcdef"
+    dict = bytes_of(pattern * 200)
+    data = bytes_of(pattern * 4096)
+    encoder = Zstd::StreamingEncoder.new(window_size: 1024_u64, dictionary: dict)
+    output = IO::Memory.new
+    encoder.compress_to_io(IO::Memory.new(data), output)
+    frame = output.to_slice.dup
+    header = Zstd.frame_info(frame)
+    assert_equal(1024_u64, header.window_size, "declared window is 1 KiB")
+    assert_equal(data, Zstd.decompress(frame, dictionary: dict),
+      "one-shot decode crosses the window with a dictionary")
+    assert_equal(data, dict_streaming_decode(frame, dict),
+      "streaming decode crosses the window with a dictionary")
+  end
+end

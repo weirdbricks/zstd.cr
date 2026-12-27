@@ -651,33 +651,6 @@ module Zstd
       end
     end
 
-    private class SequenceContext
-      getter reader : BitReader
-      getter ll_table : FSE::DecodeTable
-      getter of_table : FSE::DecodeTable
-      getter ml_table : FSE::DecodeTable
-      getter literals : Bytes
-      getter frame_state : FrameState
-      property ll_state : Int32
-      property of_state : Int32
-      property ml_state : Int32
-      property lit_cursor : Int32
-      property r1 : UInt64
-      property r2 : UInt64
-      property r3 : UInt64
-
-      def initialize(@reader : BitReader, @ll_table : FSE::DecodeTable,
-                     @of_table : FSE::DecodeTable,
-                     @ml_table : FSE::DecodeTable,
-                     @literals : Bytes, @frame_state : FrameState,
-                     @ll_state : Int32, @of_state : Int32, @ml_state : Int32)
-        @lit_cursor = 0
-        @r1 = @frame_state.r1
-        @r2 = @frame_state.r2
-        @r3 = @frame_state.r3
-      end
-    end
-
     # Step outcomes for the incremental parser.
     private enum Step
       Progress
@@ -1888,64 +1861,6 @@ module Zstd
       end
     end
 
-    private def decode_one_sequence(context : SequenceContext,
-                                    last : Bool) : Nil
-      ll_entry, of_entry, ml_entry = read_sequence_entries(context)
-      ll_len, ml_len, offset_value = read_sequence_lengths(context.reader,
-        ll_entry, of_entry, ml_entry)
-      offset, r1, r2, r3 = resolve_offset(offset_value, ll_len == 0,
-        context.r1, context.r2, context.r3)
-      context.r1 = r1
-      context.r2 = r2
-      context.r3 = r3
-      execute_sequence(context, ll_len, ml_len, offset)
-      unless last
-        context.ll_state = next_state(context.ll_table, ll_entry,
-          context.reader, "literals length")
-        context.ml_state = next_state(context.ml_table, ml_entry,
-          context.reader, "match length")
-        context.of_state = next_state(context.of_table, of_entry,
-          context.reader, "offset")
-      end
-    end
-
-    private def read_sequence_entries(context : SequenceContext) : {FSE::Entry, FSE::Entry, FSE::Entry}
-      ll_entry = lookup_entry(context.ll_table, context.ll_state,
-        "literals length")
-      of_entry = lookup_entry(context.of_table, context.of_state, "offset")
-      ml_entry = lookup_entry(context.ml_table, context.ml_state,
-        "match length")
-      ll_symbol = ll_entry.symbol
-      ml_symbol = ml_entry.symbol
-      of_symbol = of_entry.symbol
-      if ll_symbol < 0 || ll_symbol >= LL_BASE.size
-        raise CorruptionError.new("invalid literals length code")
-      end
-      if ml_symbol < 0 || ml_symbol >= ML_BASE.size
-        raise CorruptionError.new("invalid match length code")
-      end
-      if of_symbol < 0 || of_symbol > 31
-        raise CorruptionError.new("invalid offset code")
-      end
-      {ll_entry, of_entry, ml_entry}
-    end
-
-    private def read_sequence_lengths(reader : BitReader,
-                                      ll_entry : FSE::Entry,
-                                      of_entry : FSE::Entry,
-                                      ml_entry : FSE::Entry) : {Int64, Int64, UInt64}
-      of_symbol = of_entry.symbol
-      ll_symbol = ll_entry.symbol
-      ml_symbol = ml_entry.symbol
-      offset_extra = read_bits_checked(reader, of_symbol).to_u64
-      offset_value = (1_u64 << of_symbol) + offset_extra
-      ml_extra = read_bits_checked(reader, ML_BITS[ml_symbol]).to_i64
-      ll_extra = read_bits_checked(reader, LL_BITS[ll_symbol]).to_i64
-      ll_len = LL_BASE[ll_symbol] + ll_extra
-      ml_len = ML_BASE[ml_symbol] + ml_extra
-      {ll_len, ml_len, offset_value}
-    end
-
     private def resolve_offset(offset_value : UInt64, ll_zero : Bool,
                                r1 : UInt64, r2 : UInt64,
                                r3 : UInt64) : {UInt64, UInt64, UInt64, UInt64}
@@ -1960,7 +1875,7 @@ module Zstd
         ll_zero ? {r3, r3, r1, r2} : {r2, r2, r1, r3}
       else
         if ll_zero
-          if r1 == 0
+          if r1 <= 1
             raise CorruptionError.new("invalid repeat offset")
           end
           offset = r1 - 1
@@ -1969,38 +1884,6 @@ module Zstd
           {r3, r3, r1, r2}
         end
       end
-    end
-
-    private def execute_sequence(context : SequenceContext,
-                                 ll_len : Int64, ml_len : Int64,
-                                 offset : UInt64) : Nil
-      state = context.frame_state
-      # Offset bounds are checked after literals are appended (the
-      # offset is relative to the position after the literal copy).
-      if ll_len < 0 || context.lit_cursor.to_i64 + ll_len >
-           context.literals.size.to_i64
-        raise CorruptionError.new("literals length exceeds literals buffer")
-      end
-      ll_count = ll_len.to_i32
-      if ll_count > 0
-        state.append_slice(context.literals[context.lit_cursor, ll_count])
-        context.lit_cursor += ll_count
-      end
-      validate_offset(offset, state)
-      if offset > state.available_history_size
-        if state.dictionary?
-          raise CorruptionError.new(
-            "match offset #{offset} exceeds dictionary and decoded data " \
-            "(#{state.available_history_size} bytes available); " \
-            "missing or wrong dictionary")
-        else
-          raise CorruptionError.new(
-            "match offset #{offset} exceeds decoded data " \
-            "(#{state.available_history_size} bytes available); " \
-            "missing dictionary")
-        end
-      end
-      state.append_match(offset.to_i32, ml_len.to_i32)
     end
 
     @[AlwaysInline]
@@ -2026,7 +1909,8 @@ module Zstd
       # (RFC 8878 section 5); see the class docs. Without a dictionary
       # the classic `offset <= window_size` bound applies unchanged.
       if state.dictionary?
-        if state.decoded_in_frame > state.window_size
+        if offset > state.window_size &&
+           state.decoded_in_frame > state.window_size
           raise CorruptionError.new(
             "match offset #{offset} references dictionary bytes after " \
             "decoded output surpassed window size #{state.window_size}")
@@ -2041,50 +1925,6 @@ module Zstd
       elsif offset > state.window_size
         raise CorruptionError.new("invalid match offset #{offset}")
       end
-    end
-
-    private def next_state(table : FSE::DecodeTable, entry : FSE::Entry,
-                           reader : BitReader, kind : String) : Int32
-      updated = entry.baseline + read_bits_checked(reader, entry.nb_bits).to_i32
-      if updated < 0 || updated >= table.entries.size
-        raise CorruptionError.new("invalid #{kind} FSE state transition")
-      end
-      updated
-    end
-
-    private def finish_sequences(context : SequenceContext) : Nil
-      reader = context.reader
-      if reader.bits_remaining != 0 || reader.overread?
-        raise CorruptionError.new("sequence bitstream not fully consumed")
-      end
-      remaining = context.literals.size - context.lit_cursor
-      if remaining > 0
-        context.frame_state.append_slice(
-          context.literals[context.lit_cursor, remaining])
-      end
-      context.frame_state.r1 = context.r1
-      context.frame_state.r2 = context.r2
-      context.frame_state.r3 = context.r3
-    end
-
-    private def lookup_entry(table : FSE::DecodeTable, state : Int32,
-                             kind : String) : FSE::Entry
-      if state < 0 || state >= table.entries.size
-        raise CorruptionError.new("invalid #{kind} FSE state")
-      end
-      table[state]
-    end
-
-    private def read_bits_checked(reader : BitReader, count : Int32) : UInt32
-      if count < 0 || count > 31
-        raise CorruptionError.new("invalid bit count #{count}")
-      end
-      return 0_u32 if count == 0
-      value = reader.read_bits(count)
-      if reader.overread?
-        raise CorruptionError.new("sequence bitstream overread")
-      end
-      value
     end
 
     private def build_sequence_table(mode : UInt8,

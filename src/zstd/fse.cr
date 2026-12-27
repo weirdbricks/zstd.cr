@@ -123,7 +123,11 @@ module Zstd::FSE
           high_threshold, mask, step)
       end
       raise CorruptionError.new("invalid FSE distribution") unless position == 0
-      raise CorruptionError.new("incomplete FSE table") if table_symbols.any? { |sym| sym < 0 }
+      i = 0
+      while i < table_symbols.size
+        raise CorruptionError.new("incomplete FSE table") if table_symbols[i] < 0
+        i += 1
+      end
     end
 
     private def self.spread_symbol_run(symbol : Int32, count : Int32, position : Int32,
@@ -204,9 +208,23 @@ module Zstd::FSE
     getter table : DecodeTable
     getter accuracy_log : Int32
 
-    @states_by_symbol : Array(Array(Int32))
+    # Per-symbol state lists, flattened: the states of symbol *s*
+    # occupy `@states[@state_offsets[s]...@state_offsets[s + 1]]` in
+    # ascending table order (equivalently ascending next-state value).
+    @states : Slice(Int32)
+    @state_offsets : Array(Int32)
+    @symbol_count : Int32
     @table_size : Int32
-    @direct : Array(UInt16)?
+    # Direct predecessor lookup with one compact row per *present*
+    # symbol (`@row_for[symbol]` gives the row, `-1` when absent),
+    # built only for structurally canonical tables at `accuracy_log
+    # <= 10`. Each present symbol's states tile its row completely,
+    # so rows need no initialization and no sentinels: `build_direct`
+    # validates the canonical layout while filling and falls back to
+    # the predecessor-search path otherwise. Nil selects that path.
+    @direct : Slice(UInt16)?
+    # symbol -> row base (`row * @table_size`) in `@direct`, `-1` absent
+    @row_for : Array(Int32)
     @entries : Array(Entry)
 
     EMPTY             = 0xFFFF_u16
@@ -216,17 +234,42 @@ module Zstd::FSE
       @accuracy_log = @table.accuracy_log
       entries = @table.entries
       @entries = entries
+      @table_size = entries.size
       max_symbol = 0
       entries.each do |entry|
         max_symbol = entry.symbol if entry.symbol > max_symbol
       end
-      states_by_symbol = Array(Array(Int32)).new(max_symbol + 1) { |_| [] of Int32 }
-      entries.each_with_index do |entry, index|
-        states_by_symbol[entry.symbol] << index
+      symbol_count = max_symbol + 1
+      @symbol_count = symbol_count
+      offsets = Array(Int32).new(symbol_count + 1, 0)
+      entries.each do |entry|
+        offsets[entry.symbol + 1] += 1
       end
-      @states_by_symbol = states_by_symbol
-      @table_size = entries.size
-      @direct = @accuracy_log <= 10 ? build_direct(states_by_symbol, entries) : nil
+      i = 0
+      while i < symbol_count
+        offsets[i + 1] += offsets[i]
+        i += 1
+      end
+      # Every entry lands in exactly one slot, so no initialization.
+      states = Slice(Int32).new(
+        GC.malloc_atomic(entries.size * sizeof(Int32)).as(Int32*), entries.size)
+      # Reuse `offsets` as the fill cursor: at the end of the pass the
+      # cursors have become `offsets[s + 1]`, so restore them.
+      entries.each_with_index do |entry, index|
+        symbol = entry.symbol
+        states[offsets[symbol]] = index
+        offsets[symbol] += 1
+      end
+      i = symbol_count
+      while i > 0
+        offsets[i] = offsets[i - 1]
+        i -= 1
+      end
+      offsets[0] = 0
+      @states = states
+      @state_offsets = offsets
+      @row_for = Array(Int32).new(symbol_count, -1)
+      @direct = @accuracy_log <= 10 ? build_direct(offsets, states) : nil
     end
 
     def self.for(table : DecodeTable) : EncodeCodec
@@ -279,21 +322,18 @@ module Zstd::FSE
     end
 
     private def cost_direct(codes_ptr : Pointer(Int32), n : Int32, s_next : Int32,
-                            direct : Array(UInt16)) : Int32
-      symbol_count = @states_by_symbol.size
-      table_size = @table_size
-      direct_ptr = direct.to_unsafe
+                            direct : Slice(UInt16)) : Int32
+      symbol_count = @symbol_count
+      rows_ptr = direct.to_unsafe
       entries_ptr = @entries.to_unsafe
+      row_for_ptr = @row_for.to_unsafe
       total_bits = 0
       i = n - 2
       while i >= 0
         symbol = codes_ptr[i]
-        if symbol < 0 || symbol >= symbol_count
-          raise ArgumentError.new("symbol #{symbol} outside FSE table")
-        end
-        state_slot = direct_ptr[symbol * table_size + s_next]
-        transition_error(symbol) if state_slot == EMPTY
-        state = state_slot.to_i32
+        base = symbol >= 0 && symbol < symbol_count ? row_for_ptr[symbol] : -1
+        lookup_error(symbol, symbol_count) if base < 0
+        state = rows_ptr[base + s_next].to_i32
         total_bits += entries_ptr[state].nb_bits
         s_next = state
         i -= 1
@@ -302,8 +342,10 @@ module Zstd::FSE
     end
 
     private def cost_fallback(codes_ptr : Pointer(Int32), n : Int32, s_next : Int32) : Int32
-      symbol_count = @states_by_symbol.size
-      entries = @table.entries.to_unsafe
+      symbol_count = @symbol_count
+      entries = @entries.to_unsafe
+      offsets_ptr = @state_offsets.to_unsafe
+      states_ptr = @states.to_unsafe
       total_bits = 0
       i = n - 2
       while i >= 0
@@ -311,11 +353,12 @@ module Zstd::FSE
         if symbol < 0 || symbol >= symbol_count
           raise ArgumentError.new("symbol #{symbol} outside FSE table")
         end
-        states = @states_by_symbol.to_unsafe[symbol]
-        if states.empty?
+        start = offsets_ptr[symbol]
+        count = offsets_ptr[symbol + 1] - start
+        if count == 0
           raise ArgumentError.new("symbol #{symbol} absent from FSE table")
         end
-        state = find_predecessor(states, s_next, entries)
+        state = find_predecessor(states_ptr + start, count, s_next, entries)
         entry = entries[state]
         total_bits += entry.nb_bits
         s_next = state
@@ -326,21 +369,18 @@ module Zstd::FSE
 
     private def encode_direct(codes_ptr : Pointer(Int32), n : Int32, s_next : Int32,
                               updates_ptr : Pointer(UInt32),
-                              direct : Array(UInt16)) : {Int32, Int32}
-      symbol_count = @states_by_symbol.size
-      table_size = @table_size
-      direct_ptr = direct.to_unsafe
+                              direct : Slice(UInt16)) : {Int32, Int32}
+      symbol_count = @symbol_count
+      rows_ptr = direct.to_unsafe
       entries_ptr = @entries.to_unsafe
+      row_for_ptr = @row_for.to_unsafe
       total_bits = 0
       i = n - 2
       while i >= 0
         symbol = codes_ptr[i]
-        if symbol < 0 || symbol >= symbol_count
-          raise ArgumentError.new("symbol #{symbol} outside FSE table")
-        end
-        state_slot = direct_ptr[symbol * table_size + s_next]
-        transition_error(symbol) if state_slot == EMPTY
-        state = state_slot.to_i32
+        base = symbol >= 0 && symbol < symbol_count ? row_for_ptr[symbol] : -1
+        lookup_error(symbol, symbol_count) if base < 0
+        state = rows_ptr[base + s_next].to_i32
         entry = entries_ptr[state]
         bits = entry.nb_bits
         updates_ptr[i] = (s_next - entry.baseline).to_u32 | (bits.to_u32 << UPDATE_BITS_SHIFT)
@@ -353,8 +393,10 @@ module Zstd::FSE
 
     private def encode_fallback(codes_ptr : Pointer(Int32), n : Int32, s_next : Int32,
                                 updates_ptr : Pointer(UInt32)) : {Int32, Int32}
-      symbol_count = @states_by_symbol.size
-      entries = @table.entries.to_unsafe
+      symbol_count = @symbol_count
+      entries = @entries.to_unsafe
+      offsets_ptr = @state_offsets.to_unsafe
+      states_ptr = @states.to_unsafe
       total_bits = 0
       i = n - 2
       while i >= 0
@@ -362,11 +404,12 @@ module Zstd::FSE
         if symbol < 0 || symbol >= symbol_count
           raise ArgumentError.new("symbol #{symbol} outside FSE table")
         end
-        states = @states_by_symbol.to_unsafe[symbol]
-        if states.empty?
+        start = offsets_ptr[symbol]
+        count = offsets_ptr[symbol + 1] - start
+        if count == 0
           raise ArgumentError.new("symbol #{symbol} absent from FSE table")
         end
-        state = find_predecessor(states, s_next, entries)
+        state = find_predecessor(states_ptr + start, count, s_next, entries)
         entry = entries[state]
         bits = entry.nb_bits
         value = s_next - entry.baseline
@@ -378,11 +421,9 @@ module Zstd::FSE
       {s_next, total_bits}
     end
 
-    private def find_predecessor(states : Array(Int32), s_next : Int32,
-                                 entries : Pointer(Entry)) : Int32
-      states_ptr = states.to_unsafe
+    private def find_predecessor(states_ptr : Pointer(Int32), count : Int32,
+                                 s_next : Int32, entries : Pointer(Entry)) : Int32
       i = 0
-      count = states.size
       while i < count
         state = states_ptr[i]
         entry = entries[state]
@@ -397,53 +438,98 @@ module Zstd::FSE
     end
 
     private def initial_state(symbol : Int32) : Int32
-      if symbol < 0 || symbol >= @states_by_symbol.size
+      if symbol < 0 || symbol >= @symbol_count
         raise ArgumentError.new("symbol #{symbol} outside FSE table")
       end
-      states = @states_by_symbol.to_unsafe[symbol]
-      if states.empty?
+      start = @state_offsets[symbol]
+      if start == @state_offsets[symbol + 1]
         raise ArgumentError.new("symbol #{symbol} absent from FSE table")
       end
-      states[0]
+      @states[start]
     end
 
-    private def transition_error(symbol : Int32) : NoReturn
-      states = @states_by_symbol.to_unsafe[symbol]
-      if states.empty?
-        raise ArgumentError.new("symbol #{symbol} absent from FSE table")
+    private def lookup_error(symbol : Int32, symbol_count : Int32) : NoReturn
+      if symbol < 0 || symbol >= symbol_count
+        raise ArgumentError.new("symbol #{symbol} outside FSE table")
       end
-      raise ArgumentError.new("failed to find FSE predecessor state")
+      raise ArgumentError.new("symbol #{symbol} absent from FSE table")
     end
 
-    private def build_direct(states_by_symbol : Array(Array(Int32)),
-                             entries : Array(Entry)) : Array(UInt16)
-      table_size = entries.size
-      direct = Array(UInt16).new(states_by_symbol.size * table_size, EMPTY)
+    # Builds the direct predecessor rows for the structurally
+    # canonical tables `DecodeTable.from_normalized` and
+    # `DecodeTable.rle` produce: the k-th state of a symbol with
+    # `count` states has next-state `count + k`, `nb_bits ==
+    # accuracy_log - highbit(next_state)` and `baseline ==
+    # (next_state << nb_bits) - table_size`. Such tables have each
+    # symbol's state ranges tile `[0, table_size)` exactly, which is
+    # what the per-state check below establishes before each fill, so
+    # rows need no sentinels. Returns nil for anything else (only
+    # reachable through hand-built tables), keeping the exact legacy
+    # semantics through the predecessor-search path.
+    private def build_direct(offsets : Array(Int32),
+                             states : Slice(Int32)) : Slice(UInt16)?
+      symbol_count = @symbol_count
+      table_size = @table_size
+      accuracy_log = @accuracy_log
+      return unless table_size == (1 << accuracy_log)
+      row_for = @row_for.to_unsafe
+      entries_ptr = @entries.to_unsafe
+      states_ptr = states.to_unsafe
+      offsets_ptr = offsets.to_unsafe
+      row_count = 0
+      symbol = 0
+      while symbol < symbol_count
+        row_count += 1 if offsets_ptr[symbol] < offsets_ptr[symbol + 1]
+        symbol += 1
+      end
+      # Rows of present symbols are filled completely, so the backing
+      # memory needs no initialization and is allocated unscanned
+      # and uncleared.
+      direct = Slice(UInt16).new(
+        GC.malloc_atomic(row_count * table_size * sizeof(UInt16)).as(UInt16*),
+        row_count * table_size)
       direct_ptr = direct.to_unsafe
-      entries_ptr = entries.to_unsafe
-      states_by_symbol.each_with_index do |states, symbol|
-        next if states.empty?
-        base = symbol * table_size
-        states_ptr = states.to_unsafe
-        i = 0
-        count = states.size
-        while i < count
-          state = states_ptr[i]
-          entry = entries_ptr[state]
-          bits = entry.nb_bits
-          baseline = entry.baseline
-          finish = Math.min(baseline + (1 << bits), table_size)
-          state_slot = state.to_u16
-          j = baseline
-          while j < finish
-            idx = base + j
-            direct_ptr[idx] = state_slot if direct_ptr[idx] == EMPTY
-            j += 1
+      symbol = 0
+      row = 0
+      while symbol < symbol_count
+        start = offsets_ptr[symbol]
+        count = offsets_ptr[symbol + 1] - start
+        if count > 0
+          base = row * table_size
+          row_for[symbol] = base
+          row += 1
+          k = 0
+          while k < count
+            next_state = count + k
+            bits = accuracy_log - highbit(next_state)
+            state = states_ptr[start + k]
+            entry = entries_ptr[state]
+            return unless entry.nb_bits == bits
+            baseline = (next_state << bits) - table_size
+            return unless entry.baseline == baseline
+            state_slot = state.to_u16
+            j = baseline
+            finish = baseline + (1 << bits)
+            while j < finish
+              direct_ptr[base + j] = state_slot
+              j += 1
+            end
+            k += 1
           end
-          i += 1
         end
+        symbol += 1
       end
       direct
+    end
+
+    private def highbit(value : Int32) : Int32
+      bit = -1
+      v = value
+      while v > 0
+        bit += 1
+        v >>= 1
+      end
+      bit
     end
   end
 
@@ -536,6 +622,40 @@ module Zstd::FSE
       initial_state, updates[0, codes.size - 1], chosen.cost_bits)
   end
 
+  # Fills *updates* with the zero updates an RLE table produces for an
+  # all-*symbol* stream, raising exactly the `ArgumentError`s
+  # `EncodeCodec#encode_into` would raise when the stream contains any
+  # other code.
+  private def self.fill_rle_updates(codes : Slice(Int32), symbol : Int32,
+                                    updates : Slice(UInt32)) : Nil
+    n = codes.size
+    codes_ptr = codes.to_unsafe
+    i = 0
+    bad = 0
+    while i < n
+      bad |= codes_ptr[i] ^ symbol
+      i += 1
+    end
+    if bad != 0
+      rle_code_error(codes_ptr[n - 1], symbol)
+      j = n - 2
+      while j >= 0
+        rle_code_error(codes_ptr[j], symbol)
+        j -= 1
+      end
+    end
+    updates.to_unsafe.clear(n - 1) if n > 1
+    nil
+  end
+
+  private def self.rle_code_error(code : Int32, symbol : Int32) : Nil
+    return if code == symbol
+    if code < 0 || code > symbol
+      raise ArgumentError.new("symbol #{code} outside FSE table")
+    end
+    raise ArgumentError.new("symbol #{code} absent from FSE table")
+  end
+
   private def self.pick_candidate(current : PlanCandidate?,
                                   candidate : PlanCandidate?) : PlanCandidate?
     return current unless candidate
@@ -584,10 +704,15 @@ module Zstd::FSE
     if distinct == 1
       first = codes[0]
       table = DecodeTable.rle(first)
-      codec = EncodeCodec.for(table)
-      initial_state, update_bits = codec.encode_into(codes, updates)
-      cost = 8 + table.accuracy_log + update_bits
-      return EncodePlan.new(MODE_RLE, table, nil, first, initial_state,
+      # An all-equal stream on an RLE table encodes to initial state 0
+      # with every update `{0, 0}`; fill the slice directly instead of
+      # walking it, after verifying the codes against the RLE symbol
+      # exactly like `encode_into` would (error order and messages
+      # included -- reachable only when caller-supplied frequencies
+      # disagree with the stream).
+      fill_rle_updates(codes, first, updates)
+      cost = 8 + table.accuracy_log
+      return EncodePlan.new(MODE_RLE, table, nil, first, 0,
         updates[0, codes.size - 1], cost)
     end
     return if distinct < 2
@@ -828,7 +953,12 @@ module Zstd::FSE
 
   private def self.add_residual(normalized : Array(Int32),
                                 remainders : Array(Int64), residual : Int32) : Bool
-    order = (0...normalized.size).select { |sym| normalized[sym] > 0 }
+    order = Array(Int32).new(normalized.size)
+    candidate = 0
+    while candidate < normalized.size
+      order << candidate if normalized[candidate] > 0
+      candidate += 1
+    end
     order.sort_by! { |sym| {-remainders[sym], sym} }
     return false if order.empty?
     left = residual
@@ -843,7 +973,12 @@ module Zstd::FSE
 
   private def self.remove_residual(normalized : Array(Int32),
                                    remainders : Array(Int64), residual : Int32) : Bool
-    order = (0...normalized.size).select { |sym| normalized[sym] > 1 }
+    order = Array(Int32).new(normalized.size)
+    candidate = 0
+    while candidate < normalized.size
+      order << candidate if normalized[candidate] > 1
+      candidate += 1
+    end
     order.sort_by! { |sym| {remainders[sym], -sym} }
     left = residual
     i = 0

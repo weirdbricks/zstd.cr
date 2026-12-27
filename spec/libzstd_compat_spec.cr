@@ -294,6 +294,19 @@ describe "Zstd::LibZstd CCtx compress_stream2" do
     cctx.free
   end
 
+  it "refuses set_level after a full block was consumed mid-frame" do
+    cctx = Zstd::LibZstd.create_cctx(level: 1)
+    block = Bytes.new(131_072) { |i| (i % 251).to_u8 }
+    out_buf = Zstd::LibZstd::OutBuffer.new(Bytes.new(262_144))
+    in_buf = Zstd::LibZstd::InBuffer.new(block)
+    cctx.compress_stream2(out_buf, in_buf, Zstd::LibZstd::EndDirective::Continue)
+    assert_equal(131_072, in_buf.pos, "full block consumed mid-frame")
+    assert_raises(Zstd::Error) { cctx.set_level(5) }
+    cctx.reset
+    cctx.set_level(5)
+    cctx.free
+  end
+
   it "free is idempotent and freed context operations raise" do
     cctx = Zstd::LibZstd.create_cctx
     refute(cctx.freed?, "live before free")

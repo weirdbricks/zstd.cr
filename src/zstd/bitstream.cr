@@ -193,7 +193,10 @@ module Zstd
 
     @[AlwaysInline]
     private def write_bits_small(value : UInt64, count : Int32) : Nil
-      mask = count == 32 ? 0xFFFF_FFFF_u64 : ((1_u64 << count) - 1_u64)
+      # Both arms of the former `count == 32` special case produce the
+      # same mask (`(1_u64 << 32) - 1 == 0xFFFF_FFFF`), so the select is
+      # dead weight on every write; the shift/sub computes it directly.
+      mask = (1_u64 << count) - 1_u64
       @bit_buf |= (value & mask) << @bit_count
       @bit_count += count
       flush_32 if @bit_count >= 32

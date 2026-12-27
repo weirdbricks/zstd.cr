@@ -347,12 +347,13 @@ Crystal API.
 | Open (never-finalized) frames | `end_input`/`close` → `OpenEnded` | `flush`, `close`, `abandon` |
 
 The encoder favours a small, clear implementation over squeezing out
-the last byte: its output is always a valid standard frame, but
-compressed sizes — especially at higher levels — are typically larger
-than libzstd's, and level tuning isn't on libzstd's scale. Streaming
-frames declare an unknown content size with a window descriptor
-(1 KiB–8 MiB, default 8 MiB); one-shot frames carry the known size.
-Only complete frames can go through one-shot `Zstd.decompress`.
+the last byte: its output is always a valid standard frame. At the
+default level 3 its compressed sizes are ~1.5-2% smaller than the
+stock CLI's on text-like data and comparable on the other fixtures;
+higher levels are less tuned than libzstd's. Streaming frames declare
+an unknown content size with a window descriptor (1 KiB–8 MiB, default
+8 MiB); one-shot frames carry the known size. Only complete frames can
+go through one-shot `Zstd.decompress`.
 
 ## Performance
 
@@ -362,20 +363,20 @@ timings include CLI process startup, which flatters small-file rows:
 
 | pattern | input | zstd.cr bytes | stock bytes | ratio | zstd.cr compress | stock compress | zstd.cr decompress | stock decompress |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| text-like | 65,536 | 10,518 | 10,663 | 0.1605x | 0.83ms | 3.11ms | 0.13ms | 2.17ms |
-| repetitive | 65,536 | 38 | 37 | 0.0006x | 0.30ms | 2.71ms | 0.04ms | 1.90ms |
-| random | 65,536 | 65,550 | 65,549 | 1.0002x | 0.27ms | 3.30ms | 0.04ms | 2.17ms |
-| zeros | 65,536 | 15 | 23 | 0.0002x | 0.23ms | 2.96ms | 0.02ms | 1.92ms |
-| text-like | 1,048,576 | 165,225 | 168,071 | 0.1576x | 8.16ms | 7.48ms | 1.95ms | 3.99ms |
-| repetitive | 1,048,576 | 117 | 121 | 0.0001x | 1.39ms | 4.77ms | 0.29ms | 3.62ms |
-| random | 1,048,576 | 1,048,613 | 1,048,610 | 1.0000x | 1.62ms | 6.35ms | 0.15ms | 4.36ms |
-| zeros | 1,048,576 | 45 | 51 | 0.0000x | 0.34ms | 4.94ms | 0.31ms | 3.61ms |
+| text-like | 65,536 | 10,518 | 10,663 | 0.1605x | 0.73ms | 3.02ms | 0.11ms | 1.79ms |
+| repetitive | 65,536 | 38 | 37 | 0.0006x | 0.28ms | 3.02ms | 0.02ms | 1.75ms |
+| random | 65,536 | 65,550 | 65,549 | 1.0002x | 0.30ms | 3.08ms | 0.02ms | 2.16ms |
+| zeros | 65,536 | 15 | 23 | 0.0002x | 0.27ms | 2.85ms | 0.02ms | 1.75ms |
+| text-like | 1,048,576 | 165,225 | 168,071 | 0.1576x | 7.07ms | 7.69ms | 1.51ms | 4.47ms |
+| repetitive | 1,048,576 | 117 | 121 | 0.0001x | 1.12ms | 4.39ms | 0.20ms | 3.37ms |
+| random | 1,048,576 | 1,048,613 | 1,048,610 | 1.0000x | 1.54ms | 6.22ms | 0.22ms | 4.40ms |
+| zeros | 1,048,576 | 45 | 51 | 0.0000x | 0.23ms | 4.60ms | 0.16ms | 3.46ms |
 
 At 1 MiB, zstd.cr's output is slightly smaller than the CLI's on
 text-like data (1.7%) and its decompression is faster on every
 fixture; on large text-like inputs the CLI wins raw compression
-throughput (~465 MB/s vs ~142 MB/s at 16 MiB, level 3; decompression
-~702 vs ~627 MB/s) because the pure-Crystal match search trades speed
+throughput (~500 MB/s vs ~165 MB/s at 16 MiB, level 3; decompression
+~730 vs ~655 MB/s) because the pure-Crystal match search trades speed
 for ratio. Incompressible data is detected with a bounded scan and
 emitted raw. Run `just bench-throughput` for MB/s figures on large
 inputs, or pass `--size`/`--level` to `bench/compare.cr`.

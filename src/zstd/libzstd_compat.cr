@@ -316,13 +316,21 @@ module Zstd
 
       # `ZSTD_CCtx_setParameter(ZSTD_c_compressionLevel, level)`:
       # sets the level for the next frame. Raises `ArgumentError`
-      # outside `LibZstd.min_clevel..max_clevel`, and `Error` mid-frame
-      # (after `Continue` input was fed, before `End` completed) —
-      # call `reset` first.
+      # outside `LibZstd.min_clevel..max_clevel`, and `Error` whenever
+      # a frame is in progress (any input fed or frame bytes emitted
+      # since the last `reset`, before the frame is sealed) — call
+      # `reset` first. Also refuses while sealed output is still
+      # undrained, so no emitted bytes are ever orphaned.
       def set_level(level : Int32) : Nil # ameba:disable Naming/AccessorMethodName
         ensure_live!
         validate_level!(level)
-        if !@encoder.finished? && !@encoder.closed? && @encoder.pending_input_size > 0
+        sealed = (@encoder.finished? || @encoder.closed?) &&
+                 @encoder.pending_output_size == 0
+        untouched = @encoder.total_input_size == 0 &&
+                    @encoder.total_output_size == 0 &&
+                    @encoder.pending_input_size == 0 &&
+                    @encoder.pending_output_size == 0
+        unless sealed || untouched
           raise Error.new(
             "cannot set level mid-frame; call reset to start a new frame")
         end
@@ -507,8 +515,6 @@ module Zstd
           0
         elsif result.needs_more_output?
           pending > 0 ? pending : 1
-        elsif directive == EndDirective::Flush || directive == EndDirective::End
-          pending
         else
           pending
         end

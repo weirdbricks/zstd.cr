@@ -243,6 +243,10 @@ module Zstd::Huffman
 
     def encode_stream(data : Bytes) : Bytes
       writer = BitWriter.new
+      # One allocation up front: the stream is at most 11 bits per
+      # symbol plus the end marker, and growing by doubling would copy
+      # the buffer log-many times.
+      writer.reserve((data.size * MAX_BITS + 8) // 8 + 2)
       data_ptr = data.to_unsafe
       lengths_ptr = @lengths.to_unsafe
       codes_ptr = @codes.to_unsafe

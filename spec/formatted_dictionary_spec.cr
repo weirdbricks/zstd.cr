@@ -744,6 +744,18 @@ describe "zstd formatted dictionary errors and id validation" do
     assert_raises(Zstd::UnsupportedError) { Zstd.decompress(frame) }
     _ = content
   end
+
+  it "rejects formatted dictionaries with zero repeat offsets" do
+    content = "zero repeat history".to_slice.dup
+    [{0_u32, 4_u32, 8_u32},
+     {1_u32, 0_u32, 8_u32},
+     {1_u32, 4_u32, 0_u32}].each do |repeats|
+      dict = fd_hand_dict(content, repeats: repeats)
+      assert_raises(Zstd::CorruptionError) do
+        Zstd::Dictionary.parse(dict)
+      end
+    end
+  end
 end
 
 describe "zstd formatted dictionary encoder and LibZstd" do

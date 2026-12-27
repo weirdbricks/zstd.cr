@@ -183,6 +183,9 @@ module Zstd
       repeats = {Zstd.read_u32_le(bytes, pos),
                  Zstd.read_u32_le(bytes, pos + 4),
                  Zstd.read_u32_le(bytes, pos + 8)}
+      if repeats[0] == 0 || repeats[1] == 0 || repeats[2] == 0
+        raise CorruptionError.new("invalid formatted dictionary repeat offsets")
+      end
       pos += 12
       content = bytes[pos, bytes.size - pos].dup
       new(id, content, bytes, true, huffman, ll_table, ml_table,
