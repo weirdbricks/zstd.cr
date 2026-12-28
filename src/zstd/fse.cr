@@ -887,16 +887,55 @@ module Zstd::FSE
     # planner tries (ideal log for the stream length plus the maximum)
     # and cost every candidate with the same model: no early repeat
     # shortcut and no zero-frequency boost spending current-block bits.
+    # Only the winning custom candidate is materialized as a decode
+    # table; losing candidates are costed from their normalized counts.
+    best_fse_cost : Int32? = nil
+    best_fse_norm : Array(Int32)? = nil
+    best_fse_desc : Bytes? = nil
+    best_fse_log = 0
     accuracy_logs(n, max_accuracy_log).each do |accuracy_log|
       normalized = build_normalized(freq_array, accuracy_log, max_accuracy_log)
       next unless normalized
       description = write_table_description(normalized, accuracy_log)
-      table = DecodeTable.from_normalized(normalized, accuracy_log)
-      codec = EncodeCodec.for(table)
-      next unless codec.direct? && codec.supports?(freq_view, max_symbol)
-      cost = description.size * 8 + table.accuracy_log +
-             codec.cross_entropy_bits(freq_view, max_symbol).ceil.to_i32
-      best = pick_candidate(best, PlanChoice.new(MODE_FSE, table, description, nil, cost))
+      cross = 0.0
+      supported = true
+      j = 0
+      while j <= limit
+        f = freq_view[j]
+        if f > 0
+          count = j < normalized.size ? normalized[j] : 0
+          if count == 0
+            supported = false
+            break
+          end
+          count = 1 if count < 0
+          cross += f.to_f64 * (accuracy_log.to_f64 - Math.log2(count.to_f64))
+        end
+        j += 1
+      end
+      next unless supported
+      cost = description.size * 8 + accuracy_log + cross.ceil.to_i32
+      better = best_fse_cost ? cost < best_fse_cost : true
+      if better
+        if current_best = best
+          better = cost < current_best.cost_bits
+        end
+      end
+      if better
+        best_fse_cost = cost
+        best_fse_norm = normalized
+        best_fse_desc = description
+        best_fse_log = accuracy_log
+      end
+    end
+    if fse_cost = best_fse_cost
+      if normalized = best_fse_norm
+        table = DecodeTable.from_normalized(normalized, best_fse_log)
+        codec = EncodeCodec.for(table)
+        if codec.direct? && codec.supports?(freq_view, max_symbol)
+          return PlanChoice.new(MODE_FSE, table, best_fse_desc, nil, fse_cost)
+        end
+      end
     end
     best
   rescue ArgumentError
