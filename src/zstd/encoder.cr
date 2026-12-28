@@ -608,18 +608,25 @@ module Zstd
           return true
         end
       end
-      # Level 1 is the fast-scanner tier; levels 2-3 use the chain
-      # matcher with small depths so levels 1/2/3 have distinct effort
-      # and ratio (the fast scanner emits repeat-offset codes too).
-      # Small high-entropy inputs keep the cheap scanner to avoid a
-      # chain walk over random bytes.
-      fast = (@level <= 1 && data.size >= FAST_TIER_MIN_SIZE) ||
-             (data.size >= FAST_TIER_MIN_SIZE && data.size <= MAX_BLOCK_SIZE && high_entropy?(data))
-      if fast
+      if fast_tier_path?(data)
         write_fast_blocks(io, data, repeats, tables, final_block)
         return true
       end
       false
+    end
+
+    protected def fast_tier_path?(data : Bytes) : Bool
+      return false if data.size < FAST_TIER_MIN_SIZE
+      return true if @level <= 3
+      data.size <= MAX_BLOCK_SIZE && high_entropy?(data)
+    end
+
+    protected def fast_dense_match_limit : Int32
+      case @level
+      when 2 then 12
+      when 3 then 18
+      else        0
+      end
     end
 
     private def write_rle_blocks(io : IO, data : Bytes, final_block : Bool = true) : Nil
@@ -803,7 +810,8 @@ module Zstd
                                 repeats : {Int32, Int32, Int32},
                                 ll_freq_ptr : Pointer(Int32), of_freq_ptr : Pointer(Int32),
                                 ml_freq_ptr : Pointer(Int32),
-                                fast_seq_ptr : Pointer(Int32)) : {Int32, Int32, {Int32, Int32, Int32}}
+                                fast_seq_ptr : Pointer(Int32),
+                                dense_limit : Int32 = 0) : {Int32, Int32, {Int32, Int32, Int32}}
       r1, r2, r3 = repeats
       ll_packed_ptr = LL_PACKED.to_unsafe
       ml_packed_ptr = ML_PACKED.to_unsafe
@@ -902,20 +910,48 @@ module Zstd
             sp[2] = of_extra | (of_bits << 24)
             sp[3] = ml_extra | (ml_bits << 24)
             count &+= 1
-            i1 = pos &+ 1
-            if i1 < fast_limit
-              k1 = Zstd.load_u64_le(data_ptr + i1)
-              head_ptr[hash_key(k1, hash_shift)] = i1 &+ 1
-            end
-            i2 = pos &+ (match_len >> 1)
-            if i2 > pos && i2 < fast_limit
-              k2 = Zstd.load_u64_le(data_ptr + i2)
-              head_ptr[hash_key(k2, hash_shift)] = i2 &+ 1
-            end
-            i3 = pos &+ match_len &- 1
-            if i3 > pos && i3 < fast_limit
-              k3 = Zstd.load_u64_le(data_ptr + i3)
-              head_ptr[hash_key(k3, hash_shift)] = i3 &+ 1
+            if dense_limit > 0
+              match_end = pos &+ match_len
+              if match_len <= dense_limit
+                ii = pos &+ 1
+                while ii < match_end && ii < fast_limit
+                  kk = Zstd.load_u64_le(data_ptr + ii)
+                  head_ptr[hash_key(kk, hash_shift)] = ii &+ 1
+                  ii &+= 1
+                end
+              else
+                i1 = pos &+ 1
+                if i1 < fast_limit
+                  k1 = Zstd.load_u64_le(data_ptr + i1)
+                  head_ptr[hash_key(k1, hash_shift)] = i1 &+ 1
+                end
+                i2 = pos &+ (match_len >> 1)
+                if i2 > pos && i2 < fast_limit
+                  k2 = Zstd.load_u64_le(data_ptr + i2)
+                  head_ptr[hash_key(k2, hash_shift)] = i2 &+ 1
+                end
+                i3 = match_end &- 1
+                if i3 > pos && i3 < fast_limit
+                  k3 = Zstd.load_u64_le(data_ptr + i3)
+                  head_ptr[hash_key(k3, hash_shift)] = i3 &+ 1
+                end
+              end
+            else
+              i1 = pos &+ 1
+              if i1 < fast_limit
+                k1 = Zstd.load_u64_le(data_ptr + i1)
+                head_ptr[hash_key(k1, hash_shift)] = i1 &+ 1
+              end
+              i2 = pos &+ (match_len >> 1)
+              if i2 > pos && i2 < fast_limit
+                k2 = Zstd.load_u64_le(data_ptr + i2)
+                head_ptr[hash_key(k2, hash_shift)] = i2 &+ 1
+              end
+              i3 = pos &+ match_len &- 1
+              if i3 > pos && i3 < fast_limit
+                k3 = Zstd.load_u64_le(data_ptr + i3)
+                head_ptr[hash_key(k3, hash_shift)] = i3 &+ 1
+              end
             end
             pos &+= match_len
             anchor = pos
@@ -938,7 +974,8 @@ module Zstd
                                 repeats : {Int32, Int32, Int32},
                                 ll_freq_ptr : Pointer(Int32), of_freq_ptr : Pointer(Int32),
                                 ml_freq_ptr : Pointer(Int32),
-                                fast_seq_ptr : Pointer(Int32)) : {Int32, Int32, {Int32, Int32, Int32}}
+                                fast_seq_ptr : Pointer(Int32),
+                                dense_limit : Int32 = 0) : {Int32, Int32, {Int32, Int32, Int32}}
       r1, r2, r3 = repeats
       ll_packed_ptr = LL_PACKED.to_unsafe
       ml_packed_ptr = ML_PACKED.to_unsafe
@@ -1015,6 +1052,37 @@ module Zstd
             sp[2] = of_extra | (of_bits << 24)
             sp[3] = ml_extra | (ml_bits << 24)
             count &+= 1
+            if dense_limit > 0
+              match_end = pos &+ match_len
+              if match_len <= dense_limit
+                ii = pos &+ 1
+                while ii < match_end && ii < fast_limit
+                  kk = Zstd.load_u64_le(data_ptr + ii)
+                  ww = Zstd.load_u64_le(data_ptr + ii + 4)
+                  head_ptr[hash_key(kk ^ (ww &* 0xD6E8FEB86659FD93_u64), hash_shift)] = ii &+ 1
+                  ii &+= 1
+                end
+              else
+                i1 = pos &+ 1
+                if i1 < fast_limit
+                  k1 = Zstd.load_u64_le(data_ptr + i1)
+                  w1 = Zstd.load_u64_le(data_ptr + i1 + 4)
+                  head_ptr[hash_key(k1 ^ (w1 &* 0xD6E8FEB86659FD93_u64), hash_shift)] = i1 &+ 1
+                end
+                i2 = pos &+ (match_len >> 1)
+                if i2 > pos && i2 < fast_limit
+                  k2 = Zstd.load_u64_le(data_ptr + i2)
+                  w2h = Zstd.load_u64_le(data_ptr + i2 + 4)
+                  head_ptr[hash_key(k2 ^ (w2h &* 0xD6E8FEB86659FD93_u64), hash_shift)] = i2 &+ 1
+                end
+                i3 = match_end &- 1
+                if i3 > pos && i3 < fast_limit
+                  k3 = Zstd.load_u64_le(data_ptr + i3)
+                  w3 = Zstd.load_u64_le(data_ptr + i3 + 4)
+                  head_ptr[hash_key(k3 ^ (w3 &* 0xD6E8FEB86659FD93_u64), hash_shift)] = i3 &+ 1
+                end
+              end
+            end
             pos &+= match_len
             anchor = pos
             next
@@ -1082,14 +1150,15 @@ module Zstd
         ml_freq_ptr.clear(53)
         block_pos = offset
         block_end = offset + chunk_size
+        scan_dense = fast_dense_match_limit
         if data.size < FAST_PATH_MIN_SIZE
           count, extras_bits, new_repeats = scan_fast_small(data_ptr, block_pos, block_end,
             hash_shift, head_ptr, max_offset, repeats, ll_freq_ptr, of_freq_ptr, ml_freq_ptr,
-            fast_seq_ptr)
+            fast_seq_ptr, scan_dense)
         else
           count, extras_bits, new_repeats = scan_fast_large(data_ptr, block_pos, block_end,
             hash_shift, head_ptr, max_offset, repeats, ll_freq_ptr, of_freq_ptr, ml_freq_ptr,
-            fast_seq_ptr)
+            fast_seq_ptr, scan_dense)
         end
         if count == 0
           write_block_header(io, last, BlockType::RAW, chunk_size)

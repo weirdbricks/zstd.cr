@@ -98,9 +98,16 @@ Hard constraints:
   repeat FSE tables, fresh history; first chunk may seed dictionary),
   block streams concatenated under one standard frame header with total
   FCS/dictionary id and one whole-input checksum. Streaming/LibZstd
-  remain single-threaded. Levels 1..3 differ: level 1 is the fast
-  scanner tier (with repeat-offset codes), levels 2-3 use the chain
-  matcher with depths 8/16. Both encoders accept offset == window
+  remain single-threaded. Dictionary-free one-shot inputs >= 64 KiB at
+  levels 1-3 use the fast scanner tier (with repeat-offset codes);
+  levels 2-3 tune interior match insertion (`fast_dense_match_limit`:
+  every-byte insertion for matches up to 12/18 bytes, bounded
+  three-point insertion for longer matches) so levels 1/2/3 are
+  distinct, level 3 compresses smaller, and default-level compression
+  stays near fast-tier speed. One-shot levels 4+ use the chain matcher
+  except the small high-entropy fast path, dictionary inputs use the
+  chain matcher, and all streaming levels use the chain matcher. Both
+  encoders accept offset == window
   (chain rings stay power-of-two >= window with a boundary check), share
   aligned effort tables and `Zstd::Encoder`/StreamingEncoder plan caches
   keyed by frequencies + previous table (exact path also by code
@@ -110,7 +117,8 @@ Hard constraints:
   2 GiB ceiling, and latch an all-or-raise failed state on IO overload
   write errors; `seal_closed`/`abandon` zero per-frame counters and
   re-init xxh. Specs: `spec/multithreading_spec.cr`,
-  `spec/encoder_parity_spec.cr`, `spec/encoder_planning_spec.cr`.
+  `spec/encoder_parity_spec.cr`, `spec/encoder_planning_spec.cr`,
+  `spec/encoder_fast_tier_spec.cr`.
 - `src/zstd/streaming_status.cr` shared streaming status vocabulary
   (issue #11): `Zstd::StreamingResult` module included by both
   `StreamingEncoder::Result` and `StreamingDecoder::Result`. Unified
@@ -299,7 +307,13 @@ Hard constraints:
   is separate from the spec suite. `bench/incompressible.cr`
   (`just bench-incompressible`) is a one-shot random-incompressible
   microbenchmark guard reporting MB/s and allocation ratio, failing on
-  repeated output-buffer growth.
+  repeated output-buffer growth. `bench/default_level.cr`
+  (`just bench-default-level`) is the one-shot default-level guard:
+  levels 2-3 must stay within 4x of level 1's best-of-reps compression
+  time, and on text-like fixtures level 3 < level 2 < level 1 in size
+  (each at least 1% below level 1); a repeating-4 KiB long-match fixture
+  checks the speed bound without ratio requirements. It catches a return
+  to the slow chain-matcher tier or unbounded long-match insertion.
 - `scripts/interop.cr` runs the CLI interoperability specs
   (`crystal spec spec/interop_spec.cr`, warning + skips without the
   `zstd` CLI). Differential streaming verification beyond that lives
@@ -321,6 +335,7 @@ just bench-compare   # crystal run bench/compare.cr --release (vs stock zstd CLI
 just bench-throughput # crystal run bench/throughput.cr --release (MB/s vs CLI)
 just bench-streaming  # crystal run bench/streaming.cr --release (streaming/memory)
 just bench-incompressible # crystal run bench/incompressible.cr --release (random guard)
+just bench-default-level # crystal run bench/default_level.cr --release (default-level guard)
 just interop         # ./scripts/interop.cr (runs spec/interop_spec.cr)
 ```
 
@@ -541,7 +556,9 @@ has no `--generate-notes` flag. The workflow does not read
    to `CHANGELOG.md` (Keep-a-Changelog style; release highlights,
    limitations, and the consumer `tag: v<version>` pin).
 2. Update README/docs if the release changes installation or API notes,
-   run `just test` / `just lint` / `just format-check`.
+   run `just test` / `just lint` / `just format-check` /
+   `just bench-default-level` (the default-level one-shot guard must stay
+   green: levels 2-3 within 4x of level 1 and smaller on text-like data).
 3. Land on the default branch (`main`), then create and push the
    annotated tag, e.g.: `git tag -a v0.1.0 -m "v0.1.0"` and
    `git push origin v0.1.0`.

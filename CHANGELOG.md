@@ -13,6 +13,40 @@ human-readable record and is not read by the workflow.
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-27
+
+Patch release restoring default-level (3) one-shot compression throughput
+while preserving the issue #89 level separation. Wire format and public
+API are unchanged: frames remain standard zstd frames decodable by the
+`zstd` CLI and libzstd.
+
+### Fixed
+
+- Levels 2-3 one-shot compression use the fast scanner again with
+  level-tuned interior insertion (issues #105, #89): levels 1/2/3 remain
+  distinct and level 3 shrinks single-threaded text-like frames (about
+  6-7% smaller than level 1 at 512 KiB-16 MiB) while restoring
+  default-level throughput near the old fast tier instead of the 3-6x
+  chain-matcher slowdown. Every-byte insertion applies only to short
+  matches (up to 12/18 bytes) and longer matches use bounded three-point
+  insertion, keeping repeated/long-match inputs fast. Added
+  `spec/encoder_fast_tier_spec.cr`, the `bench/default_level.cr` guard
+  (`just bench-default-level`; text-like ratio ordering plus a long-match
+  speed bound), and release-checklist coverage.
+
+### Consumer pin (openrsync and other shard consumers)
+
+Pin the released tag in the consumer's `shard.yml`:
+
+```yaml
+dependencies:
+  zstd:
+    github: weirdbricks/zstd.cr
+    tag: v0.2.2
+```
+
+(or `version: ~> 0.2.2`; then `shards install`).
+
 ## [0.2.1] - 2026-12-27
 
 Maintenance release resolving the full MiMo review sweep (#77-#104)
@@ -451,6 +485,7 @@ dependencies:
 
 (or `version: ~> 0.1.0`; then `shards install`).
 
+[0.2.2]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.2.2
 [0.2.1]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.2.1
 [0.2.0]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.2.0
 [0.1.4]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.1.4
