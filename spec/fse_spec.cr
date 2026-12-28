@@ -52,6 +52,36 @@ module FseSpecHelpers
                    baseline : Int32 = 0) : Slice(Zstd::FSE::Entry)
     Slice(Zstd::FSE::Entry).new(size) { Zstd::FSE::Entry.new(symbol, nb_bits, baseline) }
   end
+
+  def fse_exact_plan_cost(codes : Slice(Int32),
+                          plan : Zstd::FSE::EncodePlan | Zstd::FSE::PlanChoice) : Int32
+    header_bits = case plan.mode
+                  when Zstd::FSE::MODE_FSE
+                    (plan.description.try(&.size) || 0) * 8
+                  when Zstd::FSE::MODE_RLE
+                    8
+                  else
+                    0
+                  end
+    fse_exact_table_cost(codes, plan.table, header_bits)
+  end
+
+  def fse_exact_table_cost(codes : Slice(Int32), table : Zstd::FSE::DecodeTable,
+                           header_bits : Int32 = 0) : Int32
+    codec = Zstd::FSE::EncodeCodec.for(table)
+    updates = Slice(UInt32).new(Math.max(codes.size, 2))
+    _, update_bits = codec.encode_into(codes, updates)
+    header_bits + table.accuracy_log + update_bits
+  end
+
+  def fse_exact_table_cost?(
+    codes : Slice(Int32), table : Zstd::FSE::DecodeTable,
+    header_bits : Int32 = 0,
+  ) : Int32?
+    fse_exact_table_cost(codes, table, header_bits)
+  rescue ArgumentError
+    nil
+  end
 end
 
 class Minitest::Spec
@@ -431,14 +461,14 @@ describe "Zstd::FSE encode planning" do
      Zstd::FSE.plan_for_encoder(size, 35, 9, nil, frequencies_slice, predefined),
      Zstd::FSE.plan_for_encoder(size, 35, 9, predefined, nil, frequencies_slice)].each do |plan|
       refute_nil plan, "fused plan exists"
-      chosen = plan.as(Zstd::FSE::EncodePlan)
+      chosen = plan.as(Zstd::FSE::PlanChoice)
       assert_equal Zstd::FSE::MODE_PREDEFINED, chosen.mode, "predefined wins for matching frequencies"
       assert chosen.table.same_as?(predefined), "chosen table is predefined"
       assert_nil chosen.description, "predefined carries no description"
     end
     repeat_plan = Zstd::FSE.plan_for_encoder(size, 35, 9, predefined, frequencies_slice, predefined)
     refute_nil repeat_plan, "repeat fused plan exists"
-    assert_equal Zstd::FSE::MODE_REPEAT, repeat_plan.as(Zstd::FSE::EncodePlan).mode,
+    assert_equal Zstd::FSE::MODE_REPEAT, repeat_plan.as(Zstd::FSE::PlanChoice).mode,
       "ties prefer repeat over predefined"
 
     of_frequencies = Array(Int32).new(32, 0)
@@ -448,7 +478,7 @@ describe "Zstd::FSE encode planning" do
     of_plan = Zstd::FSE.plan_for_encoder(150, 31, 8, nil, of_slice,
       Zstd::FSE::DecodeTable.predefined_offset)
     refute_nil of_plan, "custom fused plan exists"
-    assert_equal Zstd::FSE::MODE_FSE, of_plan.as(Zstd::FSE::EncodePlan).mode,
+    assert_equal Zstd::FSE::MODE_FSE, of_plan.as(Zstd::FSE::PlanChoice).mode,
       "invalid predefined offset table falls back to custom"
   end
 
@@ -713,5 +743,189 @@ describe "Zstd::FSE buffer capacity validation" do
     plan2 = Zstd::FSE.plan_encoding(codes_slice, 35, 9, predefined, nil, updates_backing)
     assert_equal need, plan2.packed_updates.size
     assert_equal 0xA5A5A5A5_u32, updates_backing[need]
+  end
+end
+
+describe "Zstd::FSE single-symbol distribution conformance" do
+  it "rejects single-symbol normalized distributions on build" do
+    ex = assert_raises(Zstd::CorruptionError) do
+      Zstd::FSE::DecodeTable.from_normalized([32], 5)
+    end
+    assert_includes ex.message.to_s, "at least two symbols"
+    ex2 = assert_raises(Zstd::CorruptionError) do
+      Zstd::FSE::DecodeTable.from_normalized([0, 0, 32, 0], 5)
+    end
+    assert_includes ex2.message.to_s, "at least two symbols"
+
+    counts = Slice[32]
+    entries_buf = entry_buffer(32)
+    symbol_buf = Slice(Int32).new(32)
+    next_buf = Slice(Int32).new(1)
+    ex3 = assert_raises(Zstd::CorruptionError) do
+      Zstd::FSE::DecodeTable.from_normalized_into(counts.to_unsafe, counts.size, 5,
+        entries_buf, symbol_buf, next_buf)
+    end
+    assert_includes ex3.message.to_s, "at least two symbols"
+  end
+
+  it "rejects single-symbol wire descriptions and writes" do
+    # `write_table_description([32], 5)` would produce f0 07; the
+    # reference FSE_readNCount rejects it (single symbol with the full
+    # table count).
+    data = Bytes[0xF0_u8, 0x07_u8]
+    ex = assert_raises(Zstd::CorruptionError) do
+      Zstd::FSE.read_table_description(data, 255, 6)
+    end
+    assert_includes ex.message.to_s, "at least two symbols"
+    entries_buf = entry_buffer(32)
+    symbol_buf = Slice(Int32).new(32)
+    next_buf = Slice(Int32).new(4)
+    ex2 = assert_raises(Zstd::CorruptionError) do
+      Zstd::FSE.read_table_description_into(data, 255, 6,
+        entries_buf, symbol_buf, next_buf)
+    end
+    assert_includes ex2.message.to_s, "at least two symbols"
+    ex3 = assert_raises(ArgumentError) do
+      Zstd::FSE.write_table_description([32], 5)
+    end
+    assert_includes ex3.message.to_s, "at least two symbols"
+  end
+end
+
+describe "Zstd::FSE exact-cost planner optimality" do
+  it "chooses an exact-cost table no worse than every candidate across accuracy logs" do
+    vectors = [
+      [5000, 100, 50, 25, 10, 5, 1, 1, 1, 1],
+      [1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+      [200, 150, 100, 50, 20, 10, 5, 2, 1, 1],
+    ]
+    predefined = Zstd::FSE::DecodeTable.predefined_match_length
+    previous = Zstd::FSE::DecodeTable.from_normalized(
+      [14, 10, 8, 8, 6, 6, 4, 4, 2, 2], 6)
+    vectors.each_with_index do |vector, index|
+      cycle = [] of Int32
+      vector.each_with_index do |freq, symbol|
+        Math.max(1, freq // 10).times { cycle << symbol }
+      end
+      codes = Array(Int32).new(cycle.size * 30) { |i| cycle[i % cycle.size] }
+      codes_slice = Slice.new(codes.to_unsafe, codes.size)
+      frequencies = Array(Int32).new(53, 0)
+      codes.each { |code| frequencies[code] += 1 }
+      frequency_slice = Slice.new(frequencies.to_unsafe, frequencies.size)
+      [6, 7, 8, 9].each do |max_log|
+        [nil, previous].each do |prev|
+          plan = Zstd::FSE.plan_for_encoder(codes.size, 52, max_log, prev,
+            frequency_slice, predefined)
+          refute_nil plan, "vector #{index} log #{max_log} prev #{!prev.nil?}"
+          chosen = plan.as(Zstd::FSE::PlanChoice)
+          chosen_cost = fse_exact_plan_cost(codes_slice, chosen)
+
+          reference = Zstd::FSE.plan_encoding(codes, 52, max_log, predefined, prev)
+          reference_cost = fse_exact_plan_cost(codes_slice, reference)
+          assert(chosen_cost <= reference_cost,
+            "vector #{index} log #{max_log} prev #{!prev.nil?}: " \
+            "chosen #{chosen_cost} vs reference #{reference_cost}")
+
+          if cost = fse_exact_table_cost?(codes_slice, predefined)
+            assert(chosen_cost <= cost,
+              "vector #{index} log #{max_log}: predefined #{cost} beats #{chosen_cost}")
+          end
+          if pv = prev
+            if cost = fse_exact_table_cost?(codes_slice, pv)
+              assert(chosen_cost <= cost,
+                "vector #{index} log #{max_log}: repeat #{cost} beats #{chosen_cost}")
+            end
+          end
+          ideal = 5
+          while (1 << ideal) < codes.size
+            ideal += 1
+          end
+          ideal = max_log if ideal > max_log
+          [ideal, max_log].uniq.each do |log|
+            normalized = Zstd::FSE.build_normalized(frequencies, log, max_log)
+            next unless normalized
+            description = Zstd::FSE.write_table_description(normalized, log)
+            table = Zstd::FSE::DecodeTable.from_normalized(normalized, log)
+            if cost = fse_exact_table_cost?(codes_slice, table, description.size * 8)
+              assert(chosen_cost <= cost,
+                "vector #{index} log #{max_log}: custom log #{log} #{cost} beats #{chosen_cost}")
+            end
+          end
+        end
+      end
+    end
+  end
+
+  it "never chooses repeat inside the removed slack window when custom is strictly cheaper" do
+    assert_equal 0, Zstd::FSE::REPEAT_SLACK_BITS
+    assert_equal 0, Zstd::FSE::LARGE_STREAM_REPEAT_SLACK_BITS
+    # Previous/predefined table distribution [20, 12] at log 5 is a
+    # close but not exact match for balanced 0/1 streams. Repeat lands
+    # within the old 1024/512-bit slack of the entropy ideal, while a
+    # custom table is strictly cheaper.
+    prev = Zstd::FSE::DecodeTable.from_normalized([20, 12], 5)
+    [2000, 4100].each do |size|
+      rng = Random.new(42_u64)
+      codes = Array(Int32).new(size) { rng.rand(2) }
+      codes_slice = Slice.new(codes.to_unsafe, codes.size)
+      frequencies = [0, 0] of Int32
+      codes.each { |code| frequencies[code] += 1 }
+      frequency_slice = Slice.new(frequencies.to_unsafe, frequencies.size)
+      repeat_cost = prev.accuracy_log +
+                    Zstd::FSE::EncodeCodec.for(prev).cost_without_updates(codes_slice)
+      frequency_plan = Zstd::FSE.plan_for_encoder(size, 52, 9, prev,
+        frequency_slice, prev)
+      refute_nil frequency_plan, "frequency plan exists for n=#{size}"
+      chosen = frequency_plan.as(Zstd::FSE::PlanChoice)
+      chosen_cost = fse_exact_plan_cost(codes_slice, chosen)
+      assert_equal Zstd::FSE::MODE_FSE, chosen.mode,
+        "n=#{size}: custom table beats close repeat"
+      assert(chosen_cost < repeat_cost,
+        "n=#{size}: chosen #{chosen_cost} must beat repeat #{repeat_cost}")
+      reference = Zstd::FSE.plan_encoding(codes, 52, 9, prev, prev)
+      reference_cost = fse_exact_plan_cost(codes_slice, reference)
+      assert_equal reference_cost, chosen_cost,
+        "n=#{size}: frequency planner matches exact reference"
+    end
+  end
+end
+
+describe "Zstd::FSE planning scratch reuse" do
+  it "returns packed_updates as a view of the caller's updates scratch" do
+    predefined = Zstd::FSE::DecodeTable.predefined_match_length
+    codes = Array(Int32).new(4000) { |i| i % 7 }
+    updates = Slice(UInt32).new(codes.size + 8, 0xDEADBEEF_u32)
+    plan = Zstd::FSE.plan_encoding(Slice.new(codes.to_unsafe, codes.size),
+      52, 9, predefined, nil, updates)
+    assert_equal updates.to_unsafe, plan.packed_updates.to_unsafe,
+      "slice overload reuses caller updates rather than allocating"
+    assert_equal codes.size - 1, plan.packed_updates.size
+    assert_equal 0xDEADBEEF_u32, updates[codes.size - 1],
+      "backing beyond the update count is untouched"
+  end
+
+  it "accepts an array with a caller-provided updates scratch" do
+    predefined = Zstd::FSE::DecodeTable.predefined_match_length
+    codes = Array(Int32).new(4000) { |i| i % 7 }
+    updates = Slice(UInt32).new(codes.size + 8, 0xCAFEBABE_u32)
+    plan = Zstd::FSE.plan_encoding(codes, 52, 9, predefined, nil, updates)
+    assert_equal updates.to_unsafe, plan.packed_updates.to_unsafe,
+      "array overload reuses caller updates rather than allocating"
+    assert_equal codes.size - 1, plan.packed_updates.size
+    assert_equal 0xCAFEBABE_u32, updates[codes.size - 1]
+  end
+
+  it "returns a shape-only plan choice from the frequency planner" do
+    predefined = Zstd::FSE::DecodeTable.predefined_match_length
+    frequencies = Array(Int32).new(53, 0)
+    frequencies[3] = 300
+    frequencies[9] = 100
+    slice = Slice.new(frequencies.to_unsafe, frequencies.size)
+    plan = Zstd::FSE.plan_for_encoder(400, 52, 9, nil, slice, predefined)
+    refute_nil plan
+    chosen = plan.as(Zstd::FSE::PlanChoice)
+    assert_equal Zstd::FSE::PlanChoice, chosen.class, "shape-only planner returns PlanChoice"
+    assert chosen.cost_bits > 0
+    assert chosen.table.accuracy_log >= 5
   end
 end

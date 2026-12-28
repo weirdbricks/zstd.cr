@@ -53,11 +53,16 @@ Hard constraints:
   writing (`write_table_description`, exact inverse of
   `read_table_description`), backward state encoding (`EncodeCodec`), and
   per-symbol-type mode selection (`plan_encoding`: repeat/RLE/predefined/
-  custom by encoded cost, accuracy logs LL/ML <= 9, OF <= 8).
+  custom by exact encoded cost, accuracy logs LL/ML <= 9, OF <= 8;
+  `plan_for_encoder` returns shape-only `PlanChoice` from frequencies,
+  re-derived live by the fused writer, with zero fallback slack and
+  both ideal/max accuracy-log candidates). Single-symbol FSE
+  distributions with one count equal to `1 << accuracy_log` are rejected.
 - `src/zstd/huffman.cr` Huffman table decoding, literal decoding, and
   length-limited encoding (direct tree <=128 symbols, FSE-compressed
   weight headers up to 256 symbols, accuracy log 6, verified against the
-  weight decoder).
+  weight decoder; weight-FSE alphabet bounded by `max_bits` — 11 in
+  frames, 12 for formatted dictionaries).
 - `src/zstd/decoder.cr` frame/block decoding, literals and sequences,
   repeat offsets, checksum and limit enforcement, `decompress_to_io`.
   Whole-frame buffered (issue #53): `decode_frame` decodes all blocks of
@@ -67,7 +72,16 @@ Hard constraints:
   concatenated frames are already written) and peak memory is
   O(frame size). Documented in README's `decompress_to_io` section;
   bounded-memory users should use `StreamingDecoder`. Do not describe
-  `decompress_to_io` as bounded-memory streaming.
+  `decompress_to_io` as bounded-memory streaming. Dictionary frames use
+  the packed info-word sequence loop with the buffer-resident fast path
+  when the match lies in the buffer (whole-chunk dictionary copies in
+  `append_from_history`); FCS-less frames seed output at `min(budget,
+  256 KiB)` and grow geometrically in one atomic allocation. Limits and
+  offsets are computed in decoded-frame coordinates (`decoded_in_frame`)
+  while buffer indexing uses `buffer_position` (renamed from
+  `output_size`); `COPY_SLACK = 64` documents/pads the max 31-byte
+  word-copy overshoot. Predefined LL/OF/ML FSE tables are structurally
+  validated like `StreamingDecoder`; offset == window is legal.
 - `src/zstd/encoder.cr` frame/block encoding, LZ77 match finder,
   sequence emission (custom/RLE/predefined/repeat FSE tables via
   `FSE.plan_encoding`, previous-block tables kept per frame for repeat
@@ -82,7 +96,19 @@ Hard constraints:
   repeat FSE tables, fresh history; first chunk may seed dictionary),
   block streams concatenated under one standard frame header with total
   FCS/dictionary id and one whole-input checksum. Streaming/LibZstd
-  remain single-threaded. Specs: `spec/multithreading_spec.cr`.
+  remain single-threaded. Levels 1..3 differ: level 1 is the fast
+  scanner tier (with repeat-offset codes), levels 2-3 use the chain
+  matcher with depths 8/16. Both encoders accept offset == window
+  (chain rings stay power-of-two >= window with a boundary check), share
+  aligned effort tables and `Zstd::Encoder`/StreamingEncoder plan caches
+  keyed by frequencies + previous table (exact path also by code
+  signature), reuse the chain ring across calls, always compare
+  RLE/Huffman/raw literals on the fused path, emit < 3-byte periodic
+  tails raw, use Int64 size math with explicit `LimitError` near the
+  2 GiB ceiling, and latch an all-or-raise failed state on IO overload
+  write errors; `seal_closed`/`abandon` zero per-frame counters and
+  re-init xxh. Specs: `spec/multithreading_spec.cr`,
+  `spec/encoder_parity_spec.cr`, `spec/encoder_planning_spec.cr`.
 - `src/zstd/streaming_status.cr` shared streaming status vocabulary
   (issue #11): `Zstd::StreamingResult` module included by both
   `StreamingEncoder::Result` and `StreamingDecoder::Result`. Unified
@@ -125,8 +151,14 @@ Hard constraints:
   Allocation: output is copied directly into the caller slice from an
   internal pending-output buffer holding at most one block (block bytes
   duplicated once at encode time); input is copied into pending-input
-  state on consume, so caller slices may be reused on return. `IO`
-  overloads add a bounded scratch buffer. The frame header is always
+  state on consume (`@pending_input.clear` reuse, no trailing `.dup`),
+  so caller slices may be reused on return. Block emission reuses
+  persistent sequence scratch, a reserved `BitWriter`, and a reverse
+  pass with no `ops` array (issue #80). `IO`
+  overloads add a bounded scratch buffer; a `write` failure latches a
+  failed state where later ops raise until `reset` (never re-feeding
+  consumed input). `seal_closed`/`abandon` zero `total_input_size` /
+  `total_output_size` and re-init xxh. The frame header is always
   unknown-content-size (FCS flag 0, no Frame_Content_Size field,
   non-single-segment) with a window descriptor: 8 MiB (`0x68`) by
   default, or a smaller configured window via `window_size:` /
@@ -144,7 +176,8 @@ Hard constraints:
   and `feed` calls (so repeats across feed and 128 KiB block boundaries
   match), inserting only newly appended positions and reusing the ring,
   chain and block scratch buffers (issue #51). Capacity grows lazily to
-  the declared `window_size` plus one block, visible history is
+  the declared `window_size` plus one block (the power-of-two data ring
+  may round capacity up to 2× window + block; documented in README and class docs), visible history is
   logically trimmed to the most recent `window_size` bytes after each
   block (`#history_size` exposes the retained count, always
   `<= window_size`; `find_match` rejects offsets `> window_size`;
@@ -188,17 +221,33 @@ Hard constraints:
   `buffered_history_size`, `current_window_size`, `current_frame_decoded`).
   `finish` requires complete frames; `end_input`/`close` accept an open
   frame ending after a flushed non-final block (`OpenEnded`) while still
-  rejecting truncated headers/blocks/bitstreams.
+  rejecting truncated headers/blocks/bitstreams. Completion is latched
+  across calls (`FrameComplete` is reported on the drain call even when
+  the final block outlived the completing call); `feed_one_frame` stops
+  at a frame boundary for the LibZstd adapter. `required_input_size` is
+  backed by one internal requirement source shared with the parser
+  steps; `drive` raises if `NeedInput` stalls with unconsumed input and
+  `decompress_chunk` raises instead of dropping a remaining tail. Raw
+  payloads decode directly from the caller slice when complete, input
+  scratch is retained (bounded) across blocks, and negative `max_size`
+  is rejected eagerly at construction with `LimitError`.
 - `src/zstd/libzstd_compat.cr` libzstd-shaped streaming compatibility
   adapter (`Zstd::LibZstd`, issue #14): `InBuffer`/`OutBuffer`
   (`data`/`size`/`pos` cursors, reference types, pos honored),
   `EndDirective::{Continue, Flush, End}`, `create_cctx`/`create_dctx`,
   `CCtx#compress_stream2` (libzstd return: bytes remaining to flush,
   0 when drained/frame complete; `Flush` feeds offered `src` then
-  flushes and `End` absorbs `src` first under backpressure), `Dctx#decompress_stream`
-  (`Result` with `Status::{Hint, FrameComplete, OutputFull,
-  OpenEnded}`, `suggested_input_size` 0 for terminal `FrameComplete`/
-  `OpenEnded` and a nonzero parser-specific hint for `Hint`/`OutputFull`),
+  flushes and `End` absorbs `src` first under backpressure; `Flush` is
+  also allowed during a pending `End` drain, `Continue` is rejected
+  without moving cursors, and a completed `End` auto-resets on the next
+  call, `reset` only required after errors/partial frames),
+  `Dctx#decompress_stream` stops at the current frame's end (leaving the
+  next frame's bytes unconsumed) and returns a `Result` that includes
+  `Zstd::StreamingResult` (`Status::{Hint, FrameComplete, OutputFull,
+  OpenEnded}`, `needs_input?` true only for `Hint`,
+  `flush_complete?`/`closed?` always false, `suggested_input_size` 0
+  for terminal `FrameComplete`/`OpenEnded` and a nonzero
+  parser-specific hint for `Hint`/`OutputFull`),
   `min_clevel`/`max_clevel` (`-131072..22`, no clamping —
   `ArgumentError` outside), `cstream_out_size`/`dstream_out_size`,
   and `is_error`/`get_error_name` mapping `Zstd::Error` subclasses to
@@ -283,10 +332,17 @@ changes touching `.cr`, `shard.yml`, `shard.lock`, or `.ameba.yml`:
 
 - scans staged added lines for credential patterns;
 - runs `ameba --no-color` and requires it to be clean;
+- scans the staged `spec/*_spec.cr` files for duplicate `describe` names
+  (`scripts/check_describe.cr`);
 - typechecks `src/zstd.cr`, `spec/spec_helper.cr`, every
-  `spec/*_spec.cr`, and `bench/bench.cr` with
+  `spec/*_spec.cr`, every `bench/*.cr`, every `benchmarks/*.cr`
+  (skipping optional-vendor harnesses whose vendored require is absent),
+  and every `scripts/*.cr`, plus the combined spec suite, with
   `crystal build --no-codegen --warnings all --exclude-warnings lib
   --error-on-warnings`. Warnings are errors, so keep builds warning-free.
+
+CI runs the same describe-name scan and typecheck, and runs specs with
+`CRYSTAL_WORKERS=4 ... --parallel 4` on both Crystal 1.10.0 and 1.22.2.
 
 Formatting is enforced separately with `just format-check`.
 
@@ -411,16 +467,19 @@ Formatting is enforced separately with `just format-check`.
   `pos` is honored from a nonzero start; `compress_stream2` returns
   bytes remaining to flush (0 = drained/frame complete only after
   offered `src` is absorbed): `Flush` feeds offered `src` then
-  flushes pending input, and `End` absorbs remaining `src` input
-  first under backpressure. `Dctx#decompress_stream`
-  returns a `Result` (`Hint`/`OutputFull`/`FrameComplete`/`OpenEnded`,
-  `suggested_input_size` 0 for terminal `FrameComplete` and `OpenEnded`,
+  flushes pending input (and during a pending `End` continues draining
+  it), and `End` absorbs remaining `src` input
+  first under backpressure. A completed `End` auto-resets on the next
+  call; `reset` remains for errors/partial frames. `Dctx#decompress_stream`
+  returns a per-frame `Result` (`Hint`/`OutputFull`/`FrameComplete`/`OpenEnded`,
+  stops consuming at the frame end, includes `Zstd::StreamingResult`
+  predicates, `suggested_input_size` 0 for terminal `FrameComplete` and `OpenEnded`,
   nonzero parser-specific hints for `Hint`/`OutputFull`, `FRAME_INPUT_HINT`
   = 131,075 before input or when no precise parser hint exists) instead of
   the C return value. Errors
   *raise* and are recorded in `ctx.last_error` (query via
   `LibZstd.is_error`/`get_error_name`); `reset` is required after
-  `End`/`finish`/errors before reuse, `set_level` refuses mid-frame,
+  errors or partial frames before reuse, `set_level` refuses mid-frame,
   and levels are never clamped (`ArgumentError` outside
   `min_clevel..max_clevel`). Checksum defaults **on** here vs
   libzstd's default-off -- pass `checksum: false` to mirror libzstd.
@@ -465,10 +524,13 @@ Formatting is enforced separately with `just format-check`.
 
 Tags must be `v<version>` matching `version:` in `shard.yml` exactly; the
 release workflow (`.github/workflows/release.yml`, triggered on `v*` tag
-pushes) runs the test, lint, and format checks and checks
+pushes) runs the test matrix (Crystal 1.22.2 and 1.10.0), lint, format,
+describe-name, and typecheck jobs and checks
 `GITHUB_REF_NAME = v${version}` before creating or updating the GitHub
-release, and generates its release notes from commits
-(`gh release create/edit --generate-notes`) — it does not read
+release. Release notes are generated from commits at create time
+(`gh release create --verify-tag --generate-notes`); updating an existing
+release uses only `gh release edit --verify-tag` because `gh release edit`
+has no `--generate-notes` flag. The workflow does not read
 `CHANGELOG.md`. Manual release checklist:
 
 1. Bump `version:` in `shard.yml` (if needed) and add a matching section

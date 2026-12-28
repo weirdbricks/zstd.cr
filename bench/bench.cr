@@ -35,28 +35,36 @@ module ZstdBench
     {% end %}
   end
 
-  def self.measure_ms(& : -> Bytes) : Tuple(Bytes, Float64)
-    started = now
+  # Best time of `reps` runs after one discarded warmup call.
+  def self.measure_best_ms(reps : Int32 = 5, & : -> Bytes) : Tuple(Bytes, Float64)
     result = yield
-    elapsed = (now - started).total_milliseconds
-    {result, elapsed}
+    best = Float64::INFINITY
+    reps.times do
+      started = now
+      result = yield
+      elapsed = (now - started).total_milliseconds
+      best = elapsed if elapsed < best
+    end
+    {result, best}
   end
 
   def self.run(size : Int32 = 65_536, level : Int32 = 3) : Bool
+    reps = 5
     patterns = ["text-like", "repetitive", "random", "zeros"]
-    STDOUT.puts "%12s %10s %10s %8s %11s %11s %s" % [
+    STDOUT.puts "timings are best of #{reps} runs after one warmup call (single process)"
+    STDOUT.puts "%12s %10s %10s %8s %12s %13s %s" % [
       "pattern", "input", "compressed", "ratio",
       "compress ms", "decompress ms", "status",
     ]
     all_ok = true
     patterns.each do |name|
       data = generate(name, size)
-      compressed, compress_ms = measure_ms { Zstd.compress(data, level, true) }
-      decoded, decompress_ms = measure_ms { Zstd.decompress(compressed) }
+      compressed, compress_ms = measure_best_ms(reps) { Zstd.compress(data, level, true) }
+      decoded, decompress_ms = measure_best_ms(reps) { Zstd.decompress(compressed) }
       ok = decoded == data
       all_ok = false unless ok
       ratio = compressed.size.to_f / data.size.to_f
-      STDOUT.puts "%12s %10d %10d %7.3fx %11.2f %11.2f %s" % [
+      STDOUT.puts "%12s %10d %10d %7.3fx %12.2f %13.2f %s" % [
         name, data.size, compressed.size, ratio, compress_ms, decompress_ms,
         ok ? "ok" : "MISMATCH",
       ]

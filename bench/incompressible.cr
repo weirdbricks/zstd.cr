@@ -28,6 +28,13 @@ module IncompressibleGuard
     nil
   end
 
+  def self.row_status(roundtrip : Bool, alloc_ratio : Float64?,
+                      alloc_ok : Bool) : String
+    return "MISMATCH" unless roundtrip
+    return "NO-METRIC" if alloc_ratio.nil?
+    alloc_ok ? "ok" : "GROWTH"
+  end
+
   def self.run(sizes : Array(Int32), reps : Int32) : Bool
     puts "%10s %10s %8s %12s %11s %s" % [
       "size", "compressed", "ratio", "MB/s", "alloc ratio", "status",
@@ -57,14 +64,10 @@ module IncompressibleGuard
       end
 
       roundtrip = Zstd.decompress(compressed) == data
-      alloc_ok = alloc_ratio.nil? || alloc_ratio < 1.5
-      status = if !roundtrip
-                 "MISMATCH"
-               elsif !alloc_ok
-                 "GROWTH"
-               else
-                 "ok"
-               end
+      # The allocation guard must fail closed: an unavailable metric is
+      # not a pass (a silently skipped guard hides repeated buffer growth).
+      alloc_ok = !alloc_ratio.nil? && alloc_ratio < 1.5
+      status = row_status(roundtrip, alloc_ratio, alloc_ok)
       all_ok = false unless roundtrip && alloc_ok
       mbps = size.to_f / 1_048_576.0 / (best / 1000.0)
       alloc_str = alloc_ratio ? "%.2fx" % alloc_ratio : "n/a"
@@ -78,7 +81,7 @@ module IncompressibleGuard
 end
 
 args = ARGV.dup
-reps = 3
+reps = 5
 if idx = args.index("--reps")
   value = args[idx + 1]? || raise "--reps needs a value"
   reps = value.to_i

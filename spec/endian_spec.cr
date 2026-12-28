@@ -159,3 +159,16 @@ describe "Zstd endian-independent encoder match finding" do
     end
   end
 end
+
+describe "Zstd big-endian bit-store path" do
+  it "writes the low word bytes in the same order as the little-endian path" do
+    buf = Slice(UInt8).new(8, 0xEE_u8)
+    Zstd.store_flushed_word(buf.to_unsafe, 0xDEAD_BEEF_0123_4567_u64, true)
+    assert_equal Bytes[0x67_u8, 0x45_u8, 0x23_u8, 0x01_u8], buf[0, 4],
+      "little-endian arm"
+    Zstd.store_flushed_word(buf.to_unsafe, 0xDEAD_BEEF_0123_4567_u64, false)
+    assert_equal Bytes[0x67_u8, 0x45_u8, 0x23_u8, 0x01_u8], buf[0, 4],
+      "big-endian arm (byte store) matches little-endian bytes"
+    assert_equal 0xEE_u8, buf[4], "store writes exactly four bytes"
+  end
+end

@@ -263,10 +263,12 @@ module Zstd
     #
     # Lifecycle: `LibZstd.create_cctx` (or `CCtx.new`), drive with
     # `compress_stream2`, `free` when done (idempotent; operations on a
-    # freed context raise `Error`). `reset` starts a new frame with the
-    # same level/checksum — required after `End` completes before
-    # compressing again, and safe at any time to abandon a partial
-    # frame. `set_level` revalidates like `ZSTD_CCtx_setParameter`
+    # freed context raise `Error`). After an `End` directive completes
+    # (returns 0), the next `compress_stream2` call transparently starts
+    # a new frame (matching libzstd's internal session reset); `reset`
+    # remains available to abandon a partial frame at any time and is
+    # still required after an error. `set_level` revalidates like
+    # `ZSTD_CCtx_setParameter`
     # (out-of-range raises `ArgumentError` here instead of clamping:
     # check `LibZstd.min_clevel..max_clevel` first if mirroring C
     # clamping behavior matters) and applies from the next frame:
@@ -300,6 +302,7 @@ module Zstd
         @freed = false
         @last_error = nil
         @end_in_progress = false
+        @end_completed = false
       end
 
       # Dictionary ID in effect (formatted dictionaries only, else 0).
@@ -345,6 +348,7 @@ module Zstd
           checksum: @checksum_enabled,
           parsed_dictionary: @parsed_dictionary)
         @end_in_progress = false
+        @end_completed = false
         nil
       end
 
@@ -357,21 +361,34 @@ module Zstd
       # * `End` opens an explicit end-in-progress phase: until the
       #   final block and frame tail are fully delivered and all
       #   offered input has been consumed, the return value stays
-      #   nonzero and `Continue`/`Flush` are rejected (raising `Error`
-      #   without advancing either cursor); repeat `End` to make
-      #   progress, and only a call returning 0 completes the frame.
-      #   Partial input absorption under output backpressure is
-      #   reported through `src.pos` and the nonzero remainder.
+      #   nonzero. While an `End` is pending, `Continue` is rejected
+      #   (raising `Error` without advancing either cursor); `Flush`
+      #   is accepted and drains the pending end exactly like `End`
+      #   (libzstd allows `ZSTD_e_end` or `ZSTD_e_flush` in this
+      #   phase), but frame completion is still reported as `0` only by
+      #   an `End` call. Repeat `End` to make progress; a call
+      #   returning 0 completes the frame. Partial input absorption
+      #   under output backpressure is reported through `src.pos` and
+      #   the nonzero remainder. After a completed `End`, the next
+      #   `compress_stream2` call auto-resets the session and starts a
+      #   new frame (matching libzstd).
       # * `Flush` feeds the offered `src` first (like libzstd, which
       #   consumes input before flushing) and then flushes any pending
       #   input as a non-final block. Under output backpressure it
       #   consumes a partial prefix of `src`, advances `src.pos`, and
       #   returns nonzero until both the offered input is absorbed and
-      #   the flushed output is drained.
+      #   the flushed output is drained. During a pending `End`,
+      #   `Flush` instead drains that pending end.
       def compress_stream2(dst : OutBuffer, src : InBuffer,
                            directive : EndDirective) : Int32
         ensure_live!
+        auto_reset = @end_completed && @last_error.nil?
         @last_error = nil
+        if auto_reset
+          @encoder.reset
+          @end_in_progress = false
+          @end_completed = false
+        end
         begin
           validate_directive!(directive)
           input = src.remaining
@@ -380,7 +397,11 @@ module Zstd
                    when EndDirective::Continue
                      @encoder.feed(input, window)
                    when EndDirective::Flush
-                     flush_step(window, input)
+                     if @end_in_progress
+                       end_step(window, input, clear_on_complete: false)
+                     else
+                       flush_step(window, input)
+                     end
                    when EndDirective::End
                      end_step(window, input)
                    else
@@ -388,11 +409,17 @@ module Zstd
                    end
         rescue ex : Zstd::Error
           @last_error = ex
+          @end_completed = false
           raise ex
         end
         src.pos += result.input_consumed
         dst.pos += result.output_written
-        remaining_to_flush(result, directive)
+        remaining = remaining_to_flush(result, directive)
+        if directive == EndDirective::End && remaining == 0 &&
+           @encoder.finished?
+          @end_completed = true
+        end
+        remaining
       end
 
       # Convenience overload: builds temporary buffers at pos 0 (see the
@@ -422,8 +449,10 @@ module Zstd
 
       # Starts a new frame with the same level/checksum, discarding any
       # partial frame or undrained output. Mirrors
-      # `ZSTD_CCtx_reset(cctx, ZSTD_reset_session_only)`; required after
-      # `EndDirective::End` completes before reuse.
+      # `ZSTD_CCtx_reset(cctx, ZSTD_reset_session_only)`. A completed
+      # `EndDirective::End` auto-resets on the next `compress_stream2`
+      # call, so an explicit `reset` is only required to abandon a
+      # partial frame or after an error.
       def reset : Nil
         ensure_live!
         @encoder.reset
@@ -431,6 +460,7 @@ module Zstd
         @last_input_consumed = 0
         @last_output_written = 0
         @end_in_progress = false
+        @end_completed = false
         nil
       end
 
@@ -461,16 +491,17 @@ module Zstd
       end
 
       # Rejects directive transitions that are invalid while an `End`
-      # phase is pending: `Continue` and `Flush` would otherwise drop or
-      # reorder the frame completion the caller already requested. Runs
-      # before any buffer cursor is touched so a rejected call leaves
-      # both `src.pos` and `dst.pos` unchanged.
+      # phase is pending: `Continue` would restart block streaming before
+      # the requested frame completion; libzstd permits only `End` or
+      # `Flush` in this phase. Runs before any buffer cursor is touched
+      # so a rejected call leaves both `src.pos` and `dst.pos` unchanged.
       private def validate_directive!(directive : EndDirective) : Nil
         return unless @end_in_progress
         return if directive == EndDirective::End
+        return if directive == EndDirective::Flush
         raise Error.new(
           "cannot issue #{directive} while an End directive is in progress; " \
-          "repeat End until the frame is complete")
+          "use End (or Flush) until the frame is complete")
       end
 
       # One `Flush` step: feed the offered input (draining any earlier
@@ -517,9 +548,10 @@ module Zstd
       # `FrameComplete` (all final bytes delivered, frame sealed), so
       # `remaining_to_flush` can never report 0 with input left over or
       # with the final block still unemitted.
-      private def end_step(window : Bytes, input : Bytes) : StreamingEncoder::Result
+      private def end_step(window : Bytes, input : Bytes,
+                           clear_on_complete : Bool = true) : StreamingEncoder::Result
         if @encoder.finished?
-          @end_in_progress = false
+          @end_in_progress = false if clear_on_complete
           # Frame already complete: a repeat End with no input just
           # reports completion; leftover input is a caller error
           # surfaced by the engine (`feed` on a finished encoder).
@@ -529,7 +561,7 @@ module Zstd
         @end_in_progress = true
         if input.empty?
           finish_result = @encoder.finish(window)
-          @end_in_progress = false if finish_result.frame_complete?
+          @end_in_progress = false if clear_on_complete && finish_result.frame_complete?
           return finish_result
         end
 
@@ -545,7 +577,9 @@ module Zstd
 
         tail_window = written >= window.size ? Bytes.empty : window[written, window.size - written]
         finish_result = @encoder.finish(tail_window)
-        @end_in_progress = false if finish_result.frame_complete?
+        if clear_on_complete && finish_result.frame_complete?
+          @end_in_progress = false
+        end
         StreamingEncoder::Result.new(finish_result.status,
           consumed, written + finish_result.output_written, consumed)
       end
@@ -567,12 +601,12 @@ module Zstd
       private def remaining_to_flush(result : StreamingEncoder::Result,
                                      directive : EndDirective) : Int32
         pending = @encoder.pending_output_size
-        if directive == EndDirective::End
-          if result.frame_complete? && !@end_in_progress
-            0
-          else
-            pending > 0 ? pending : 1
-          end
+        if @end_in_progress
+          # An End (or a Flush draining one) is still pending: only a
+          # completed End call reports 0 (frame completion requires End).
+          pending > 0 ? pending : 1
+        elsif directive == EndDirective::End
+          result.frame_complete? ? 0 : (pending > 0 ? pending : 1)
         elsif result.needs_more_output?
           pending > 0 ? pending : 1
         else
@@ -618,8 +652,12 @@ module Zstd
         OpenEnded
       end
 
-      # Result of one `decompress_stream` call.
+      # Result of one `decompress_stream` call. Includes the unified
+      # `Zstd::StreamingResult` vocabulary so generic streaming code can
+      # drive the adapter alongside `StreamingDecoder::Result` and
+      # `StreamingEncoder::Result`.
       struct Result
+        include Zstd::StreamingResult
         getter status : Status
         # Suggested next input size, mirroring the libzstd return
         # value: nonzero for nonterminal states (`Hint`, `OutputFull`),
@@ -646,31 +684,24 @@ module Zstd
           @status.output_full?
         end
 
-        # True when more input is expected (any non-terminal status).
+        # True only for `Status::Hint` (more input is needed and all
+        # output was drained). False on `OutputFull` (drain pending
+        # output first), `FrameComplete`, and `OpenEnded`. Alias of
+        # `need_more_input?` from `Zstd::StreamingResult`.
         def needs_input? : Bool
           @status.hint?
         end
 
-        # Uniform `Zstd::StreamingResult` alias of `needs_input?`:
-        # `Hint` is the libzstd-shaped `NeedsInput` (`need_more_input?`).
+        # Uniform `Zstd::StreamingResult` predicate: `Hint` is the
+        # libzstd-shaped `NeedsInput` (`need_more_input?`), true only
+        # when more input is required; false on `OutputFull`.
         def need_more_input? : Bool
-          needs_input?
-        end
-
-        # Uniform `StreamingResult` alias of `output_full?`.
-        def need_more_output? : Bool
-          output_full?
+          @status.hint?
         end
 
         # True when `status` is `OpenEnded`.
         def open_ended? : Bool
           @status.open_ended?
-        end
-
-        # Bytes consumed from the input offered to this call
-        # (uniform `StreamingResult` count name).
-        def bytes_consumed : Int32
-          @input_consumed
         end
 
         # Bytes written into the output window offered to this call
@@ -679,21 +710,16 @@ module Zstd
           @output_produced
         end
 
-        # True when not backpressured (`!output_full?`): the call
-        # drained, completed a frame, or ended open (the drained/rest
-        # signal). `Hint` counts as complete because no output remains.
-        def operation_complete? : Bool
-          !output_full?
+        # The decoder adapter has no flush operation, so this is always
+        # false (`StreamingResult` vocabulary completeness).
+        def flush_complete? : Bool
+          false
         end
 
-        # Alias of `operation_complete?` (see `StreamingResult`).
-        def drained? : Bool
-          operation_complete?
-        end
-
-        # True for `FrameComplete`/`OpenEnded` (terminal statuses).
-        def terminal? : Bool
-          frame_complete? || open_ended?
+        # The decoder adapter has no open-seal/close operation, so this
+        # is always false (`StreamingResult` vocabulary completeness).
+        def closed? : Bool
+          false
         end
 
         # Bytes of `src` still unconsumed after this call
@@ -765,12 +791,15 @@ module Zstd
       #   loop identical to C);
       # * unconsumed input is left in `src` (`src.pos` stops at the
       #   consumed prefix) and must be re-offered;
-      # * on frame completion the status is `FrameComplete` and
-      #   `suggested_input_size` is 0, exactly the C return; terminal
-      #   `OpenEnded` also reports 0; every nonterminal state (`Hint`,
-      #   `OutputFull`) reports a nonzero parser-specific hint (the
-      #   remaining header/block/checksum bytes, remaining `src` tail,
-      #   or `FRAME_INPUT_HINT`).
+      # * consumption stops at the current frame's end: when a standard
+      #   frame completes, any following frame's bytes remain
+      #   unconsumed in `src` and the status is `FrameComplete`
+      #   (`suggested_input_size` 0, exactly the C return); the next
+      #   call starts the next concatenated frame (issue #78);
+      # * terminal `OpenEnded` also reports 0; every nonterminal state
+      #   (`Hint`, `OutputFull`) reports a nonzero parser-specific hint
+      #   (the remaining header/block/checksum bytes, remaining `src`
+      #   tail, or `FRAME_INPUT_HINT`).
       #
       # Malformed input raises the `Zstd::Error` subclass *and*
       # records it in `last_error` (query with `LibZstd.is_error` /
@@ -781,7 +810,7 @@ module Zstd
         ensure_live!
         @last_error = nil
         begin
-          result = @decoder.feed(src.remaining,
+          result = @decoder.feed_one_frame(src.remaining,
             dst.data[dst.pos, dst.remaining_size])
         rescue ex : Zstd::Error
           @last_error = ex

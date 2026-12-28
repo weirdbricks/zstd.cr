@@ -18,8 +18,18 @@ module Zstd
   # history is logically trimmed to the last `window_size` bytes (at most
   # the declared window, 8 MiB by default), so memory stays bounded by the
   # window and matches can reference earlier blocks and earlier `feed`
-  # calls, while emitted offsets never exceed the declared window. History
-  # is per frame: `reset` (and sealing via `close`/`abandon`) clears it.
+  # calls, while emitted offsets never exceed the declared window.
+  # Offset == window is legal and searchable: chain-ring capacities are
+  # power-of-two values at least the window, and a match at the ring
+  # boundary is checked and then traversal stops before reading the
+  # aliased link slot (older positions are out of window). History is per
+  # frame: `reset` (and sealing via `close`/`abandon`) clears it.
+  # The byte ring is sized lazily to the next power of two covering the
+  # retained window plus one block: the logical requirement is
+  # `window_size + effective_block_size` (~8.25 MiB at the defaults), and
+  # the power-of-two rounding makes the actual allocation up to 2x that
+  # (16 MiB for the default 8 MiB window + 128 KiB block). `history_size`
+  # itself never exceeds the declared window.
   # Blocks that are incompressible (even against retained history) or
   # whose conservative compressed-size floor cannot beat a raw block skip
   # compression and fall back to raw blocks like the one-shot encoder.
@@ -66,12 +76,22 @@ module Zstd
   # block, held in an internal `IO::Memory` that grows to one block
   # (at most `effective_block_size` bytes plus frame overhead) and is
   # reused across drains until it empties. Input is taken by slice
-  # reference but copied into the pending-input buffer as it is consumed
-  # (and a block's bytes are duplicated once when the block is encoded),
-  # so callers may reuse or mutate their input slice as soon as a call
-  # returns. The `max_output` overloads and the `IO` overloads keep the
-  # same contract; the `IO` overloads additionally use a bounded
-  # internal scratch buffer.
+  # reference but copied into the reusable pending-input buffer as it is
+  # consumed; the buffer is cleared (not reallocated) after each encoded
+  # block, and sequence/entropy scratch buffers and the block-build IO
+  # are reused across blocks, so callers may reuse or mutate their input
+  # slice as soon as a call returns. The `max_output` overloads and the
+  # `IO` overloads keep the same contract; the `IO` overloads additionally
+  # use a bounded internal scratch buffer.
+  #
+  # ## IO overload failure semantics
+  #
+  # The `IO` overloads (`feed`/`flush`/`finish`/`close` with an `IO` and
+  # `compress_to_io`) are all-or-raise: if `output.write` raises partway
+  # through a call, the encoder is marked failed and every subsequent
+  # operation other than `reset` raises `Error` until `reset` is called.
+  # Already-consumed input is never re-fed on retry; the caller should
+  # treat the frame as lost and reset (or start a new encoder).
   #
   # The three operations mirror the usual streaming state machine:
   #
@@ -334,6 +354,41 @@ module Zstd
       12, 13, 14, 15, 16,
     ] of Int32
 
+    CODE_SMALL_LIMIT       =     256
+    HUFFMAN_SINGLE_MAX     =   1_023
+    HUFFMAN_FOUR_SMALL_MAX =  16_383
+    HUFFMAN_FOUR_LARGE_MAX = 262_143
+    SEQUENCE_COUNT_ONE_MAX =     128
+    SEQUENCE_COUNT_TWO_MAX =  0x7F00
+
+    LL_PACKED = begin
+      table = StaticArray(UInt32, CODE_SMALL_LIMIT).new(0_u32)
+      code = 0
+      i = 0
+      while i < CODE_SMALL_LIMIT
+        while code + 1 < LL_BASE.size && LL_BASE[code + 1] <= i
+          code += 1
+        end
+        table[i] = code.to_u32 | (LL_BITS[code].to_u32 << 8) | (LL_BASE[code].to_u32 << 16)
+        i += 1
+      end
+      table
+    end
+
+    ML_PACKED = begin
+      table = StaticArray(UInt32, CODE_SMALL_LIMIT).new(0_u32)
+      code = 0
+      i = 0
+      while i < CODE_SMALL_LIMIT
+        while code + 1 < ML_BASE.size && ML_BASE[code + 1] <= i
+          code += 1
+        end
+        table[i] = code.to_u32 | (ML_BITS[code].to_u32 << 8) | (ML_BASE[code].to_u32 << 16)
+        i += 1
+      end
+      table
+    end
+
     private struct Sequence
       getter literals_length : Int32
       getter offset : Int32
@@ -359,6 +414,32 @@ module Zstd
       def with_tables(ll : FSE::DecodeTable, of : FSE::DecodeTable,
                       ml : FSE::DecodeTable) : SequencesState
         SequencesState.new(ll, of, ml)
+      end
+    end
+
+    # Persistent per-symbol-type sequence scratch buffers reused across
+    # blocks: codes, packed extras/bits, FSE updates and frequency counts.
+    private class SeqScratch
+      property codes : Slice(Int32)
+      property xtra : Slice(Int32)
+      property updates : Slice(UInt32)
+      property freq : Slice(Int32)
+
+      def initialize
+        @codes = Slice(Int32).empty
+        @xtra = Slice(Int32).empty
+        @updates = Slice(UInt32).empty
+        @freq = Slice(Int32).empty
+      end
+
+      def ensure(n : Int32, freq_n : Int32) : Nil
+        if @codes.size < n
+          cap = Math.max(n, @codes.size * 2)
+          @codes = Slice(Int32).new(cap)
+          @xtra = Slice(Int32).new(cap)
+        end
+        @updates = Slice(UInt32).new(n) if @updates.size < n
+        @freq = Slice(Int32).new(freq_n, 0) if @freq.size < freq_n
       end
     end
 
@@ -426,6 +507,10 @@ module Zstd
       @literal_io = IO::Memory.new
       @sequences = Array(Sequence).new
       @block_build_io = IO::Memory.new
+      @writer = BitWriter.new
+      @ll_scratch = SeqScratch.new
+      @of_scratch = SeqScratch.new
+      @ml_scratch = SeqScratch.new
       @io_scratch = Bytes.empty
       @io_input_scratch = Bytes.empty
       reset_frame_history
@@ -438,6 +523,7 @@ module Zstd
       @total_input_size = 0_u64
       @total_output_size = 0_u64
       @xxh = XXH64::State.new
+      @failed = false
     end
 
     # Resets the persistent history/chain state to the start of a frame,
@@ -566,10 +652,13 @@ module Zstd
     # ending mid-header, mid-block, or mid-checksum.
     getter? closed : Bool
 
-    # Bytes of input accepted in the current frame so far.
+    # Bytes of input accepted in the current frame so far. Zeroed when
+    # `finish` completes, or when `close`/`abandon` seals the frame
+    # (and on `reset`).
     getter total_input_size : UInt64
 
     # Bytes of output delivered to callers in the current frame so far.
+    # Zeroed together with `total_input_size` when a frame is sealed.
     getter total_output_size : UInt64
 
     # Bytes of input buffered but not yet encoded into a block.
@@ -597,6 +686,28 @@ module Zstd
       @history_size
     end
 
+    # Internal capacity of the circular data ring and hash-chain ring
+    # (power-of-two rounded; exposed for bounded-memory specs).
+    protected def data_ring_capacity : Int32
+      @data_ring.size
+    end
+
+    protected def chain_ring_capacity : Int32
+      @prev.size
+    end
+
+    # Object identity of the reusable pending-input IO buffer (stable
+    # across blocks when the buffer is cleared rather than replaced).
+    protected def pending_input_object_id : UInt64
+      @pending_input.object_id
+    end
+
+    # Capacities of the reusable per-symbol sequence scratch buffers
+    # (exposed to specs to pin allocation-free reuse across blocks).
+    protected def sequence_scratch_capacities : {Int32, Int32, Int32, Int32}
+      {@ll_scratch.codes.size, @ll_scratch.xtra.size, @ll_scratch.updates.size, @ll_scratch.freq.size}
+    end
+
     # Repeat-offset history (three slots) maintained across blocks of
     # the current frame, following the decoder's update rules (see
     # `Decoder#resolve_offset`). The encoder emits repeat-offset
@@ -618,7 +729,7 @@ module Zstd
     # the new frame (the dictionary itself is retained for the encoder's
     # life).
     def reset : Nil
-      @pending_input = IO::Memory.new
+      @pending_input.clear
       @pending_output.clear
       @pending_output_pos = 0
       reset_frame_history
@@ -628,6 +739,7 @@ module Zstd
       @frame_tail_emitted = false
       @finished = false
       @closed = false
+      @failed = false
       @total_input_size = 0_u64
       @total_output_size = 0_u64
       @xxh = XXH64::State.new
@@ -670,7 +782,15 @@ module Zstd
       feed_capped(input, capped_output)
     end
 
+    private def ensure_not_failed! : Nil
+      if @failed
+        raise Error.new("streaming encoder failed during an earlier IO write; call reset")
+      end
+      nil
+    end
+
     private def feed_capped(input : Bytes, output : Bytes) : Result
+      ensure_not_failed!
       raise Error.new("streaming encoder is closed; call reset") if @closed
       raise Error.new("streaming encoder is finished; call reset") if @finished
       raise Error.new("streaming encoder is finalizing; call finish or reset") if @frame_tail_emitted
@@ -715,6 +835,7 @@ module Zstd
     # IO overload of `feed`: writes produced output to *output* using a
     # bounded internal scratch buffer, draining all encoded blocks.
     def feed(input : Bytes, output : IO) : Result
+      ensure_not_failed!
       raise Error.new("streaming encoder is closed; call reset") if @closed
       raise Error.new("streaming encoder is finished; call reset") if @finished
       raise Error.new("streaming encoder is finalizing; call finish or reset") if @frame_tail_emitted
@@ -727,7 +848,12 @@ module Zstd
         slice = remaining > 0 ? input[total_consumed, remaining] : Bytes.empty
         step = feed(slice, scratch)
         if step.output_written > 0
-          output.write(scratch[0, step.output_written])
+          begin
+            output.write(scratch[0, step.output_written])
+          rescue ex
+            @failed = true
+            raise ex
+          end
           total_written += step.output_written
         end
         total_consumed += step.input_consumed
@@ -776,6 +902,7 @@ module Zstd
     end
 
     private def flush_capped(output : Bytes) : Result
+      ensure_not_failed!
       raise Error.new("streaming encoder is closed; call reset") if @closed
       raise Error.new("streaming encoder is finished; call reset") if @finished
       raise Error.new("streaming encoder is finalizing; call finish or reset") if @frame_tail_emitted
@@ -797,6 +924,7 @@ module Zstd
 
     # IO overload of `flush`.
     def flush(output : IO) : Result
+      ensure_not_failed!
       raise Error.new("streaming encoder is closed; call reset") if @closed
       raise Error.new("streaming encoder is finished; call reset") if @finished
       raise Error.new("streaming encoder is finalizing; call finish or reset") if @frame_tail_emitted
@@ -806,7 +934,12 @@ module Zstd
       loop do
         step = flush(scratch)
         if step.output_written > 0
-          output.write(scratch[0, step.output_written])
+          begin
+            output.write(scratch[0, step.output_written])
+          rescue ex
+            @failed = true
+            raise ex
+          end
           total_written += step.output_written
         end
         break if !step.needs_more_output? || step.output_written == 0
@@ -838,6 +971,7 @@ module Zstd
     end
 
     private def finish_capped(output : Bytes) : Result
+      ensure_not_failed!
       raise Error.new("streaming encoder is closed; call reset") if @closed
       return result(Status::FrameComplete, 0, 0) if @finished
 
@@ -860,6 +994,7 @@ module Zstd
 
     # IO overload of `finish`.
     def finish(output : IO) : Result
+      ensure_not_failed!
       raise Error.new("streaming encoder is closed; call reset") if @closed
       return result(Status::FrameComplete, 0, 0) if @finished
 
@@ -868,7 +1003,12 @@ module Zstd
       loop do
         step = finish(scratch)
         if step.output_written > 0
-          output.write(scratch[0, step.output_written])
+          begin
+            output.write(scratch[0, step.output_written])
+          rescue ex
+            @failed = true
+            raise ex
+          end
           total_written += step.output_written
         end
         break if !step.needs_more_output? || step.output_written == 0
@@ -918,6 +1058,7 @@ module Zstd
     end
 
     private def close_capped(output : Bytes) : Result
+      ensure_not_failed!
       return result(Status::Closed, 0, 0) if @closed
       return result(Status::FrameComplete, 0, 0) if @finished
       return finish_capped(output) if @frame_tail_emitted
@@ -942,6 +1083,7 @@ module Zstd
     # `FrameComplete` when the frame was already finished, or when a
     # pending finish is drained instead of open-sealing).
     def close(output : IO) : Result
+      ensure_not_failed!
       return result(Status::Closed, 0, 0) if @closed
       return result(Status::FrameComplete, 0, 0) if @finished
       return finish(output) if @frame_tail_emitted
@@ -951,7 +1093,12 @@ module Zstd
       loop do
         step = close(scratch)
         if step.output_written > 0
-          output.write(scratch[0, step.output_written])
+          begin
+            output.write(scratch[0, step.output_written])
+          rescue ex
+            @failed = true
+            raise ex
+          end
           total_written += step.output_written
         end
         break if !step.needs_more_output? || step.output_written == 0
@@ -981,10 +1128,11 @@ module Zstd
     # output is discarded and the result is `Closed`, so the delivered
     # prefix may be truncated mid-frame.
     def abandon : Result
+      ensure_not_failed!
       if @finished && !@closed
         result(Status::FrameComplete, 0, 0)
       else
-        @pending_input = IO::Memory.new
+        @pending_input.clear
         @pending_output.clear
         @pending_output_pos = 0
         seal_closed
@@ -1002,6 +1150,7 @@ module Zstd
     # started (a capped `finish` emitted the final block but has not
     # drained); call `finish` to drain or `reset` to start a new session.
     def compress_to_io(input : IO, output : IO, chunk_size : Int32 = DEFAULT_IO_CHUNK) : UInt64
+      ensure_not_failed!
       raise ArgumentError.new("chunk_size must be positive") if chunk_size <= 0
       raise Error.new("streaming encoder is closed; call reset") if @closed
       raise Error.new("streaming encoder is finished; call reset") if @finished
@@ -1041,13 +1190,18 @@ module Zstd
     end
 
     private def seal_closed : Nil
-      @pending_input = IO::Memory.new
+      @pending_input.clear
+      @pending_output.clear
+      @pending_output_pos = 0
       @history_size = 0
       @abs_end = 0
       @inserted_pos = 0
       @head.fill(0)
       @repeat_offsets = {1, 4, 8}
       @sequence_tables = SequencesState.new
+      @total_input_size = 0_u64
+      @total_output_size = 0_u64
+      @xxh = XXH64::State.new
       @closed = true
       @finished = true
       nil
@@ -1110,13 +1264,13 @@ module Zstd
     end
 
     private def encode_pending_block(last : Bool) : Nil
-      chunk = @pending_input.size > 0 ? @pending_input.to_slice.dup : Bytes.empty
-      @pending_input = IO::Memory.new
+      chunk = @pending_input.size > 0 ? @pending_input.to_slice : Bytes.empty
       emit_frame_header
       write_block(chunk, last)
       if last && @checksum
         Zstd.write_u32_le(@pending_output, (@xxh.digest & 0xFFFF_FFFF_u64).to_u32)
       end
+      @pending_input.clear
       nil
     end
 
@@ -1179,6 +1333,8 @@ module Zstd
     private def prepare_block_data(chunk : Bytes, chunk_start : Int32, history_start : Int32) : Nil
       required = (chunk_start - history_start) + chunk.size
       if @data_ring.size < required
+        # Mask indexing requires a power of two; this rounds the
+        # window+block capacity up (up to 2x; documented on the class).
         cap = next_power_of_two(required)
         new_ring = Bytes.new(cap)
         new_mask = cap - 1
@@ -1289,25 +1445,52 @@ module Zstd
     end
 
     private def all_same_byte?(chunk : Bytes) : Bool
+      size = chunk.size
+      return true if size <= 1
       first = chunk[0]
+      ptr = chunk.to_unsafe
+      expected = first.to_u64 * 0x0101010101010101_u64
       i = 1
-      while i < chunk.size
-        return false if chunk[i] != first
+      while i + 8 <= size
+        return false if Zstd.load_u64_le(ptr + i) != expected
+        i += 8
+      end
+      while i < size
+        return false if ptr[i] != first
         i += 1
       end
       true
     end
 
-    private def chain_depth : Int32
+    protected def chain_depth : Int32
       if @level <= 1
         4
+      elsif @level == 2
+        8
       elsif @level <= 3
         16
-      elsif @level <= 8
+      elsif @level <= 9
         32
       else
         64
       end
+    end
+
+    # Stop searching for a longer match once one this long is found;
+    # identical level mapping to `Encoder#match_accept_length`.
+    protected def match_accept_length : Int32
+      if @level <= 1
+        8
+      elsif @level <= 8
+        64
+      else
+        MAX_MATCH_LENGTH
+      end
+    end
+
+    @[AlwaysInline]
+    protected def offset_within_window?(offset : Int32, max_offset : Int32) : Bool
+      offset <= max_offset
     end
 
     # Encodes the chunk at absolute positions [chunk_start, chunk_end) as
@@ -1380,15 +1563,23 @@ module Zstd
     HISTORY_PROBE_STRIDE      = 32
     POSITION_REBASE_THRESHOLD = Int32::MAX - 1_048_576
 
+    protected def incompressibility_samples : Int32
+      STREAM_INCOMPRESSIBLE_SAMPLES
+    end
+
+    protected def incompressibility_step(size : Int32) : Int32
+      size // incompressibility_samples
+    end
+
     # Cheap per-block incompressibility classification mirroring the
-    # one-shot encoder's whole-input check: a sample of the block must
+    # one-shot encoder's classification: a sample of the block must
     # have near-maximal byte entropy and share no repeated 8-byte
     # sequence among the samples. Never rejects compressible blocks on
     # its own; the history probe below guards cross-block repeats.
-    private def incompressible_block?(data : Bytes) : Bool # ameba:disable Metrics/CyclomaticComplexity
+    protected def incompressible_block?(data : Bytes) : Bool # ameba:disable Metrics/CyclomaticComplexity
       size = data.size
       return false if size < STREAM_INCOMPRESSIBLE_MIN_SIZE
-      step = size // STREAM_INCOMPRESSIBLE_SAMPLES
+      step = incompressibility_step(size)
       return false if step <= 0
       ptr = data.to_unsafe
       counts = StaticArray(Int32, 256).new(0)
@@ -1425,7 +1616,7 @@ module Zstd
       table_mask = STREAM_INCOMPRESSIBLE_STRIDE - 1
       i = 0
       while i + 8 <= size
-        key = (ptr + i).as(UInt64*)[0]
+        key = Zstd.load_u64_le(ptr + i)
         key |= 1_u64 if key == 0_u64
         slot = ((key &* 0x9E37_79B1_85EB_CA87_u64) >> 50).to_i32 & table_mask
         probes = 0
@@ -1507,13 +1698,14 @@ module Zstd
       end
     end
 
-    private def find_match(pos : Int32, chunk_end : Int32, depth : Int32) : {Int32, Int32}
+    private def find_match(pos : Int32, chunk_end : Int32, depth : Int32) : {Int32, Int32} # ameba:disable Metrics/CyclomaticComplexity
       h = hash3_at(pos)
       head_val = @head[h]
       candidate = head_val > 0 ? head_val - 1 : -1
       best_pos = -1
       best_len = 2
       max_len = Math.min(chunk_end - pos, MAX_MATCH_LENGTH)
+      accept_limit = Math.min(max_len, match_accept_length)
       steps = 0
       max_offset = effective_max_offset
       ring = @data_ring.to_unsafe
@@ -1521,12 +1713,13 @@ module Zstd
       data_mask = @data_mask
       prev = @prev.to_unsafe
       chain_mask = @chain_mask
+      ring_size = chain_mask + 1
       pos_b0 = ring[pos & data_mask]
       pos_b1 = ring[(pos + 1) & data_mask]
       pos_b2 = ring[(pos + 2) & data_mask]
       while candidate >= 0 && steps < depth
         offset = pos - candidate
-        break if offset > max_offset
+        break unless offset_within_window?(offset, max_offset)
         if offset > 0 &&
            ring[candidate & data_mask] == pos_b0 &&
            ring[(candidate + 1) & data_mask] == pos_b1 &&
@@ -1535,9 +1728,14 @@ module Zstd
           if len > best_len
             best_len = len
             best_pos = candidate
-            break if best_len >= max_len
+            break if best_len >= accept_limit
           end
         end
+        # At offset == ring_size (power-of-two window) the candidate's
+        # link slot aliases the current/future position's slot; check
+        # the candidate, then stop instead of following an aliased or
+        # self link (older positions are out of window anyway).
+        break if offset >= ring_size
         link = prev[candidate & chain_mask]
         candidate = link > 0 ? link - 1 : -1
         steps += 1
@@ -1589,22 +1787,40 @@ module Zstd
       ((key &* 0x9E3779B1_u32) >> (32 - HASH_LOG)).to_i32
     end
 
+    @[AlwaysInline]
     private def ll_code_for(length : Int32) : {Int32, Int32, Int32}
-      code = LL_BASE.size - 1
-      while code > 0 && length < LL_BASE[code]
-        code -= 1
+      if length < CODE_SMALL_LIMIT
+        v = LL_PACKED.to_unsafe[length]
+        {(v & 0xFF).to_i32, ((v >> 8) & 0xFF).to_i32, length - (v >> 16).to_i32}
+      else
+        code = binary_code(LL_BASE, length)
+        {code, LL_BITS[code], length - LL_BASE[code]}
       end
-      bits = LL_BITS[code]
-      {code, bits, length - LL_BASE[code]}
     end
 
+    @[AlwaysInline]
     private def ml_code_for(length : Int32) : {Int32, Int32, Int32}
-      code = ML_BASE.size - 1
-      while code > 0 && length < ML_BASE[code]
-        code -= 1
+      if length < CODE_SMALL_LIMIT
+        v = ML_PACKED.to_unsafe[length]
+        {(v & 0xFF).to_i32, ((v >> 8) & 0xFF).to_i32, length - (v >> 16).to_i32}
+      else
+        code = binary_code(ML_BASE, length)
+        {code, ML_BITS[code], length - ML_BASE[code]}
       end
-      bits = ML_BITS[code]
-      {code, bits, length - ML_BASE[code]}
+    end
+
+    private def binary_code(base : Array(Int32), length : Int32) : Int32
+      lo = 0
+      hi = base.size - 1
+      while lo < hi
+        mid = (lo + hi + 1) >> 1
+        if length >= base[mid]
+          lo = mid
+        else
+          hi = mid - 1
+        end
+      end
+      lo
     end
 
     private def of_code_for(offset_value : Int32) : {Int32, Int32, Int32}
@@ -1612,33 +1828,53 @@ module Zstd
       {code, code, offset_value - (1 << code)}
     end
 
-    private def build_compressed_block(literals : Bytes, sequences : Array(Sequence), # ameba:disable Metrics/CyclomaticComplexity
+    private def build_compressed_block(literals : Bytes, sequences : Array(Sequence),
                                        tables : SequencesState,
                                        chunk_size : Int32) : {Bytes?, {Int32, Int32, Int32}, SequencesState}
       n = sequences.size
       return {nil, @repeat_offsets, tables} if n == 0
 
-      ll_codes = Array(Int32).new(n)
-      of_codes = Array(Int32).new(n)
-      ml_codes = Array(Int32).new(n)
-      ll_extras = Array({Int32, Int32}).new(n)
-      of_extras = Array({Int32, Int32}).new(n)
-      ml_extras = Array({Int32, Int32}).new(n)
+      ll_s = @ll_scratch
+      of_s = @of_scratch
+      ml_s = @ml_scratch
+      ll_s.ensure(n, 36)
+      of_s.ensure(n, 32)
+      ml_s.ensure(n, 53)
+      ll_freq_ptr = ll_s.freq.to_unsafe
+      of_freq_ptr = of_s.freq.to_unsafe
+      ml_freq_ptr = ml_s.freq.to_unsafe
+      ll_freq_ptr.clear(36)
+      of_freq_ptr.clear(32)
+      ml_freq_ptr.clear(53)
+      ll_codes_ptr = ll_s.codes.to_unsafe
+      of_codes_ptr = of_s.codes.to_unsafe
+      ml_codes_ptr = ml_s.codes.to_unsafe
+      ll_xtra_ptr = ll_s.xtra.to_unsafe
+      of_xtra_ptr = of_s.xtra.to_unsafe
+      ml_xtra_ptr = ml_s.xtra.to_unsafe
       r1, r2, r3 = @repeat_offsets
       extras_bits = 0
-      sequences.each do |seq|
-        ll_code, ll_bits, ll_extra = ll_code_for(seq.literals_length)
+      seq_ptr = sequences.to_unsafe
+      i = 0
+      while i < n
+        seq = seq_ptr[i]
+        ll_len = seq.literals_length
+        ll_code, ll_bits, ll_extra = ll_code_for(ll_len)
         ml_code, ml_bits, ml_extra = ml_code_for(seq.match_length)
-        offset_value = offset_value_for(seq.offset, seq.literals_length, r1, r2, r3)
-        r1, r2, r3 = updated_repeats(offset_value, seq.literals_length, r1, r2, r3)
+        offset_value = offset_value_for(seq.offset, ll_len, r1, r2, r3)
+        r1, r2, r3 = updated_repeats(offset_value, ll_len, r1, r2, r3)
         of_code, of_bits, of_extra = of_code_for(offset_value)
         extras_bits += ll_bits + ml_bits + of_bits
-        ll_codes << ll_code
-        ll_extras << {ll_extra, ll_bits}
-        ml_codes << ml_code
-        ml_extras << {ml_extra, ml_bits}
-        of_codes << of_code
-        of_extras << {of_extra, of_bits}
+        ll_codes_ptr[i] = ll_code
+        ll_freq_ptr[ll_code] = ll_freq_ptr[ll_code] + 1
+        ll_xtra_ptr[i] = ll_extra | (ll_bits << 24)
+        ml_codes_ptr[i] = ml_code
+        ml_freq_ptr[ml_code] = ml_freq_ptr[ml_code] + 1
+        ml_xtra_ptr[i] = ml_extra | (ml_bits << 24)
+        of_codes_ptr[i] = of_code
+        of_freq_ptr[of_code] = of_freq_ptr[of_code] + 1
+        of_xtra_ptr[i] = of_extra | (of_bits << 24)
+        i += 1
       end
       io = @block_build_io
       io.clear
@@ -1649,53 +1885,69 @@ module Zstd
       # entirely (the caller emits raw).
       floor = io.bytesize + ((extras_bits + 7) >> 3) + (n * 3) // 2 + 32
       return {nil, @repeat_offsets, tables} if floor >= chunk_size
-      ll_plan = FSE.plan_encoding(ll_codes, 35, 9,
-        FSE::DecodeTable.predefined_literals_length, tables.ll_table)
-      of_plan = FSE.plan_encoding(of_codes, 31, 8,
-        FSE::DecodeTable.predefined_offset, tables.of_table)
-      ml_plan = FSE.plan_encoding(ml_codes, 52, 9,
-        FSE::DecodeTable.predefined_match_length, tables.ml_table)
-      ll_updates = ll_plan.packed_updates
-      of_updates = of_plan.packed_updates
-      ml_updates = ml_plan.packed_updates
-      ops = [] of {UInt64, Int32}
-      ops << {ll_plan.initial_state.to_u64, ll_plan.table.accuracy_log}
-      ops << {of_plan.initial_state.to_u64, of_plan.table.accuracy_log}
-      ops << {ml_plan.initial_state.to_u64, ml_plan.table.accuracy_log}
-      i = 0
-      while i < n
-        ll_extra, ll_bits = ll_extras[i]
-        ml_extra, ml_bits = ml_extras[i]
-        of_extra, of_bits = of_extras[i]
-        ops << {of_extra.to_u64, of_bits} if of_bits > 0
-        ops << {ml_extra.to_u64, ml_bits} if ml_bits > 0
-        ops << {ll_extra.to_u64, ll_bits} if ll_bits > 0
-        if i < n - 1
-          ll_packed = ll_updates[i]
-          ml_packed = ml_updates[i]
-          of_packed = of_updates[i]
-          ll_update_bits = ((ll_packed >> 16) & 0xF).to_i32
-          ml_update_bits = ((ml_packed >> 16) & 0xF).to_i32
-          of_update_bits = ((of_packed >> 16) & 0xF).to_i32
-          ops << {(ll_packed & 0xFFFF).to_u64, ll_update_bits} if ll_update_bits > 0
-          ops << {(ml_packed & 0xFFFF).to_u64, ml_update_bits} if ml_update_bits > 0
-          ops << {(of_packed & 0xFFFF).to_u64, of_update_bits} if of_update_bits > 0
-        end
-        i += 1
-      end
-      writer = BitWriter.new
-      j = ops.size - 1
-      while j >= 0
-        value, bits = ops[j]
-        writer.write_bits(value, bits) if bits > 0
-        j -= 1
-      end
-      bitstream = writer.finish
+      ll_plan = FSE.plan_encoding(Slice.new(ll_codes_ptr, n), 35, 9,
+        FSE::DecodeTable.predefined_literals_length, tables.ll_table, ll_s.updates, ll_s.freq)
+      of_plan = FSE.plan_encoding(Slice.new(of_codes_ptr, n), 31, 8,
+        FSE::DecodeTable.predefined_offset, tables.of_table, of_s.updates, of_s.freq)
+      ml_plan = FSE.plan_encoding(Slice.new(ml_codes_ptr, n), 52, 9,
+        FSE::DecodeTable.predefined_match_length, tables.ml_table, ml_s.updates, ml_s.freq)
+      writer = @writer
+      writer.reset
+      writer.reserve(n * 20 + 64)
+      write_sequence_stream(writer, n, ll_s, of_s, ml_s, ll_plan, of_plan, ml_plan)
+      writer.write_bits_fast(ml_plan.initial_state.to_u64, ml_plan.table.accuracy_log)
+      writer.write_bits_fast(of_plan.initial_state.to_u64, of_plan.table.accuracy_log)
+      writer.write_bits_fast(ll_plan.initial_state.to_u64, ll_plan.table.accuracy_log)
+      bitstream = writer.finish_slice
       write_sequences_header(io, n)
       write_sequence_tables(io, ll_plan, of_plan, ml_plan)
       io.write(bitstream)
       new_tables = tables.with_tables(ll_plan.table, of_plan.table, ml_plan.table)
-      {io.to_slice.dup, {r1, r2, r3}, new_tables}
+      # A view into the reused @block_build_io; write_block copies it
+      # into pending output before the next block build clears the IO.
+      {io.to_slice, {r1, r2, r3}, new_tables}
+    end
+
+    # Reverse pass emitting per-sequence extra bits and FSE state update
+    # bits directly into the reused BitWriter (no intermediate ops
+    # array). Mirrors the one-shot encoder's `write_sequence_stream`.
+    private def write_sequence_stream(writer : BitWriter, n : Int32,
+                                      ll_s : SeqScratch, of_s : SeqScratch,
+                                      ml_s : SeqScratch,
+                                      ll_plan : FSE::EncodePlan,
+                                      of_plan : FSE::EncodePlan,
+                                      ml_plan : FSE::EncodePlan) : Nil
+      ll_xtra_ptr = ll_s.xtra.to_unsafe
+      of_xtra_ptr = of_s.xtra.to_unsafe
+      ml_xtra_ptr = ml_s.xtra.to_unsafe
+      ll_updates_ptr = ll_plan.packed_updates.to_unsafe
+      of_updates_ptr = of_plan.packed_updates.to_unsafe
+      ml_updates_ptr = ml_plan.packed_updates.to_unsafe
+      i = n - 1
+      while i >= 0
+        ll_packed = ll_xtra_ptr[i]
+        ml_packed = ml_xtra_ptr[i]
+        of_packed_bits = of_xtra_ptr[i]
+        ll_bits = ll_packed >> 24
+        ml_bits = ml_packed >> 24
+        of_bits = of_packed_bits >> 24
+        writer.write_bits_unchecked((ll_packed & 0xFFFFFF).to_u64, ll_bits) if ll_bits > 0
+        writer.write_bits_unchecked((ml_packed & 0xFFFFFF).to_u64, ml_bits) if ml_bits > 0
+        writer.write_bits_unchecked((of_packed_bits & 0xFFFFFF).to_u64, of_bits) if of_bits > 0
+        if i > 0
+          u = i - 1
+          of_packed = of_updates_ptr[u]
+          ml_packed = ml_updates_ptr[u]
+          ll_packed = ll_updates_ptr[u]
+          of_nb = ((of_packed >> 16) & 0xF).to_i32
+          ml_nb = ((ml_packed >> 16) & 0xF).to_i32
+          ll_nb = ((ll_packed >> 16) & 0xF).to_i32
+          writer.write_bits_unchecked((of_packed & 0xFFFF).to_u64, of_nb) if of_nb > 0
+          writer.write_bits_unchecked((ml_packed & 0xFFFF).to_u64, ml_nb) if ml_nb > 0
+          writer.write_bits_unchecked((ll_packed & 0xFFFF).to_u64, ll_nb) if ll_nb > 0
+        end
+        i -= 1
+      end
     end
 
     # Sequences section header byte: LL mode bits [7:6], offset
@@ -1719,35 +1971,38 @@ module Zstd
     end
 
     private def write_best_literals_section(io : IO, literals : Bytes) : Nil
-      best = raw_literals_section(literals)
-      if rle = rle_literals_section(literals)
-        best = rle if rle.size < best.size
+      raw_size = literals.size + raw_rle_header_size(literals.size)
+      rle = rle_literals_section(literals)
+      best_size = raw_size
+      best_size = rle.size if rle && rle.size < best_size
+      if write_huffman_literals_section(io, literals, best_size)
+        return
       end
-      if huffman = huffman_literals_section(literals, best.size)
-        best = huffman if huffman.size < best.size
+      if rle && rle.size < raw_size
+        io.write(rle)
+      else
+        write_raw_rle_literals_header(io, 0_u8, literals.size)
+        io.write(literals) unless literals.empty?
       end
-      io.write(best)
+      nil
     end
 
-    private def raw_literals_section(literals : Bytes) : Bytes
-      io = IO::Memory.new
-      write_raw_rle_literals_header(io, 0_u8, literals.size)
-      io.write(literals) unless literals.empty?
-      io.to_slice.dup
+    private def raw_rle_header_size(regen : Int32) : Int32
+      if regen <= 31
+        1
+      elsif regen <= 4095
+        2
+      else
+        3
+      end
     end
 
     private def rle_literals_section(literals : Bytes) : Bytes?
       return if literals.empty?
-
-      first = literals[0]
-      i = 1
-      while i < literals.size
-        return if literals[i] != first
-        i += 1
-      end
-      io = IO::Memory.new
+      return unless all_same_byte?(literals)
+      io = IO::Memory.new(4)
       write_raw_rle_literals_header(io, 1_u8, literals.size)
-      io.write_byte(first)
+      io.write_byte(literals[0])
       io.to_slice.dup
     end
 
@@ -1770,36 +2025,37 @@ module Zstd
       end
     end
 
-    private def huffman_literals_section(literals : Bytes, best_size : Int32) : Bytes?
+    # Writes the Huffman literal section directly into *io* when it
+    # beats *best_size*, returning whether it was written (no
+    # intermediate candidate buffer / copy).
+    private def write_huffman_literals_section(io : IO, literals : Bytes, best_size : Int32) : Bool
       table = Huffman::EncodeTable.build(literals, best_size)
-      return unless table
-
+      return false unless table
       tree = table.tree_description
-      if literals.size <= 1023
-        huffman_single_literals_section(literals, table, tree, best_size)
+      if literals.size <= HUFFMAN_SINGLE_MAX
+        write_huffman_single_literals_section(io, literals, table, tree, best_size)
       else
-        huffman_four_stream_literals_section(literals, table, tree, best_size)
+        write_huffman_four_stream_literals_section(io, literals, table, tree, best_size)
       end
     end
 
-    private def huffman_single_literals_section(literals : Bytes, table : Huffman::EncodeTable,
-                                                tree : Bytes, best_size : Int32) : Bytes?
+    private def write_huffman_single_literals_section(io : IO, literals : Bytes, table : Huffman::EncodeTable,
+                                                      tree : Bytes, best_size : Int32) : Bool
       regen = literals.size
       stream_size = table.stream_size(literals)
       comp = tree.size + stream_size
-      return if comp > 1023 || 3 + comp >= best_size
-
+      return false if comp > HUFFMAN_SINGLE_MAX
+      return false if 3 + comp >= best_size
       stream = table.encode_stream(literals, stream_size)
       value = 2_u32 | (regen.to_u32 << 4) | (comp.to_u32 << 14)
-      io = IO::Memory.new
-      write_u24_le_value(io, value)
+      Zstd.write_u24_le(io, value)
       io.write(tree)
       io.write(stream)
-      io.to_slice.dup
+      true
     end
 
-    private def huffman_four_stream_literals_section(literals : Bytes, table : Huffman::EncodeTable,
-                                                     tree : Bytes, best_size : Int32) : Bytes?
+    private def write_huffman_four_stream_literals_section(io : IO, literals : Bytes, table : Huffman::EncodeTable,
+                                                           tree : Bytes, best_size : Int32) : Bool
       regen = literals.size
       segment = (regen + 3) // 4
       last_segment = regen - 3 * segment
@@ -1808,71 +2064,44 @@ module Zstd
       size2 = table.stream_size(literals[2 * segment, segment])
       size3 = table.stream_size(literals[3 * segment, last_segment])
       largest = Math.max(Math.max(size0, size1), Math.max(size2, size3))
-      return if largest > 0xFFFF
-
+      return false if largest > 0xFFFF
       comp = tree.size + 6 + size0 + size1 + size2 + size3
-      if regen <= 16383 && comp <= 16383
-        return if 4 + comp >= best_size
-        header_size = 4
-      elsif regen <= 262143 && comp <= 262143
-        return if 5 + comp >= best_size
-        header_size = 5
-      else
-        return
-      end
-
+      header_size = if regen <= HUFFMAN_FOUR_SMALL_MAX && comp <= HUFFMAN_FOUR_SMALL_MAX
+                      4
+                    elsif regen <= HUFFMAN_FOUR_LARGE_MAX && comp <= HUFFMAN_FOUR_LARGE_MAX
+                      5
+                    else
+                      return false
+                    end
+      return false if header_size + comp >= best_size
       streams = [
         table.encode_stream(literals[0, segment], size0),
         table.encode_stream(literals[segment, segment], size1),
         table.encode_stream(literals[2 * segment, segment], size2),
         table.encode_stream(literals[3 * segment, last_segment], size3),
       ]
-      io = IO::Memory.new
       if header_size == 4
         value = 2_u32 | (2_u32 << 2) | (regen.to_u32 << 4) | (comp.to_u32 << 18)
-        write_u32_le_value(io, value)
+        Zstd.write_u32_le(io, value)
       else
         value = 2_u64 | (3_u64 << 2) | (regen.to_u64 << 4) | (comp.to_u64 << 22)
-        write_u32_le_value(io, (value & 0xFFFF_FFFF_u64).to_u32)
+        Zstd.write_u32_le(io, (value & 0xFFFF_FFFF_u64).to_u32)
         io.write_byte(((value >> 32) & 0xFF_u64).to_u8)
       end
-      write_four_stream_literals(io, tree, streams)
-    end
-
-    private def write_u16_le_value(io : IO, value : UInt16) : Nil
-      io.write_byte((value & 0xFF_u16).to_u8)
-      io.write_byte(((value >> 8) & 0xFF_u16).to_u8)
-    end
-
-    private def write_u24_le_value(io : IO, value : UInt32) : Nil
-      io.write_byte((value & 0xFF_u32).to_u8)
-      io.write_byte(((value >> 8) & 0xFF_u32).to_u8)
-      io.write_byte(((value >> 16) & 0xFF_u32).to_u8)
-    end
-
-    private def write_u32_le_value(io : IO, value : UInt32) : Nil
-      io.write_byte((value & 0xFF_u32).to_u8)
-      io.write_byte(((value >> 8) & 0xFF_u32).to_u8)
-      io.write_byte(((value >> 16) & 0xFF_u32).to_u8)
-      io.write_byte(((value >> 24) & 0xFF_u32).to_u8)
-    end
-
-    private def write_four_stream_literals(io : IO, tree : Bytes,
-                                           streams : Array(Bytes)) : Bytes
       io.write(tree)
-      3.times { |i| write_u16_le_value(io, streams[i].size.to_u16) }
+      3.times { |k| Zstd.write_u16_le(io, streams[k].size.to_u16) }
       streams.each { |stream| io.write(stream) }
-      io.to_slice.dup
+      true
     end
 
     private def write_sequences_header(io : IO, count : Int32) : Nil
-      if count < 128
+      if count < SEQUENCE_COUNT_ONE_MAX
         io.write_byte(count.to_u8)
-      elsif count < 0x7F00
-        io.write_byte((128 + (count >> 8)).to_u8)
+      elsif count < SEQUENCE_COUNT_TWO_MAX
+        io.write_byte((SEQUENCE_COUNT_ONE_MAX + (count >> 8)).to_u8)
         io.write_byte((count & 0xFF).to_u8)
       else
-        remaining = count - 0x7F00
+        remaining = count - SEQUENCE_COUNT_TWO_MAX
         io.write_byte(0xFF_u8)
         io.write_byte((remaining & 0xFF).to_u8)
         io.write_byte(((remaining >> 8) & 0xFF).to_u8)

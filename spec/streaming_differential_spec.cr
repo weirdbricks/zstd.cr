@@ -38,7 +38,8 @@ require "./spec_helper"
 #   covered by self-roundtrip: zstd.cr `StreamingEncoder#close` /
 #   `LibZstd` Flush prefixes decoded by `StreamingDecoder#end_input`
 #   / `LibZstd::Dctx#end_input`, plus the CLI byte-oracle check
-#   above. See the "unsupported" describe block at the bottom.
+#   above; this file therefore has no permanently-skipping placeholder
+#   test (the limitation is documented here instead).
 module StreamingDifferentialSpecHelpers
   DIFF_CHUNK_SIZES = [1, 17, 4095, 16_383]
 
@@ -762,27 +763,5 @@ describe "streaming differential open frames without ZSTD_e_end" do
         "LibZstd Dctx end_input accepts flush-only prefix chunk=#{chunk}")
     end
     diff_cli_decompress_open_prefix(prefix, data)
-  end
-end
-
-describe "streaming differential unsupported libzstd directives via CLI" do
-  it "documents that CLI-produced ZSTD_e_flush open streams are unsupported" do
-    diff_skip_unavailable
-    # Deliberately unsupported differential aspect (see file
-    # header): producing a stream with ZSTD_e_continue /
-    # ZSTD_e_flush and no ZSTD_e_end from libzstd itself, and
-    # feeding zstd.cr streaming output to a live
-    # ZSTD_decompressStream, both require calling libzstd
-    # directly. The pure-Crystal constraint forbids C bindings,
-    # dlopen, and linking libzstd, and the zstd CLI cannot
-    # substitute: it has no flush-during-stream flag, buffers a
-    # whole stdin frame until EOF (close finishes the frame), and
-    # has no open-ended decompression mode. The byte-level
-    # equivalents are covered above: zstd.cr flush/close prefixes
-    # accepted by StreamingDecoder/LibZstd end_input and emitted
-    # (then rejected as premature) by the CLI.
-    skip "zstd CLI cannot emit ZSTD_e_continue/ZSTD_e_flush open streams " \
-         "or drive ZSTD_decompressStream; not testable via CLI without " \
-         "C bindings (see spec/streaming_differential_spec.cr header)"
   end
 end

@@ -194,3 +194,82 @@ describe "Zstd::BitWriter" do
     assert_raises(Zstd::Error) { writer.write_bits(0x1_u64, 1) }
   end
 end
+
+describe "Zstd bitstream endianness and size boundaries" do
+  it "stores the flushed 32-bit word identically on both endian paths and keeps high bits out" do
+    value = 0xCAFE_1122_3344_u64
+    little = Bytes.new(4, 0xAA_u8)
+    big_path = Bytes.new(4, 0xAA_u8)
+    Zstd.store_flushed_word(little.to_unsafe, value, true)
+    Zstd.store_flushed_word(big_path.to_unsafe, value, false)
+    expected = Bytes[0x44_u8, 0x33_u8, 0x22_u8, 0x11_u8]
+    assert_equal expected, little, "little-endian store writes low 32 bits LE"
+    assert_equal expected, big_path, "big-endian byte-store arm writes identical LE bytes"
+  end
+
+  it "retains pending bits across a flush in the unchecked writer" do
+    writer = Zstd::BitWriter.new
+    writer.reserve(32)
+    writer.write_bits_unchecked(0x123456_u64, 24)
+    writer.write_bits_unchecked(0xABCDEF_u64, 24)
+    writer.write_bits_unchecked(0x55_u64, 8)
+    actual = writer.finish
+    reference = Zstd::BitWriter.new
+    reference.write_bits(0x123456_u64, 24)
+    reference.write_bits(0xABCDEF_u64, 24)
+    reference.write_bits(0x55_u64, 8)
+    assert_equal reference.finish, actual, "unchecked flush retains bits above bit 32"
+    reader = Zstd::BitReader.new(actual)
+    assert_equal 0x55_u32, reader.read_bits(8)
+    assert_equal 0xABCDEF_u32, reader.read_bits(24)
+    assert_equal 0x123456_u32, reader.read_bits(24)
+  end
+
+  it "computes marker and bit-count arithmetic without Int32 overflow" do
+    assert_equal 20, Zstd.bitstream_marker_bits(3_i64, 0x16_u8)
+    assert_equal 2_147_483_640, Zstd.bitstream_marker_bits(268_435_456_i64, 0x01_u8)
+    assert_equal 2_147_483_647, Zstd.bitstream_marker_bits(268_435_456_i64, 0x80_u8)
+    ex = assert_raises(Zstd::LimitError) do
+      Zstd.bitstream_marker_bits(268_435_457_i64, 0x01_u8)
+    end
+    assert_includes ex.message.to_s, "too large"
+    assert_equal 2_147_483_647, Zstd.bitstream_written_bits(268_435_455_i64, 7)
+    ex2 = assert_raises(Zstd::LimitError) do
+      Zstd.bitstream_written_bits(268_435_456_i64, 0)
+    end
+    assert_includes ex2.message.to_s, "too large"
+  end
+
+  it "reads from the final unaligned tail window without overread" do
+    bytes = Bytes[0x12_u8, 0x34_u8, 0x56_u8, 0x78_u8, 0x9A_u8, 0xBC_u8,
+      0xDE_u8, 0x87_u8]
+    reader = Zstd::BitReader.new(bytes)
+    # Last byte 0x87 has its highest set bit at position 7, so 7*8+7 = 63
+    # bits are readable.
+    assert_equal 63, reader.bits_remaining
+    value = reader.read_bits(32)
+    expected = 0_u32
+    32.times do |bit|
+      pos = 63 - 32 + bit
+      if (bytes[pos >> 3] & (1_u8 << (pos & 7))) != 0
+        expected |= 1_u32 << bit
+      end
+    end
+    assert_equal expected, value, "top 32 bits from the tail window"
+    assert_equal 31, reader.bits_remaining
+    reader.skip_bits(31)
+    assert reader.exhausted?
+    refute reader.overread?
+  end
+
+  it "grows a writer created with zero capacity" do
+    writer = Zstd::BitWriter.new(0)
+    writer.write_bits(0x1F_u64, 5)
+    100.times { writer.write_bits(0x5A_u64, 8) }
+    data = writer.finish
+    reader = Zstd::BitReader.new(data)
+    assert_equal 805, reader.bits_remaining
+    reader.skip_bits(800)
+    assert_equal 0x1F_u32, reader.read_bits(5)
+  end
+end

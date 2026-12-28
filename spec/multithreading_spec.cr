@@ -29,6 +29,18 @@ class MultithreadingParallelRangeProbe < Zstd::Encoder
   def ranges(data : Bytes) : Array(Tuple(Int32, Int32, Bool))
     parallel_chunk_ranges(data)
   end
+
+  def self.plan_for(size : Int64) : Int64
+    output_plan_for(size)
+  end
+
+  def self.capacity_for(size : Int64) : Int32
+    output_capacity_for(size)
+  end
+
+  def self.ranges_for(size : Int64, workers : Int32) : Array(Tuple(Int32, Int32, Bool))
+    parallel_chunk_ranges_for(size, workers)
+  end
 end
 
 describe "zstd multithreaded compression" do
@@ -247,5 +259,36 @@ describe "zstd multithreaded compression" do
     assert_equal(compressed,
       Zstd.compress(data, level: 1, checksum: true, workers: 8),
       "8 MiB+ parallel output is deterministic")
+  end
+end
+
+describe "zstd encoder size-plan and parallel range Int64 math (issue 102)" do
+  it "computes near-2GiB output plans and chunk ranges without Int32 overflow" do
+    max = Int32::MAX.to_i64
+    blocks = (max + Zstd::MAX_BLOCK_SIZE - 1) // Zstd::MAX_BLOCK_SIZE
+    plan = MultithreadingParallelRangeProbe.plan_for(max)
+    assert_equal max + 64 + blocks * 3, plan, "Int64 output plan survives near-2GiB size"
+    assert plan > Int32::MAX.to_i64, "plan exceeds Int32 range"
+    assert_equal Int32::MAX, MultithreadingParallelRangeProbe.capacity_for(max),
+      "IO capacity hint clamps to Int32::MAX"
+
+    [4, 8].each do |workers|
+      size = max - 17
+      ranges = MultithreadingParallelRangeProbe.ranges_for(size, workers)
+      assert_equal workers, ranges.size, "workers=#{workers} job count"
+      covered = 0_i64
+      ranges.each_with_index do |(start, length, is_last), idx|
+        assert_equal 0, start % Zstd::MAX_BLOCK_SIZE, "range #{idx} block-aligned"
+        assert_equal idx == ranges.size - 1, is_last, "range #{idx} last flag"
+        assert length > 0, "range #{idx} non-empty"
+        covered += length
+      end
+      assert_equal size, covered, "ranges cover the full near-2GiB input"
+    end
+
+    error = assert_raises(Zstd::LimitError) do
+      MultithreadingParallelRangeProbe.ranges_for(max + 1, 4)
+    end
+    assert error.message.to_s.includes?("input too large"), "explicit size-limit message"
   end
 end

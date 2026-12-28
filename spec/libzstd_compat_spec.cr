@@ -57,9 +57,10 @@ describe "Zstd::LibZstd adapter level bounds and error helpers" do
     assert(Zstd::LibZstd.is_error(Zstd::LimitError.new("x")), "limit is an error")
   end
 
-  it "reports dstream and cstream out_buf sizes" do
+  it "reports documented dstream and cstream out_buf sizes" do
     assert_equal(131_072, Zstd::LibZstd.dstream_out_size, "dstream out_buf size")
-    assert(Zstd::LibZstd.cstream_out_size >= 131_072, "cstream out_buf size covers a block")
+    assert_equal(131_591, Zstd::LibZstd.cstream_out_size, "cstream out_buf size")
+    assert_equal(131_075, Zstd::LibZstd::Dctx::FRAME_INPUT_HINT, "frame input hint")
     dctx = Zstd::LibZstd.create_dctx
     assert_equal(131_072, dctx.dstream_out_size, "dctx dstream out_buf size")
     assert_equal(131_072, Zstd::LibZstd::Dctx.dstream_out_size, "class dstream out_buf size")
@@ -396,7 +397,7 @@ describe "Zstd::LibZstd CCtx compress_stream2" do
     cctx.free
   end
 
-  it "rejects Continue and Flush while End is pending without moving cursors" do
+  it "rejects Continue while End is pending without moving cursors" do
     input = random_bytes(300_000, 47_u64)
     cctx = Zstd::LibZstd.create_cctx
     collected = IO::Memory.new
@@ -420,14 +421,6 @@ describe "Zstd::LibZstd CCtx compress_stream2" do
     assert(Zstd::LibZstd.is_error(cctx.last_error),
       "rejected Continue is recorded as an error")
 
-    assert_raises(Zstd::Error) do
-      cctx.compress_stream2(out_buf, inn, Zstd::LibZstd::EndDirective::Flush)
-    end
-    assert_equal(in_pos, inn.pos, "Flush rejection leaves input cursor")
-    assert_equal(16, out_buf.pos, "Flush rejection leaves output cursor")
-    assert(Zstd::LibZstd.is_error(cctx.last_error),
-      "rejected Flush is recorded as an error")
-
     ample_data = Bytes.new(1_000_000)
     ample_buf = Zstd::LibZstd::OutBuffer.new(ample_data)
     steps = 0
@@ -441,7 +434,97 @@ describe "Zstd::LibZstd CCtx compress_stream2" do
     end
     assert_equal(0, inn.remaining_size, "pending End consumed the input tail")
     assert_equal(input, Zstd.decompress(collected.to_slice.dup),
-      "frame still decodes after rejected transitions")
+      "frame still decodes after rejected Continue")
+    cctx.free
+  end
+
+  it "allows Flush to drain a pending End without consuming input" do
+    input = random_bytes(300_000, 49_u64)
+    cctx = Zstd::LibZstd.create_cctx
+    collected = IO::Memory.new
+    inn = Zstd::LibZstd::InBuffer.new(input)
+    out_data = Bytes.new(1024)
+    out_buf = Zstd::LibZstd::OutBuffer.new(out_data)
+    steps = 0
+    while inn.remaining_size > 0
+      out_buf.reset
+      remaining = cctx.compress_stream2(out_buf, inn,
+        Zstd::LibZstd::EndDirective::End)
+      collected.write(out_data[0, out_buf.pos]) if out_buf.pos > 0
+      steps += 1
+      flunk("End input absorption loop did not terminate") if steps > 10_000
+      _ = remaining
+    end
+    assert(inn.pos == input.size, "End absorbed all input before Flush drain")
+
+    flush_input = Zstd::LibZstd::InBuffer.new(Bytes.empty)
+    out_buf.reset
+    flush_remaining = cctx.compress_stream2(out_buf, flush_input,
+      Zstd::LibZstd::EndDirective::Flush)
+    collected.write(out_data[0, out_buf.pos]) if out_buf.pos > 0
+    assert(flush_remaining > 0,
+      "Flush while End is pending reports nonzero (completion needs End)")
+    assert_equal(0, flush_input.pos, "Flush consumes no input bytes")
+    assert_equal(0, flush_input.remaining_size, "empty Flush input unchanged")
+
+    steps = 0
+    loop do
+      out_buf.reset
+      remaining = cctx.compress_stream2(out_buf, inn,
+        Zstd::LibZstd::EndDirective::End)
+      collected.write(out_data[0, out_buf.pos]) if out_buf.pos > 0
+      steps += 1
+      break if remaining == 0
+      flunk("pending End loop did not terminate") if steps > 10_000
+    end
+    wire = collected.to_slice.dup
+    assert_equal(0, inn.remaining_size, "final End consumed all input")
+    assert_equal(input, Zstd.decompress(wire),
+      "End+Flush drained frame decodes to the input")
+
+    reference = Zstd::LibZstd.create_cctx
+    ref_data = Bytes.new(1_000_000)
+    ref_out = Zstd::LibZstd::OutBuffer.new(ref_data)
+    ref_in = Zstd::LibZstd::InBuffer.new(input)
+    assert_equal(0, reference.compress_stream2(ref_out, ref_in,
+      Zstd::LibZstd::EndDirective::End), "reference End completes")
+    assert_equal(ref_data[0, ref_out.pos], wire,
+      "Flush-drained frame is byte-identical to an unconstrained End loop")
+    reference.free
+    cctx.free
+  end
+
+  it "auto-resets after a completed End and starts a new frame without explicit reset" do
+    first = bytes_of("first auto reset frame " * 20)
+    second = bytes_of("second auto reset frame " * 30)
+    cctx = Zstd::LibZstd.create_cctx
+    wire_io = IO::Memory.new
+    [first, second].each do |payload|
+      inn = Zstd::LibZstd::InBuffer.new(payload)
+      out_data = Bytes.new(4096)
+      out_buf = Zstd::LibZstd::OutBuffer.new(out_data)
+      remaining = cctx.compress_stream2(out_buf, inn,
+        Zstd::LibZstd::EndDirective::End)
+      assert_equal(0, remaining, "End completes each frame")
+      wire_io.write(out_data[0, out_buf.pos]) if out_buf.pos > 0
+    end
+    wire = wire_io.to_slice.dup
+    assert_equal(first + second, Zstd.decompress(wire),
+      "two auto-reset frames decode as concatenated frames")
+
+    fresh_wire = IO::Memory.new
+    [first, second].each do |payload|
+      fresh = Zstd::LibZstd.create_cctx
+      out_data = Bytes.new(4096)
+      out_buf = Zstd::LibZstd::OutBuffer.new(out_data)
+      remaining = fresh.compress_stream2(out_buf,
+        Zstd::LibZstd::InBuffer.new(payload), Zstd::LibZstd::EndDirective::End)
+      assert_equal(0, remaining, "fresh context End completes")
+      fresh_wire.write(out_data[0, out_buf.pos]) if out_buf.pos > 0
+      fresh.free
+    end
+    assert_equal(fresh_wire.to_slice.dup, wire,
+      "auto-reset output matches fresh contexts byte-for-byte")
     cctx.free
   end
 
@@ -746,6 +829,118 @@ describe "Zstd::LibZstd Dctx decompress_stream" do
       assert_equal(data, out_data[0, out_buf.pos], "decoded independently")
       dctx.reset
     end
+    dctx.free
+  end
+
+  it "stops at each concatenated frame end leaving the next frame unconsumed" do
+    first_data = bytes_of("first dctx concatenated frame " * 5)
+    second_data = bytes_of("second dctx concatenated frame " * 7)
+    first = Zstd.compress(first_data, checksum: false)
+    second = Zstd.compress(second_data, checksum: false)
+    stream = first + second
+    dctx = Zstd::LibZstd.create_dctx
+    inn = Zstd::LibZstd::InBuffer.new(stream)
+    out_data = Bytes.new(8192)
+    out_buf = Zstd::LibZstd::OutBuffer.new(out_data)
+    first_result = dctx.decompress_stream(out_buf, inn)
+    assert(first_result.frame_complete?, "first frame completes")
+    assert_equal(first.size, inn.pos, "first call consumes exactly the first frame")
+    assert_equal(0, first_result.suggested_input_size,
+      "terminal frame-complete hint is zero like C")
+    assert_equal(second.size, first_result.remaining_input(inn),
+      "second frame bytes remain unconsumed")
+    assert_equal(first_data, out_data[0, out_buf.pos].dup, "first frame output")
+    out_buf.reset
+    second_result = dctx.decompress_stream(out_buf, inn)
+    assert(second_result.frame_complete?, "second frame completes")
+    assert_equal(stream.size, inn.pos, "second call consumes the second frame")
+    assert_equal(second_data, out_data[0, out_buf.pos].dup, "second frame output")
+    dctx.free
+  end
+
+  it "returns FrameComplete after draining a no-checksum frame through a 1-byte window" do
+    data = bytes_of("no checksum dctx latch payload " * 12)
+    compressed = Zstd.compress(data, checksum: false)
+    dctx = Zstd::LibZstd.create_dctx
+    inn = Zstd::LibZstd::InBuffer.new(compressed)
+    out_data = Bytes.new(1)
+    out_buf = Zstd::LibZstd::OutBuffer.new(out_data)
+    collected = IO::Memory.new
+    steps = 0
+    result = dctx.decompress_stream(out_buf, inn)
+    collected.write(out_data[0, out_buf.pos]) if out_buf.pos > 0
+    until result.frame_complete?
+      steps += 1
+      flunk("one-byte FrameComplete drain did not terminate") if steps > 10_000
+      out_buf.reset
+      result = dctx.decompress_stream(out_buf,
+        Zstd::LibZstd::InBuffer.new(Bytes.empty))
+      collected.write(out_data[0, out_buf.pos]) if out_buf.pos > 0
+    end
+    assert(result.frame_complete?, "no-checksum frame reports FrameComplete")
+    assert_equal(0, result.suggested_input_size, "complete hint is zero")
+    assert_equal(data, collected.to_slice.dup, "drained output matches input")
+    dctx.free
+  end
+
+  it "exposes the unified StreamingResult vocabulary on Dctx::Result" do
+    data = bytes_of("dctx result vocabulary payload " * 20)
+    compressed = Zstd.compress(data)
+    dctx = Zstd::LibZstd.create_dctx
+
+    # Hint (partial frame): needs_input? true only for Hint.
+    hint_buf = Zstd::LibZstd::OutBuffer.new(Bytes.new(256))
+    hint = dctx.decompress_stream(hint_buf,
+      Zstd::LibZstd::InBuffer.new(compressed[0, 2]))
+    assert_equal(Zstd::LibZstd::Dctx::Status::Hint, hint.status, "partial input is Hint")
+    unified_hint : Zstd::StreamingResult = hint
+    assert(unified_hint.needs_input?, "Hint needs_input?")
+    assert(unified_hint.need_more_input?, "Hint need_more_input?")
+    assert(unified_hint.needs_more_input?, "Hint needs_more_input? alias")
+    refute(unified_hint.output_full?, "Hint not output_full")
+    refute(unified_hint.flush_complete?, "Dctx never flush_complete")
+    refute(unified_hint.closed?, "Dctx never closed")
+    refute(unified_hint.frame_complete?, "Hint not frame complete")
+    refute(unified_hint.open_ended?, "Hint not open ended")
+    refute(unified_hint.terminal?, "Hint not terminal")
+    assert(unified_hint.operation_complete?, "Hint operation complete")
+    assert(unified_hint.drained?, "Hint drained")
+    assert_equal(2, unified_hint.bytes_consumed, "Hint bytes_consumed")
+    assert_equal(0, unified_hint.bytes_produced, "Hint bytes_produced")
+
+    dctx.reset
+    # OutputFull: needs_input? false (drain output first).
+    full_buf = Zstd::LibZstd::OutBuffer.new(Bytes.new(8))
+    full = dctx.decompress_stream(full_buf, Zstd::LibZstd::InBuffer.new(compressed))
+    assert_equal(Zstd::LibZstd::Dctx::Status::OutputFull, full.status,
+      "tiny output window backpressures")
+    unified_full : Zstd::StreamingResult = full
+    refute(unified_full.needs_input?, "OutputFull is not needs_input?")
+    refute(unified_full.need_more_input?, "OutputFull is not need_more_input?")
+    refute(unified_full.needs_more_input?, "OutputFull is not needs_more_input?")
+    assert(unified_full.output_full?, "OutputFull output_full?")
+    assert(unified_full.need_more_output?, "OutputFull need_more_output?")
+    assert(unified_full.needs_more_output?, "OutputFull needs_more_output?")
+    refute(unified_full.flush_complete?, "OutputFull not flush_complete")
+    refute(unified_full.closed?, "OutputFull not closed")
+    refute(unified_full.operation_complete?, "OutputFull not complete")
+    refute(unified_full.drained?, "OutputFull not drained")
+
+    dctx.reset
+    # FrameComplete: terminal, operation complete, not needs_input.
+    complete_buf = Zstd::LibZstd::OutBuffer.new(Bytes.new(8192))
+    complete = dctx.decompress_stream(complete_buf,
+      Zstd::LibZstd::InBuffer.new(compressed))
+    assert(complete.frame_complete?, "complete frame reported")
+    unified_complete : Zstd::StreamingResult = complete
+    assert(unified_complete.frame_complete?, "FrameComplete frame_complete?")
+    assert(unified_complete.terminal?, "FrameComplete terminal")
+    assert(unified_complete.operation_complete?, "FrameComplete complete")
+    assert(unified_complete.drained?, "FrameComplete drained")
+    refute(unified_complete.needs_input?, "FrameComplete not needs_input")
+    refute(unified_complete.flush_complete?, "FrameComplete not flush_complete")
+    refute(unified_complete.closed?, "FrameComplete not closed")
+    assert_equal(data.size, unified_complete.bytes_produced, "bytes_produced")
     dctx.free
   end
 

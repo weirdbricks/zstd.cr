@@ -425,3 +425,49 @@ describe "Zstd::Huffman full-range frame literals" do
     assert_equal data, zstd_cli_decompress(compressed) if zstd_cli
   end
 end
+
+describe "Zstd::Huffman dictionary and weight bounds" do
+  it "accepts 12-bit trees only when max_bits allows dictionary trees" do
+    # Direct tree weights 12,11,10,9,8,7,6,5,4,3,2,1 (last implied 1).
+    tree = Bytes[0x8B_u8, 0xCB_u8, 0xA9_u8, 0x87_u8, 0x65_u8, 0x43_u8, 0x21_u8]
+    ex = assert_raises(Zstd::CorruptionError) do
+      Zstd::Huffman.read_table(tree, 0)
+    end
+    assert_includes ex.message.to_s, "invalid Huffman weight"
+    table, consumed = Zstd::Huffman.read_table(tree, 0, Zstd::Huffman::MAX_DICTIONARY_BITS)
+    assert_equal tree.size, consumed, "12-bit direct tree fully consumed"
+    assert_equal 12, table.max_bits, "dictionary table log 12"
+    assert_equal 4096, table.entries.size, "4096 decode entries"
+    assert_equal 12, Zstd::Huffman.build_table([12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1],
+      Zstd::Huffman::MAX_DICTIONARY_BITS).max_bits, "build_table max_bits 12"
+  end
+
+  it "bounds weight-FSE symbols to max_bits instead of 255" do
+    # FSE weight distribution naming symbol 12 (a dictionary-only weight).
+    counts = Array(Int32).new(13, 0)
+    counts[0] = 14
+    counts[1] = 16
+    counts[12] = 2
+    fse_desc = Zstd::FSE.write_table_description(counts, 5)
+    assert_raises(Zstd::CorruptionError) do
+      Zstd::FSE.read_table_description(fse_desc, 11, 6)
+    end
+    parsed, _ = Zstd::FSE.read_table_description(fse_desc, 12, 6)
+    assert_equal 12, parsed.max_symbol, "symbol 12 accepted at dictionary bound"
+    wrapper = IO::Memory.new
+    wrapper.write_byte((fse_desc.size + 1).to_u8)
+    wrapper.write(fse_desc)
+    wrapper.write_byte(0x01_u8)
+    tree = wrapper.to_slice.dup
+    frame_error = assert_raises(Zstd::CorruptionError) do
+      Zstd::Huffman.read_table(tree, 0)
+    end
+    assert_includes frame_error.message.to_s, "FSE table description",
+      "frame weight table rejects symbol 12 before weight decoding"
+    dict_error = assert_raises(Zstd::CorruptionError) do
+      Zstd::Huffman.read_table(tree, 0, Zstd::Huffman::MAX_DICTIONARY_BITS)
+    end
+    assert_includes dict_error.message.to_s, "Huffman weights",
+      "dictionary bound reaches weight decoding instead of rejecting symbols"
+  end
+end

@@ -52,21 +52,23 @@ module ZstdThroughput
     (now - started).total_milliseconds
   end
 
-  def self.run_cli(args : Array(String), input : Bytes) : Bytes
+  def self.run_cli(exe : String, args : Array(String), input : Bytes) : Bytes
     output = IO::Memory.new
     error = IO::Memory.new
-    status = Process.run("zstd", args, input: IO::Memory.new(input),
+    status = Process.run(exe, args, input: IO::Memory.new(input),
       output: output, error: error)
     raise "zstd #{args.join(" ")} failed (#{status.exit_code})" unless status.success?
     output.to_slice.dup
   end
 
-  # Best wall time of `reps` full end-to-end CLI invocations.
-  def self.stock_ms(args : Array(String), input : Bytes, reps : Int32) : Tuple(Bytes, Float64)
+  # Best wall time of `reps` full end-to-end CLI invocations after one
+  # discarded warmup call.
+  def self.stock_ms(exe : String, args : Array(String), input : Bytes,
+                    reps : Int32) : Tuple(Bytes, Float64)
+    result = run_cli(exe, args, input)
     best = Float64::INFINITY
-    result = Bytes.empty
     reps.times do
-      t = elapsed_ms { result = run_cli(args, input) }
+      t = elapsed_ms { result = run_cli(exe, args, input) }
       best = t if t < best
     end
     {result, best}
@@ -74,13 +76,13 @@ module ZstdThroughput
 
   def self.ours_ms(data : Bytes, level : Int32, reps : Int32,
                    workers : Int32 = 1) : Tuple(Bytes, Float64, Bytes, Float64)
-    compressed = Bytes.empty
+    compressed = Zstd.compress(data, level: level, checksum: true, workers: workers)
     best_c = Float64::INFINITY
     reps.times do
       t = elapsed_ms { compressed = Zstd.compress(data, level: level, checksum: true, workers: workers) }
       best_c = t if t < best_c
     end
-    decoded = Bytes.empty
+    decoded = Zstd.decompress(compressed)
     best_d = Float64::INFINITY
     reps.times do
       t = elapsed_ms { decoded = Zstd.decompress(compressed) }
@@ -120,18 +122,29 @@ module ZstdThroughput
 
   def self.run(args : Array(String)) : Bool
     level, size, workers = parse_args(args)
-    reps = 3
+    reps = 5
     level_flag = ZstdCliLevel.flag(level)
-    STDOUT.puts "stock: #{`zstd --version`.strip}"
+    mt_flag = "-T#{workers}"
+    exe = Process.find_executable("zstd")
+    if exe
+      version = IO::Memory.new
+      version_err = IO::Memory.new
+      Process.run(exe, ["--version"], output: version, error: version_err)
+      STDOUT.puts "stock: #{version.to_s.strip}"
+    else
+      STDOUT.puts "stock: zstd CLI not found; showing zstd.cr only"
+    end
     STDOUT.puts "level #{level}, #{size} bytes; ours-mt uses #{workers} worker(s); " \
-                "stock-c/stock-d use -T1 and stock-c-MT uses the CLI default worker count; " \
-                "best of #{reps} reps, no overhead subtraction"
+                "stock-c/stock-d use -T1 and stock-mt-c uses #{mt_flag}; both compress sides " \
+                "run with checksum enabled (stock passes --check); best of #{reps} reps " \
+                "after one warmup call, no overhead subtraction"
     STDOUT.puts "ours columns: in-process zstd.cr calls; stock columns: end-to-end " \
                 "zstd CLI (process startup + stdin/stdout transport)"
-    STDOUT.puts "%12s %9s %9s %8s %10s %10s %10s %10s %10s %10s %s" % [
-      "pattern", "ours-size", "stock-size", "ratio",
-      "ours-c MB/s", "ours-mt-c", "stock-c MB/s", "stock-c-MT",
-      "ours-d MB/s", "stock-d MB/s", "status",
+    STDOUT.puts "%12s %9s %9s %8s %9s %8s %9s %8s %10s %10s %10s %10s %10s %10s %s" % [
+      "pattern", "ours-size", "stock-size", "ratio", "ours-mt", "mt-ratio",
+      "stock-mt", "stock-mt-ratio", "ours-c MB/s", "ours-mt-c",
+      "stock-c MB/s", "stock-mt-c(#{mt_flag})", "ours-d MB/s",
+      "stock-d MB/s", "status",
     ]
 
     all_ok = true
@@ -139,17 +152,34 @@ module ZstdThroughput
       data = generate(name, size)
       compressed, ours_c_ms, decoded, ours_d_ms = ours_ms(data, level, reps, 1)
       ours_ok = decoded == data
-      _mt_compressed, ours_mt_c_ms, mt_decoded, _ = ours_ms(data, level, reps, workers)
+      mt_compressed, ours_mt_c_ms, mt_decoded, _ = ours_ms(data, level, reps, workers)
       mt_ok = mt_decoded == data
-      stock_compressed, stock_c_ms = stock_ms([level_flag, "-T1", "-q", "-c"], data, reps)
-      stock_mt_compressed, stock_mt_c_ms = stock_ms([level_flag, "-q", "-c"], data, reps)
-      stock_decoded, stock_d_ms = stock_ms(["-d", "-T1", "-q", "-c"], stock_compressed, reps)
-      stock_mt_decoded, _ = stock_ms(["-d", "-q", "-c"], stock_mt_compressed, reps)
-      stock_ok = stock_decoded == data && stock_mt_decoded == data
+      stock_size = 0
+      stock_mt_size = 0
+      stock_c_ms = 0.0
+      stock_mt_c_ms = 0.0
+      stock_d_ms = 0.0
+      stock_ok = true
+      if exe
+        stock_compressed, stock_c_ms =
+          stock_ms(exe, [level_flag, "-T1", "-q", "-c", "--check"], data, reps)
+        stock_mt_compressed, stock_mt_c_ms =
+          stock_ms(exe, [level_flag, mt_flag, "-q", "-c", "--check"], data, reps)
+        stock_decoded, stock_d_ms =
+          stock_ms(exe, ["-d", "-T1", "-q", "-c"], stock_compressed, reps)
+        stock_mt_decoded, _ =
+          stock_ms(exe, ["-d", mt_flag, "-q", "-c"], stock_mt_compressed, reps)
+        stock_size = stock_compressed.size
+        stock_mt_size = stock_mt_compressed.size
+        stock_ok = stock_decoded == data && stock_mt_decoded == data
+      end
       all_ok = false unless ours_ok && mt_ok && stock_ok
       ratio = compressed.size.to_f / data.size.to_f
-      STDOUT.puts "%12s %9d %9d %8.4fx %10.1f %10.1f %10.1f %10.1f %10.1f %10.1f %s" % [
-        name, compressed.size, stock_compressed.size, ratio,
+      mt_ratio = mt_compressed.size.to_f / data.size.to_f
+      stock_mt_ratio = stock_mt_size.to_f / data.size.to_f
+      STDOUT.puts "%12s %9d %9d %8.4fx %9d %8.4fx %9d %8.4fx %10.1f %10.1f %10.1f %10.1f %10.1f %10.1f %s" % [
+        name, compressed.size, stock_size, ratio, mt_compressed.size, mt_ratio,
+        stock_mt_size, stock_mt_ratio,
         mbps(size, ours_c_ms), mbps(size, ours_mt_c_ms),
         mbps(size, stock_c_ms), mbps(size, stock_mt_c_ms),
         mbps(size, ours_d_ms), mbps(size, stock_d_ms),

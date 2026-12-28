@@ -82,6 +82,17 @@ module ZstdStreamingBench
     (now - started).total_milliseconds
   end
 
+  # Best time of `reps` runs after one discarded warmup call.
+  def self.best_ms(reps : Int32, & : -> Bytes) : {Bytes, Float64}
+    result = yield
+    best = Float64::INFINITY
+    reps.times do
+      ms = elapsed_ms { result = yield }
+      best = ms if ms < best
+    end
+    {result, best}
+  end
+
   def self.mbps(bytes : Int, ms : Float64) : Float64
     return 0.0 if ms <= 0
     (bytes.to_f / 1_048_576.0) / (ms / 1000.0)
@@ -162,7 +173,7 @@ module ZstdStreamingBench
     chunk = DEFAULT_CHUNK
     windows_raw = DEFAULT_WINDOWS
     patterns_raw = PATTERNS.join(",")
-    reps = 3
+    reps = 5
     flush_interval = 4096
     flush_input : Int32? = nil
     memory_input : Int32? = nil
@@ -243,7 +254,7 @@ module ZstdStreamingBench
       "  --windows LIST        Comma-separated window sizes; `default` uses the",
       "                        encoder default 8 MiB (default #{DEFAULT_WINDOWS})",
       "  --patterns LIST       Comma-separated fixtures from #{PATTERNS.join(", ")}",
-      "  --reps N              Timed repetitions; best time is reported (default 3)",
+      "  --reps N              Timed repetitions after one warmup; best time is reported (default 5)",
       "  --flush-interval N    Small-flush interval for the flush section (default 4KiB)",
       "  --flush-input BYTES   Input size for the flush section (default min(size, 1MiB))",
       "  --memory-input BYTES  Input size for the memory section (default size)",
@@ -434,7 +445,7 @@ module ZstdStreamingBench
   def self.throughput_section(config : Config) : Bool
     STDOUT.puts "Streaming throughput: level #{config.level}, " \
                 "#{human_size(config.size)} input, #{human_size(config.chunk)} chunk, " \
-                "best of #{config.reps} reps (checksum enabled)"
+                "best of #{config.reps} reps after one warmup (checksum enabled)"
     STDOUT.puts "%12s %16s %6s %10s %10s %8s %11s %11s %s" % [
       "pattern", "window", "span", "input", "compressed", "ratio",
       "enc MB/s", "dec MB/s", "status",
@@ -443,17 +454,11 @@ module ZstdStreamingBench
     config.patterns.each do |pattern|
       data = generate(pattern, config.size)
       config.windows.each do |window|
-        compressed = Bytes.empty
-        best_c = Float64::INFINITY
-        config.reps.times do
-          ms = elapsed_ms { compressed = encode_stream(data, config.level, true, window, config.chunk) }
-          best_c = ms if ms < best_c
+        compressed, best_c = best_ms(config.reps) do
+          encode_stream(data, config.level, true, window, config.chunk)
         end
-        decoded = Bytes.empty
-        best_d = Float64::INFINITY
-        config.reps.times do
-          ms = elapsed_ms { decoded = decode_stream(compressed, config.chunk, true) }
-          best_d = ms if ms < best_d
+        decoded, best_d = best_ms(config.reps) do
+          decode_stream(compressed, config.chunk, true)
         end
         ok = decoded == data
         all_ok = false unless ok
@@ -471,7 +476,7 @@ module ZstdStreamingBench
 
   def self.flush_section(config : Config) : Bool
     STDOUT.puts "Flush patterns: level #{config.level}, #{human_size(config.flush_input)} input, " \
-                "#{human_size(config.chunk)} chunk, default 8 MiB window, best of #{config.reps} reps"
+                "#{human_size(config.chunk)} chunk, default 8 MiB window, best of #{config.reps} reps after one warmup"
     STDOUT.puts "%12s %12s %10s %16s %10s %10s %8s %11s %11s %s" % [
       "pattern", "mode", "interval", "window", "input", "compressed",
       "ratio", "enc MB/s", "dec MB/s", "status",
@@ -486,19 +491,11 @@ module ZstdStreamingBench
     config.patterns.each do |pattern|
       data = generate(pattern, config.flush_input)
       scenarios.each do |mode, interval|
-        compressed = Bytes.empty
-        best_c = Float64::INFINITY
-        config.reps.times do
-          ms = elapsed_ms do
-            compressed = encode_stream(data, config.level, true, nil, config.chunk, interval)
-          end
-          best_c = ms if ms < best_c
+        compressed, best_c = best_ms(config.reps) do
+          encode_stream(data, config.level, true, nil, config.chunk, interval)
         end
-        decoded = Bytes.empty
-        best_d = Float64::INFINITY
-        config.reps.times do
-          ms = elapsed_ms { decoded = decode_stream(compressed, config.chunk, true) }
-          best_d = ms if ms < best_d
+        decoded, best_d = best_ms(config.reps) do
+          decode_stream(compressed, config.chunk, true)
         end
         ok = decoded == data
         all_ok = false unless ok
@@ -515,7 +512,7 @@ module ZstdStreamingBench
 
   def self.checksum_section(config : Config) : Bool
     STDOUT.puts "Checksum decode: level #{config.level}, #{human_size(config.size)} input, " \
-                "default 8 MiB window, #{human_size(config.chunk)} chunk, best of #{config.reps} reps"
+                "default 8 MiB window, #{human_size(config.chunk)} chunk, best of #{config.reps} reps after one warmup"
     STDOUT.puts "%12s %10s %10s %8s %11s %11s %13s %9s %s" % [
       "pattern", "input", "compressed", "ratio", "enc MB/s",
       "dec check", "dec no-check", "speedup", "status",
@@ -523,23 +520,14 @@ module ZstdStreamingBench
     all_ok = true
     config.patterns.each do |pattern|
       data = generate(pattern, config.size)
-      compressed = Bytes.empty
-      best_c = Float64::INFINITY
-      config.reps.times do
-        ms = elapsed_ms { compressed = encode_stream(data, config.level, true, nil, config.chunk) }
-        best_c = ms if ms < best_c
+      compressed, best_c = best_ms(config.reps) do
+        encode_stream(data, config.level, true, nil, config.chunk)
       end
-      checked = Bytes.empty
-      best_check = Float64::INFINITY
-      config.reps.times do
-        ms = elapsed_ms { checked = decode_stream(compressed, config.chunk, true) }
-        best_check = ms if ms < best_check
+      checked, best_check = best_ms(config.reps) do
+        decode_stream(compressed, config.chunk, true)
       end
-      unchecked = Bytes.empty
-      best_uncheck = Float64::INFINITY
-      config.reps.times do
-        ms = elapsed_ms { unchecked = decode_stream(compressed, config.chunk, false) }
-        best_uncheck = ms if ms < best_uncheck
+      unchecked, best_uncheck = best_ms(config.reps) do
+        decode_stream(compressed, config.chunk, false)
       end
       ok = checked == data && unchecked == data
       all_ok = false unless ok

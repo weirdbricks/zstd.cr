@@ -15,10 +15,12 @@ jobs:
       - name: Install shards and zstd CLI
         run: apk add --no-cache zstd && shards install
       - name: Run specs
-        run: crystal spec
+        env:
+          CRYSTAL_WORKERS: "4"
+        run: crystal spec --parallel 4
 
   lint:
-    name: format and ameba (Crystal 1.22.2)
+    name: format, ameba, describe names, and typecheck (Crystal 1.22.2)
     runs-on: ubuntu-latest
     container: crystallang/crystal:1.22.2-alpine
     steps:
@@ -29,3 +31,27 @@ jobs:
         run: crystal tool format src spec bench scripts benchmarks --check
       - name: Run ameba
         run: crystal lib/ameba/bin/ameba.cr
+      - name: Check duplicate describe names
+        run: crystal run scripts/check_describe.cr
+      - name: Typecheck benches, benchmarks, and scripts
+        shell: sh
+        run: |
+          set -e
+          for entry in bench/*.cr benchmarks/*.cr scripts/*.cr; do
+            [ -f "$entry" ] || continue
+            if grep -q 'require "\./vendor/' "$entry"; then
+              missing=0
+              for req in $(grep -oE 'require "\./vendor/[^"]+"' "$entry" | sed -E 's/^require "//; s/"$//'); do
+                target="$(dirname "$entry")/${req#./}.cr"
+                if [ ! -f "$target" ]; then
+                  missing=1
+                fi
+              done
+              if [ "$missing" -eq 1 ]; then
+                echo "skipping $entry (optional vendored dependency absent)"
+                continue
+              fi
+            fi
+            echo "typechecking $entry"
+            crystal build --no-codegen --warnings all --exclude-warnings lib --error-on-warnings "$entry" -o /dev/null
+          done

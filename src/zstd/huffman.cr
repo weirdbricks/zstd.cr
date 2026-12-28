@@ -1,5 +1,6 @@
 module Zstd::Huffman
-  MAX_BITS = 11
+  MAX_BITS            = 11
+  MAX_DICTIONARY_BITS = 12
 
   def self.valid_entry_bits?(nb_bits : Int32, max_bits : Int32) : Bool
     nb_bits > 0 && nb_bits <= max_bits
@@ -522,7 +523,7 @@ module Zstd::Huffman
       description = FSE.write_table_description(normalized, 6)
       table = FSE::DecodeTable.from_normalized(normalized, 6)
       begin
-        parsed, consumed = FSE.read_table_description(description, 255, 6)
+        parsed, consumed = FSE.read_table_description(description, MAX_BITS, 6)
       rescue CorruptionError
         return
       end
@@ -668,17 +669,18 @@ module Zstd::Huffman
     end
   end
 
-  def self.build_table(weights : Array(Int32)) : DecodeTable
+  def self.build_table(weights : Array(Int32), max_bits : Int32 = MAX_BITS) : DecodeTable
+    raise CorruptionError.new("invalid Huffman max bits") unless max_bits >= 1 && max_bits <= MAX_DICTIONARY_BITS
     raise CorruptionError.new("invalid Huffman weights") if weights.empty?
     raise CorruptionError.new("too many Huffman symbols") if weights.size > 256
-    weight_total, nonzero, rank_one = weight_summary(weights)
+    weight_total, nonzero, rank_one = weight_summary(weights, max_bits)
     raise CorruptionError.new("empty Huffman tree") if weight_total == 0
     if (weight_total & (weight_total - 1)) != 0
-      return build_table(complete_weights(weights))
+      return build_table(complete_weights(weights, max_bits), max_bits)
     end
     raise CorruptionError.new("invalid Huffman tree") if nonzero < 2
     table_log = highbit(weight_total)
-    raise CorruptionError.new("Huffman tree too deep") if table_log > MAX_BITS
+    raise CorruptionError.new("Huffman tree too deep") if table_log > max_bits
     if rank_one < 2 || (rank_one & 1) != 0
       raise CorruptionError.new("invalid Huffman weight distribution")
     end
@@ -686,24 +688,27 @@ module Zstd::Huffman
     DecodeTable.new(table_log, entries)
   end
 
-  def self.read_table(data : Bytes, offset : Int32 = 0) : {DecodeTable, Int32}
+  def self.read_table(data : Bytes, offset : Int32 = 0,
+                      max_bits : Int32 = MAX_BITS) : {DecodeTable, Int32}
+    raise CorruptionError.new("invalid Huffman max bits") unless max_bits >= 1 && max_bits <= MAX_DICTIONARY_BITS
     if offset < 0 || offset >= data.size
       raise CorruptionError.new("truncated Huffman table description")
     end
     header = data[offset].to_i32
     if header >= 128
-      parse_direct_table(data, offset, header)
+      parse_direct_table(data, offset, header, max_bits)
     else
-      parse_fse_table(data, offset, header)
+      parse_fse_table(data, offset, header, max_bits)
     end
   end
 
-  private def self.weight_summary(weights : Array(Int32)) : {Int32, Int32, Int32}
+  private def self.weight_summary(weights : Array(Int32),
+                                  max_bits : Int32 = MAX_BITS) : {Int32, Int32, Int32}
     weight_total = 0
     nonzero = 0
     rank_one = 0
     weights.each do |weight|
-      raise CorruptionError.new("invalid Huffman weight") if weight < 0 || weight > MAX_BITS
+      raise CorruptionError.new("invalid Huffman weight") if weight < 0 || weight > max_bits
       next if weight == 0
       nonzero += 1
       rank_one += 1 if weight == 1
@@ -746,7 +751,7 @@ module Zstd::Huffman
   end
 
   private def self.parse_direct_table(data : Bytes, offset : Int32,
-                                      header : Int32) : {DecodeTable, Int32}
+                                      header : Int32, max_bits : Int32) : {DecodeTable, Int32}
     nweights = header - 127
     nbytes = (nweights + 1) // 2
     if offset + 1 + nbytes > data.size
@@ -757,45 +762,49 @@ module Zstd::Huffman
       i.even? ? (byte >> 4).to_i32 : (byte & 0x0f_u8).to_i32
     end
     listed.each do |weight|
-      raise CorruptionError.new("invalid Huffman weight") if weight > MAX_BITS
+      raise CorruptionError.new("invalid Huffman weight") if weight > max_bits
     end
-    {build_table(complete_weights(listed)), 1 + nbytes}
+    {build_table(complete_weights(listed, max_bits), max_bits), 1 + nbytes}
   end
 
   private def self.parse_fse_table(data : Bytes, offset : Int32,
-                                   header : Int32) : {DecodeTable, Int32}
+                                   header : Int32, max_bits : Int32) : {DecodeTable, Int32}
     comp_size = header
     if comp_size == 0 || offset + 1 + comp_size > data.size
       raise CorruptionError.new("truncated Huffman table description")
     end
     fse_data = data[offset + 1, comp_size]
-    fse_table, hdr_bytes = FSE.read_table_description(fse_data, 255, 6)
+    # The weight FSE symbols are the weights themselves, so the tight
+    # bound is maxTableLog (11 in frames, 12 in dictionaries), not the
+    # full 8-bit symbol range.
+    fse_table, hdr_bytes = FSE.read_table_description(fse_data, max_bits, 6)
     if hdr_bytes >= comp_size
       raise CorruptionError.new("truncated Huffman weight bitstream")
     end
     bitstream = fse_data[hdr_bytes, comp_size - hdr_bytes]
     listed = decode_weights(fse_table, bitstream)
-    {build_table(complete_weights(listed)), 1 + comp_size}
+    {build_table(complete_weights(listed, max_bits), max_bits), 1 + comp_size}
   end
 
-  private def self.complete_weights(listed : Array(Int32)) : Array(Int32)
+  private def self.complete_weights(listed : Array(Int32),
+                                    max_bits : Int32 = MAX_BITS) : Array(Int32)
     raise CorruptionError.new("empty Huffman weight list") if listed.empty?
     weight_total = 0
     listed.each do |weight|
-      raise CorruptionError.new("invalid Huffman weight") if weight < 0 || weight > MAX_BITS
+      raise CorruptionError.new("invalid Huffman weight") if weight < 0 || weight > max_bits
       next if weight == 0
       weight_total += (1 << weight) >> 1
     end
     raise CorruptionError.new("empty Huffman tree") if weight_total == 0
     table_log = highbit(weight_total) + 1
-    raise CorruptionError.new("Huffman tree too deep") if table_log > MAX_BITS
+    raise CorruptionError.new("Huffman tree too deep") if table_log > max_bits
     total = 1 << table_log
     rest = total - weight_total
     unless rest > 0 && (rest & (rest - 1)) == 0
       raise CorruptionError.new("invalid Huffman last weight")
     end
     last_weight = highbit(rest) + 1
-    raise CorruptionError.new("invalid Huffman last weight") if last_weight > MAX_BITS
+    raise CorruptionError.new("invalid Huffman last weight") if last_weight > max_bits
     result = listed.dup
     result << last_weight
     raise CorruptionError.new("too many Huffman symbols") if result.size > 256

@@ -65,9 +65,9 @@ module Zstd
       pos += fcs_size
 
       if single_segment
-        fcs = frame_content_size
-        raise CorruptionError.new("single-segment frame without content size") unless fcs
-        window_size = fcs
+        # `content_size_field_size` returns at least 1 for single-segment
+        # frames, so `read_content_size` always produced a value above.
+        window_size = frame_content_size.as(UInt64)
       end
 
       FrameHeader.new(window_size, dictionary_id, frame_content_size,

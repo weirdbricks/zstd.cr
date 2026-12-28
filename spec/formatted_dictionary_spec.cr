@@ -4,6 +4,22 @@ require "./spec_helper"
 # ID, Huffman/FSE entropy tables, repeat offsets, and content.
 # Decoders seed per-frame state from the parsed dictionary; encoders
 # use the content as history and emit the dictionary ID.
+class FormattedDictionaryTrainCache
+  @@mutex = Mutex.new
+  @@dict = nil.as(Bytes?)
+
+  def self.fetch(& : -> Bytes) : Bytes
+    @@mutex.synchronize do
+      if existing = @@dict
+        return existing
+      end
+      trained = yield
+      @@dict = trained
+      trained
+    end
+  end
+end
+
 module FormattedDictionarySpecHelpers
   # Deterministic sample set for `zstd --train` (CLI) inputs.
   def fd_samples : Array(Bytes)
@@ -20,29 +36,33 @@ module FormattedDictionarySpecHelpers
     end
   end
 
+  # Trains the CLI dictionary once per process and shares it across the
+  # CLI train/decode specs (which run in parallel).
   def fd_train_dict : Bytes
     exe = zstd_cli || raise "zstd CLI is not installed"
-    dir = Dir.tempdir + "/zstd_fd_spec_#{Random.new.rand(1_000_000_000)}"
-    Dir.mkdir(dir)
-    begin
-      paths = [] of String
-      fd_samples.each_with_index do |sample, i|
-        path = "#{dir}/s#{i}.txt"
-        File.write(path, String.new(sample))
-        paths << path
-      end
-      dict_path = "#{dir}/dict.bin"
-      error = IO::Memory.new
-      status = Process.run(exe, ["--train"] + paths +
-                                ["-o", dict_path, "-q", "--maxdict=4096"], error: error)
-      raise "zstd --train failed (#{status.exit_code}): #{error}" unless status.success?
-      File.read(dict_path).to_slice.dup
-    ensure
+    FormattedDictionaryTrainCache.fetch do
+      dir = Dir.tempdir + "/zstd_fd_spec_#{Random.new.rand(1_000_000_000)}"
+      Dir.mkdir(dir)
       begin
-        Dir.children(dir).each { |child| File.delete("#{dir}/#{child}") }
-        Dir.delete(dir)
-      rescue
-        nil
+        paths = [] of String
+        fd_samples.each_with_index do |sample, i|
+          path = "#{dir}/s#{i}.txt"
+          File.write(path, String.new(sample))
+          paths << path
+        end
+        dict_path = "#{dir}/dict.bin"
+        error = IO::Memory.new
+        status = Process.run(exe, ["--train"] + paths +
+                                  ["-o", dict_path, "-q", "--maxdict=4096"], error: error)
+        raise "zstd --train failed (#{status.exit_code}): #{error}" unless status.success?
+        File.read(dict_path).to_slice.dup
+      ensure
+        begin
+          Dir.children(dir).each { |child| File.delete("#{dir}/#{child}") }
+          Dir.delete(dir)
+        rescue
+          nil
+        end
       end
     end
   end
@@ -551,8 +571,34 @@ describe "zstd formatted dictionary parsing" do
     assert_equal(5, parsed.of_table.try(&.accuracy_log), "of accuracy log")
     assert_equal(6, parsed.ml_table.try(&.accuracy_log), "ml accuracy log")
     assert(Zstd::Dictionary.formatted?(dict), "magic sniff true")
-    assert_equal(content, Zstd::Dictionary.content_bytes(dict),
-      "content_bytes extracts content")
+  end
+
+  it "accepts formatted dictionaries with 12-bit Huffman trees" do
+    # Direct tree description: listed weights 12,11,10,9,8,7,6,5,4,3,2,1
+    # (the last weight is implied as 1), producing table_log 12 with a
+    # 12-bit code length -- valid in dictionaries, rejected in frames.
+    tree = Bytes[0x8B_u8, 0xCB_u8, 0xA9_u8, 0x87_u8, 0x65_u8, 0x43_u8, 0x21_u8]
+    content = "dictionary content payload".to_slice.dup
+    io = IO::Memory.new
+    Zstd.write_u32_le(io, Zstd::Dictionary::MAGIC)
+    Zstd.write_u32_le(io, 0x1234_u32)
+    io.write(tree)
+    io.write(Zstd::FSE.write_table_description(
+      Zstd::FSE::DecodeTable.predefined_offset.normalized_counts || abort("no of counts"), 5))
+    io.write(Zstd::FSE.write_table_description(
+      Zstd::FSE::DecodeTable.predefined_match_length.normalized_counts || abort("no ml counts"), 6))
+    io.write(Zstd::FSE.write_table_description(
+      Zstd::FSE::DecodeTable.predefined_literals_length.normalized_counts || abort("no ll counts"), 6))
+    Zstd.write_u32_le(io, 1_u32)
+    Zstd.write_u32_le(io, 4_u32)
+    Zstd.write_u32_le(io, 8_u32)
+    io.write(content)
+    dict = io.to_slice.dup
+    parsed = Zstd::Dictionary.parse(dict) || abort("12-bit dictionary failed to parse")
+    table = parsed.huffman_table || flunk("expected a Huffman table")
+    assert_equal 12, table.max_bits, "dictionary Huffman table log is 12"
+    assert_equal 1 << 12, table.entries.size, "12-bit decode table entries"
+    assert_equal content, parsed.content, "content after 12-bit tree"
   end
 
   it "treats non-magic bytes as a raw dictionary" do

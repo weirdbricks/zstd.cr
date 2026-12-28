@@ -95,17 +95,13 @@ module Zstd
         end
       end
 
+      # Alias of read_bits_fast kept for call-site intent; the two
+      # names share one canonical implementation (zero-count returns 0
+      # without consuming bits, over-length reads zero-fill and set
+      # `overread?`).
       @[AlwaysInline]
       def read_bits_nz(count : Int32) : UInt32
-        return 0_u32 if count == 0
-        cursor = @bits_remaining
-        if count <= cursor
-          start = cursor - count
-          @bits_remaining = start
-          Zstd.extract_bits32_le(@ptr, start, count)
-        else
-          read_bits_overrun(count)
-        end
+        read_bits_fast(count)
       end
 
       @[NoInline]
@@ -156,8 +152,20 @@ module Zstd
       property r2 : UInt64
       property r3 : UInt64
 
+      # Maximum match-copier word-store overshoot past the logical end
+      # of a match is 31 bytes (copy_match_wide writes 64 bytes for
+      # lengths 33..64). Both output-buffer allocation sites reserve at
+      # least COPY_SLACK bytes beyond the requested logical capacity so
+      # those word stores stay in bounds; keep this >= 32 (currently 64
+      # for a 33-byte safety margin) whenever adding wide copiers.
+      COPY_SLACK = 64_i64
+      # Initial output reservation for frames without an FCS field, so
+      # unknown-size frames do not start from a 32-byte seed and grow
+      # through many tiny reallocations.
+      UNKNOWN_SIZE_FLOOR = 256_i64 * 1024
+
       @buffer : Bytes
-      @seed_size : Int32
+      getter seed_size : Int32
       @size : Int32
 
       def initialize(@block_max : UInt64, @budget : UInt64?,
@@ -170,8 +178,22 @@ module Zstd
         if fcs = @fcs
           reserve = fcs > 16_777_216_u64 ? 16_777_216 : fcs.to_i32
           initial += reserve
+        else
+          floor = UNKNOWN_SIZE_FLOOR
+          if budget = @budget
+            floor = budget.to_i64 if budget < floor.to_u64
+          end
+          initial += floor.to_i32
         end
-        @buffer = self.class.allocate_output_buffer(initial + 32)
+        # Allocation site invariant: the buffer carries COPY_SLACK bytes
+        # of trailing slack past every logical position so the match
+        # copiers' word stores (up to 31 bytes past a match end) stay in
+        # bounds. Allocated uninitialized via GC.malloc_atomic.
+        allocated = initial.to_i64 + COPY_SLACK
+        if allocated > Int32::MAX.to_i64
+          raise LimitError.new("decompressed size is too large")
+        end
+        @buffer = self.class.allocate_output_buffer(allocated.to_i32)
         @buffer[0, @seed_size].copy_from(seed) if @seed_size > 0
         @size = @seed_size
         # `dictionary` is owned by the Decoder (parsed once at
@@ -260,13 +282,16 @@ module Zstd
         @buffer.to_unsafe
       end
 
+      # Buffer position of the next output byte, including any dictionary
+      # seed prefix. Fast paths that index `@buffer` use this coordinate;
+      # every limit/offset calculation uses `decoded_in_frame` instead.
       @[AlwaysInline]
-      def output_size : Int32
+      def buffer_position : Int32
         @size
       end
 
       @[AlwaysInline]
-      def output_size=(size : Int32) : Nil
+      def buffer_position=(size : Int32) : Nil
         @size = size
       end
 
@@ -281,24 +306,20 @@ module Zstd
         limit
       end
 
-      def raise_limit_exceeded(frame_decoded : Int32, additional : Int64) : NoReturn
-        new_frame_size = frame_decoded.to_i64 + additional
-        if frame_size = @fcs
-          if new_frame_size.to_u64 > frame_size
-            raise CorruptionError.new("decoded data exceeds frame content size")
-          end
-        end
-        if limit = @budget
-          if new_frame_size.to_u64 > limit
-            raise LimitError.new("decompressed size exceeds max_size")
-          end
-        end
+      def raise_limit_exceeded(frame_decoded : Int64, additional : Int64) : NoReturn
+        check_additional(additional, frame_decoded)
         raise CorruptionError.new("block decompressed size exceeds block maximum")
       end
 
+      # Coordinate-safe limit check: `frame_decoded` is always decoded
+      # bytes in the current frame (never the buffer position, which
+      # includes the dictionary seed). Omitted callers default to the
+      # current decoded position; the sequence fast paths pass their
+      # local decoded position because they defer updating `@size` until
+      # the block ends.
       @[AlwaysInline]
-      def check_additional(additional : Int64) : Nil
-        new_frame_size = decoded_in_frame.to_i64 + additional
+      def check_additional(additional : Int64, frame_decoded : Int64 = decoded_in_frame.to_i64) : Nil
+        new_frame_size = frame_decoded + additional
         if frame_size = @fcs
           if new_frame_size.to_u64 > frame_size
             raise CorruptionError.new("decoded data exceeds frame content size")
@@ -316,18 +337,23 @@ module Zstd
 
       @[AlwaysInline]
       private def ensure_capacity(additional : Int32) : Nil
-        needed = @size.to_i64 + additional.to_i64 + 32
+        # Keep COPY_SLACK trailing bytes beyond the logical capacity; see
+        # the allocation-site invariant in `initialize` and the match
+        # copiers' 31-byte maximum word-store overshoot.
+        needed = @size.to_i64 + additional.to_i64 + COPY_SLACK
         return if needed <= @buffer.size
         if needed > Int32::MAX.to_i64
           raise LimitError.new("decompressed size is too large")
         end
-        new_size = @buffer.size.to_i64
-        new_size = 256 if new_size == 0
-        while new_size < needed
-          new_size *= 2
+        current = @buffer.size.to_i64
+        new_size = current > 0 ? current * 2 : 1_i64
+        if new_size < needed
+          # Jump straight to the required size with headroom instead of
+          # looping doublings one allocation at a time.
+          new_size = needed + (needed >> 2)
         end
         new_size = Int32::MAX.to_i64 if new_size > Int32::MAX.to_i64
-        resized = Bytes.new(new_size.to_i32)
+        resized = self.class.allocate_output_buffer(new_size.to_i32)
         @buffer[0, @size].copy_to(resized)
         @buffer = resized
       end
@@ -373,19 +399,6 @@ module Zstd
         ensure_capacity(count)
         @buffer[@size, count].fill(byte)
         @size += count
-      end
-
-      @[AlwaysInline]
-      def append_match(offset : Int32, length : Int32) : Nil
-        return if length <= 0
-        check_additional(length.to_i64)
-        ensure_capacity(length)
-        if offset <= @size
-          copy_match(offset, length)
-          @size += length
-          return
-        end
-        append_from_history(offset, length)
       end
 
       # Copies *length* bytes of a match at *offset* (already validated
@@ -475,8 +488,54 @@ module Zstd
         end
       end
 
-      private def append_from_history(offset : Int32, length : Int32) : Nil
-        length.times do
+      # Appends a match for *offset* that was not fully served by the
+      # in-buffer match copier: copies the dictionary-resident run in one
+      # chunk and only falls back to per-byte/overlap copying for the
+      # dictionary-tail portion that reaches into the output buffer.
+      def append_from_history(offset : Int32, length : Int32) : Nil
+        return if length <= 0
+        if offset <= @size
+          copy_match(offset, length)
+          @size += length
+          return
+        end
+        remaining = length
+        dict = @dictionary
+        unless dict
+          raise CorruptionError.new(
+            "match offset #{offset} is outside the retained window and dictionary")
+        end
+        virtual_size = dict.size.to_u64 + decoded_in_frame
+        if offset.to_u64 > virtual_size
+          raise CorruptionError.new(
+            "match offset #{offset} is outside the retained window and dictionary")
+        end
+        dict_index = virtual_size - offset.to_u64
+        if dict_index >= dict.size.to_u64
+          raise CorruptionError.new(
+            "match offset #{offset} is outside the retained window and dictionary")
+        end
+        # Copy the contiguous dictionary-resident run in one chunk. The
+        # source leaves the dictionary for the buffer seed (and then the
+        # newly written output) once `@size` reaches `offset`; only that
+        # overlapping tail needs match copying.
+        run = Math.min(remaining, offset - @size)
+        max_dict_run = dict.size - dict_index.to_i32
+        run = Math.min(run, max_dict_run)
+        if run > 0
+          dst = @buffer.to_unsafe + @size
+          copy_run(dst, dict.to_unsafe + dict_index.to_i32, run)
+          @size += run
+          remaining -= run
+        end
+        return if remaining == 0
+        if offset <= @size
+          # Overlapping copy from the dictionary tail / just-written bytes.
+          copy_match(offset, remaining)
+          @size += remaining
+          return
+        end
+        remaining.times do
           byte = history_byte_at(offset)
           unless byte
             raise CorruptionError.new(
@@ -1105,85 +1164,33 @@ module Zstd
         @bitstream_scratch = padded
       end
       reader = SequenceBitReader.new(bitstream, padded)
+      # The specialized ll-RLE0 fast path requires seed_size == 0: it
+      # tracks only frame-decoded coordinates and indexes the buffer as
+      # if no dictionary seed preceded the output. Dictionary frames
+      # (seed_size > 0) and any seeded frame use the packed path below,
+      # which carries buffer_position and decoded_in_frame separately.
       if state.dictionary?
-        decode_sequences_dictionary(reader, nb_seq, literals, state,
-          ll_table, of_table, ml_table)
+        decode_sequences_packed(reader, nb_seq, literals, state,
+          ll_table, of_table, ml_table, true)
+      elsif state.seed_size != 0
+        decode_sequences_packed(reader, nb_seq, literals, state,
+          ll_table, of_table, ml_table, false)
       elsif ll_table.accuracy_log == 0 && ll_table.entries[0].symbol == 0
         decode_sequences_plain_ll_rle0(reader, nb_seq, literals, state,
           of_table, ml_table)
       else
-        decode_sequences_plain(reader, nb_seq, literals, state,
-          ll_table, of_table, ml_table)
+        decode_sequences_packed(reader, nb_seq, literals, state,
+          ll_table, of_table, ml_table, false)
       end
     end
 
-    @[NoInline]
-    private def decode_sequences_dictionary(reader : SequenceBitReader, nb_seq : Int32,
-                                            literals : Bytes, state : FrameState,
-                                            ll_table : FSE::DecodeTable,
-                                            of_table : FSE::DecodeTable,
-                                            ml_table : FSE::DecodeTable) : Nil
-      ll_state, of_state, ml_state = reader.read_initial_states(ll_table.accuracy_log, of_table.accuracy_log, ml_table.accuracy_log)
-      ll_entries = ll_table.entries.to_unsafe
-      of_entries = of_table.entries.to_unsafe
-      ml_entries = ml_table.entries.to_unsafe
-      ll_base = LL_BASE.to_unsafe
-      ml_base = ML_BASE.to_unsafe
-      ll_bits = LL_BITS.to_unsafe
-      ml_bits = ML_BITS.to_unsafe
-      r1 = state.r1
-      r2 = state.r2
-      r3 = state.r3
-      has_dict = state.dictionary?
-      window_size = state.window_size
-      lit_cursor = 0
-      literals_size = literals.size
-      last_index = nb_seq - 1
-      i = 0
-      while i < nb_seq
-        ll_entry = ll_entries[ll_state]
-        of_entry = of_entries[of_state]
-        ml_entry = ml_entries[ml_state]
-        of_symbol = of_entry.symbol
-        offset_value = (1_u64 << of_symbol) + reader.read_bits_fast(of_symbol).to_u64
-        ml_symbol = ml_entry.symbol
-        ml_len = ml_base[ml_symbol] &+ reader.read_bits_fast(ml_bits[ml_symbol]).to_i32!
-        ll_symbol = ll_entry.symbol
-        ll_len = ll_base[ll_symbol] &+ reader.read_bits_fast(ll_bits[ll_symbol]).to_i32!
-        if reader.overread?
-          raise_sequence_overread
-        end
-        offset, r1, r2, r3 = resolve_offset(offset_value, ll_len == 0, r1, r2, r3)
-        if ll_len < 0 || lit_cursor + ll_len > literals_size
-          raise_literals_overflow
-        end
-        ll_count = ll_len
-        check_sequence_offset(offset, state, has_dict, window_size, ll_count)
-        state.append_literal_and_match(literals.to_unsafe + lit_cursor, ll_count,
-          offset.to_i32, ml_len)
-        lit_cursor += ll_count
-        unless i == last_index
-          ll_state = ll_entry.baseline + reader.read_bits_fast(ll_entry.nb_bits).to_i32
-          ml_state = ml_entry.baseline + reader.read_bits_fast(ml_entry.nb_bits).to_i32
-          of_state = of_entry.baseline + reader.read_bits_fast(of_entry.nb_bits).to_i32
-          if reader.overread?
-            raise_sequence_overread
-          end
-        end
-        i += 1
-      end
-      unless sequence_bitstream_consumed?(reader)
-        raise_bitstream_not_consumed
-      end
-      remaining = literals_size - lit_cursor
-      if remaining > 0
-        state.append_slice(literals[lit_cursor, remaining])
-      end
-      state.r1 = r1
-      state.r2 = r2
-      state.r3 = r3
-    end
-
+    # Packed info-word layout shared by the LL/ML tables:
+    #   bits 0..16  base (LL_BASE/ML_BASE <= 65539 < 2^17)
+    #   bits 17..21 extra-bit count (LL_BITS/ML_BITS <= 16 < 2^5)
+    #   bits 22..25 FSE state nb_bits (<= accuracy log 9 < 2^4)
+    #   bits 26..   state baseline (<= 511)
+    # LL_BASE/ML_BASE stay Int32: base + max extra bits (65539+65535)
+    # fits Int32 with wide margin.
     @[NoInline]
     private def build_ll_info(table : FSE::DecodeTable) : Pointer(UInt64)
       if source = @ll_info_table
@@ -1236,6 +1243,10 @@ module Zstd
       info.to_unsafe
     end
 
+    # OF info-word layout:
+    #   bits 0..4   offset symbol/extra-bit count (<= 31)
+    #   bits 5..8   FSE state nb_bits (<= accuracy log 8)
+    #   bits 9..    state baseline (<= 255)
     @[NoInline]
     private def build_of_info(table : FSE::DecodeTable) : Pointer(UInt32)
       if source = @of_info_table
@@ -1258,12 +1269,20 @@ module Zstd
       info.to_unsafe
     end
 
+    # Packed sequence loop shared by plain and dictionary frames.
+    # Info words carry (base, extra-bit count, state nb_bits, baseline);
+    # see build_*_info for the field layout. All limit and offset checks
+    # use `decoded_pos` (frame-decoded coordinates) while buffer indexing
+    # uses `buffer_pos`, which includes `seed_size`. Buffer-resident
+    # matches use the word copiers; only dictionary-reaching matches
+    # fall back to `append_from_history`.
     @[NoInline]
-    private def decode_sequences_plain(reader : SequenceBitReader, nb_seq : Int32, # ameba:disable Metrics/CyclomaticComplexity
-                                       literals : Bytes, state : FrameState,
-                                       ll_table : FSE::DecodeTable,
-                                       of_table : FSE::DecodeTable,
-                                       ml_table : FSE::DecodeTable) : Nil
+    private def decode_sequences_packed(reader : SequenceBitReader, nb_seq : Int32, # ameba:disable Metrics/CyclomaticComplexity
+                                        literals : Bytes, state : FrameState,
+                                        ll_table : FSE::DecodeTable,
+                                        of_table : FSE::DecodeTable,
+                                        ml_table : FSE::DecodeTable,
+                                        has_dict : Bool) : Nil
       ll_state, of_state, ml_state = reader.read_initial_states(ll_table.accuracy_log, of_table.accuracy_log, ml_table.accuracy_log)
       ll_info_ptr = build_ll_info(ll_table)
       of_info_ptr = build_of_info(of_table)
@@ -1277,8 +1296,9 @@ module Zstd
       window_cap_u64 = state.window_size
       window_cap = window_cap_u64 > Int32::MAX.to_u64 ? Int32::MAX.to_u32 : window_cap_u64.to_u32
       limit = state.block_output_limit
-      out_size = state.output_size
-      remaining = (limit.to_i64 - out_size.to_i64).to_i32!
+      buffer_pos = state.buffer_position
+      decoded_pos = state.decoded_in_frame.to_i32!
+      remaining = (limit.to_i64 - decoded_pos.to_i64).to_i32!
       state.prepare_output(remaining > 0 ? remaining : 0)
       buf = state.raw_pointer
       last_index = nb_seq - 1
@@ -1294,59 +1314,27 @@ module Zstd
         if reader.overread?
           raise_sequence_overread
         end
-        if offset_value > 3_u32
-          offset = offset_value &- 3_u32
-          r3 = r2
-          r2 = r1
-          r1 = offset
-        elsif ll_len == 0
-          if offset_value == 1_u32
-            offset = r2
-            r2 = r1
-            r1 = offset
-          elsif offset_value == 2_u32
-            offset = r3
-            r3 = r2
-            r2 = r1
-            r1 = offset
-          else
-            if r1 <= 1_u32
-              raise_invalid_repeat_offset
-            end
-            offset = r1 &- 1_u32
-            r3 = r2
-            r2 = r1
-            r1 = offset
-          end
-        else
-          if offset_value == 1_u32
-            offset = r1
-          elsif offset_value == 2_u32
-            offset = r2
-            r2 = r1
-            r1 = offset
-          else
-            offset = r3
-            r3 = r2
-            r2 = r1
-            r1 = offset
-          end
-        end
+        offset, r1, r2, r3 = resolve_offset(offset_value, ll_len == 0, r1, r2, r3)
         if (lit_cursor &+ ll_len) > literals_size
           raise_literals_overflow
         end
-        available = (out_size &+ ll_len).to_u32
-        max_off = window_cap < available ? window_cap : available
-        if offset > max_off
-          raise_plain_offset(offset.to_u64, state, out_size, window_cap_u64, ll_len)
+        if has_dict
+          check_sequence_offset(offset.to_u64, state, true, window_cap_u64,
+            decoded_pos.to_u64, ll_len)
+        else
+          available = decoded_pos.to_u32 &+ ll_len.to_u32
+          max_off = window_cap < available ? window_cap : available
+          if offset > max_off
+            raise_plain_offset(offset.to_u64, window_cap_u64, decoded_pos.to_u64, ll_len)
+          end
         end
         total = ll_len &+ ml_len
         if total > remaining
-          state.raise_limit_exceeded(out_size, total.to_i64)
+          state.raise_limit_exceeded(decoded_pos.to_i64, total.to_i64)
         end
         remaining = remaining &- total
         if ll_len > 0
-          dst_lit = buf + out_size
+          dst_lit = buf + buffer_pos
           src_lit = lit_ptr + lit_cursor
           if ll_len >= 16
             dst_lit.copy_from(src_lit, ll_len)
@@ -1367,13 +1355,25 @@ module Zstd
             dst_lit[j] = src_lit[j] if j < ll_len
           end
           lit_cursor &+= ll_len
-          out_size &+= ll_len
+          buffer_pos &+= ll_len
+          decoded_pos &+= ll_len
         end
         offset_i = offset.to_i32!
-        dst = buf + out_size
-        src = dst - offset_i
-        copy_match_words(dst, src, offset_i, ml_len)
-        out_size &+= ml_len
+        if !has_dict || offset_i <= buffer_pos
+          dst = buf + buffer_pos
+          src = dst - offset_i
+          copy_match_words(dst, src, offset_i, ml_len)
+          buffer_pos &+= ml_len
+          decoded_pos &+= ml_len
+        else
+          # Dictionary-reaching match. Sync the logical buffer position so
+          # append_from_history sees the literal-adjusted position, then
+          # resume with local coordinates.
+          state.buffer_position = buffer_pos
+          state.append_from_history(offset_i, ml_len)
+          buffer_pos = state.buffer_position
+          decoded_pos &+= ml_len
+        end
         unless i == last_index
           ll_state = (ll_data >> 26).to_i32! &+ reader.read_bits_nz(((ll_data >> 22) & 0xF_u64).to_i32!).to_i32!
           ml_state = (ml_data >> 26).to_i32! &+ reader.read_bits_nz(((ml_data >> 22) & 0xF_u64).to_i32!).to_i32!
@@ -1384,7 +1384,7 @@ module Zstd
       unless sequence_bitstream_consumed?(reader)
         raise_bitstream_not_consumed
       end
-      state.output_size = out_size
+      state.buffer_position = buffer_pos
       remaining_lits = literals_size - lit_cursor
       if remaining_lits > 0
         state.append_slice(lit_ptr + lit_cursor, remaining_lits)
@@ -1409,14 +1409,15 @@ module Zstd
       end
       of_info_ptr = build_of_info(of_table)
       ml_info_ptr = build_ml_info(ml_table)
-      r1 = state.r1
-      r2 = state.r2
-      r3 = state.r3
-      window_cap = state.window_size
-      window_cap = Int32::MAX.to_u64 if window_cap > Int32::MAX.to_u64
+      r1 = state.r1.to_u32!
+      r2 = state.r2.to_u32!
+      r3 = state.r3.to_u32!
+      window_cap_u64 = state.window_size
+      window_cap = window_cap_u64 > Int32::MAX.to_u64 ? Int32::MAX.to_u32 : window_cap_u64.to_u32
       limit = state.block_output_limit
-      out_size = state.output_size
-      remaining = (limit.to_i64 - out_size.to_i64).to_i32!
+      buffer_pos = state.buffer_position
+      decoded_pos = state.decoded_in_frame.to_i32!
+      remaining = (limit.to_i64 - decoded_pos.to_i64).to_i32!
       state.prepare_output(remaining > 0 ? remaining : 0)
       buf = state.raw_pointer
       last_index = nb_seq - 1
@@ -1424,105 +1425,64 @@ module Zstd
       while i < last_index
         of_data = of_info_ptr[of_state]
         of_symbol = (of_data & 0x1F_u32).to_i32
-        offset_value = (1_u64 << of_symbol) &+ reader.read_bits_fast(of_symbol).to_u64
+        offset_value = (1_u32 << of_symbol) &+ reader.read_bits_fast(of_symbol)
         ml_data = ml_info_ptr[ml_state]
         ml_len = (ml_data & 0x1FFFF_u64).to_i32! &+ reader.read_bits_fast(((ml_data >> 17) & 0x1F_u64).to_i32!).to_i32!
         if reader.overread?
           raise_sequence_overread
         end
-        if offset_value > 3_u64
-          offset = offset_value &- 3_u64
-          r3 = r2
-          r2 = r1
-          r1 = offset
-        elsif offset_value == 1_u64
-          offset = r2
-          r2 = r1
-          r1 = offset
-        elsif offset_value == 2_u64
-          offset = r3
-          r3 = r2
-          r2 = r1
-          r1 = offset
-        else
-          if r1 <= 1_u64
-            raise_invalid_repeat_offset
-          end
-          offset = r1 &- 1_u64
-          r3 = r2
-          r2 = r1
-          r1 = offset
-        end
-        max_off = window_cap < out_size.to_u64 ? window_cap : out_size.to_u64
+        offset, r1, r2, r3 = resolve_offset(offset_value, true, r1, r2, r3)
+        available = decoded_pos.to_u32
+        max_off = window_cap < available ? window_cap : available
         if offset > max_off
-          raise_plain_offset(offset, state, out_size, window_cap, 0)
+          raise_plain_offset(offset.to_u64, window_cap_u64, decoded_pos.to_u64, 0)
         end
         if ml_len > remaining
-          state.raise_limit_exceeded(out_size, ml_len.to_i64)
+          state.raise_limit_exceeded(decoded_pos.to_i64, ml_len.to_i64)
         end
         remaining = remaining &- ml_len
         offset_i = offset.to_i32!
-        dst = buf + out_size
+        dst = buf + buffer_pos
         src = dst - offset_i
         copy_match_words(dst, src, offset_i, ml_len)
-        out_size &+= ml_len
+        buffer_pos &+= ml_len
+        decoded_pos &+= ml_len
         ml_state = (ml_data >> 26).to_i32! &+ reader.read_bits_nz(((ml_data >> 22) & 0xF_u64).to_i32!).to_i32!
         of_state = (of_data >> 9).to_i32 &+ reader.read_bits_nz(((of_data >> 5) & 0xF_u32).to_i32).to_i32
         i &+= 1
       end
       of_data = of_info_ptr[of_state]
       of_symbol = (of_data & 0x1F_u32).to_i32
-      offset_value = (1_u64 << of_symbol) &+ reader.read_bits_fast(of_symbol).to_u64
+      offset_value = (1_u32 << of_symbol) &+ reader.read_bits_fast(of_symbol)
       ml_data = ml_info_ptr[ml_state]
       ml_len = (ml_data & 0x1FFFF_u64).to_i32! &+ reader.read_bits_fast(((ml_data >> 17) & 0x1F_u64).to_i32!).to_i32!
       if reader.overread?
         raise_sequence_overread
       end
-      if offset_value > 3_u64
-        offset = offset_value &- 3_u64
-        r3 = r2
-        r2 = r1
-        r1 = offset
-      elsif offset_value == 1_u64
-        offset = r2
-        r2 = r1
-        r1 = offset
-      elsif offset_value == 2_u64
-        offset = r3
-        r3 = r2
-        r2 = r1
-        r1 = offset
-      else
-        if r1 <= 1_u64
-          raise_invalid_repeat_offset
-        end
-        offset = r1 &- 1_u64
-        r3 = r2
-        r2 = r1
-        r1 = offset
-      end
-      max_off = window_cap < out_size.to_u64 ? window_cap : out_size.to_u64
+      offset, r1, r2, r3 = resolve_offset(offset_value, true, r1, r2, r3)
+      available = decoded_pos.to_u32
+      max_off = window_cap < available ? window_cap : available
       if offset > max_off
-        raise_plain_offset(offset, state, out_size, window_cap, 0)
+        raise_plain_offset(offset.to_u64, window_cap_u64, decoded_pos.to_u64, 0)
       end
       if ml_len > remaining
-        state.raise_limit_exceeded(out_size, ml_len.to_i64)
+        state.raise_limit_exceeded(decoded_pos.to_i64, ml_len.to_i64)
       end
       offset_i = offset.to_i32!
-      dst = buf + out_size
+      dst = buf + buffer_pos
       src = dst - offset_i
       copy_match_words(dst, src, offset_i, ml_len)
-      out_size &+= ml_len
+      buffer_pos &+= ml_len
       unless sequence_bitstream_consumed?(reader)
         raise_bitstream_not_consumed
       end
-      state.output_size = out_size
+      state.buffer_position = buffer_pos
       unless literals.empty?
         state.append_slice(literals)
       end
-      state.r1 = r1
-      state.r2 = r2
-      state.r3 = r3
+      state.r1 = r1.to_u64
+      state.r2 = r2.to_u64
+      state.r3 = r3.to_u64
     end
 
     @[AlwaysInline]
@@ -1700,51 +1660,74 @@ module Zstd
     end
 
     @[NoInline]
-    private def raise_plain_offset(offset : UInt64, state : FrameState,
-                                   out_size : Int32, window_size : UInt64,
+    private def raise_plain_offset(offset : UInt64, window_size : UInt64,
+                                   frame_decoded : UInt64,
                                    pending : Int32) : NoReturn
-      state.output_size = out_size
-      check_plain_offset(offset, state, window_size, pending)
+      check_plain_offset(offset, window_size, frame_decoded, pending)
       raise CorruptionError.new("invalid match offset #{offset}")
     end
 
+    # Single coordinate-safe offset checker. `frame_decoded` is decoded
+    # bytes in the current frame (never includes the dictionary seed);
+    # `pending` counts literals decoded in the same sequence before the
+    # match.
     @[AlwaysInline]
     private def check_sequence_offset(offset : UInt64, state : FrameState,
                                       has_dict : Bool, window_size : UInt64,
+                                      frame_decoded : UInt64,
                                       pending : Int32 = 0) : Nil
       if has_dict
-        validate_offset(offset, state, pending)
-        available = state.available_history_size + pending.to_u64
-        if offset > available
-          raise CorruptionError.new(
-            "match offset #{offset} exceeds dictionary and decoded data " \
-            "(#{available} bytes available); " \
-            "missing or wrong dictionary")
+        if offset == 0 || offset > Int32::MAX.to_u64
+          raise CorruptionError.new("invalid match offset #{offset}")
+        end
+        # Offsets into dictionary bytes are allowed beyond `window_size`
+        # only while decoded output has not surpassed the window
+        # (RFC 8878 section 5); see module docs. Without a dictionary
+        # the classic `offset <= window_size` bound applies unchanged.
+        # The boundary is `>` so offset == window is accepted (issue #72).
+        if state.dictionary?
+          if offset > state.window_size &&
+             frame_decoded + pending.to_u64 > state.window_size
+            raise CorruptionError.new(
+              "match offset #{offset} references dictionary bytes after " \
+              "decoded output surpassed window size #{state.window_size}")
+          end
+          available = state.dictionary_size + frame_decoded + pending.to_u64
+          if offset > available
+            raise CorruptionError.new(
+              "match offset #{offset} exceeds dictionary and decoded data " \
+              "(#{available} bytes available); " \
+              "missing or wrong dictionary")
+          end
+        elsif offset > state.window_size
+          raise CorruptionError.new("invalid match offset #{offset}")
         end
       else
-        check_plain_offset(offset, state, window_size, pending)
+        check_plain_offset(offset, window_size, frame_decoded, pending)
       end
     end
 
+    # Canonical repeat-offset resolution/update rules (RFC 8878 section
+    # 3.1.1.5). All decoder sequence loops call this one helper.
     @[AlwaysInline]
-    private def resolve_offset(offset_value : UInt64, ll_zero : Bool,
-                               r1 : UInt64, r2 : UInt64,
-                               r3 : UInt64) : {UInt64, UInt64, UInt64, UInt64}
-      if offset_value > 3
-        offset = offset_value - 3
+    private def resolve_offset(offset_value : UInt32, ll_zero : Bool,
+                               r1 : UInt32, r2 : UInt32,
+                               r3 : UInt32) : {UInt32, UInt32, UInt32, UInt32}
+      if offset_value > 3_u32
+        offset = offset_value &- 3_u32
         return {offset, offset, r1, r2}
       end
       case offset_value
-      when 1_u64
+      when 1_u32
         ll_zero ? {r2, r2, r1, r3} : {r1, r1, r2, r3}
-      when 2_u64
+      when 2_u32
         ll_zero ? {r3, r3, r1, r2} : {r2, r2, r1, r3}
       else
         if ll_zero
-          if r1 <= 1
+          if r1 <= 1_u32
             raise_invalid_repeat_offset
           end
-          offset = r1 - 1
+          offset = r1 &- 1_u32
           {offset, offset, r1, r2}
         else
           {r3, r3, r1, r2}
@@ -1753,46 +1736,21 @@ module Zstd
     end
 
     @[AlwaysInline]
-    private def check_plain_offset(offset : UInt64, state : FrameState, window_size : UInt64,
+    private def check_plain_offset(offset : UInt64, window_size : UInt64,
+                                   frame_decoded : UInt64,
                                    pending : Int32 = 0) : Nil
+      # Boundary is `>`: offset == window_size is accepted (issue #72),
+      # matching the encoder and the RFC's practical output, even though
+      # RFC 8878 section 3.1.1.4 words it as "smaller than Window_Size".
       if offset == 0 || offset > Int32::MAX.to_u64 || offset > window_size
         raise CorruptionError.new("invalid match offset #{offset}")
       end
-      available = state.decoded_in_frame + pending.to_u64
+      available = frame_decoded + pending.to_u64
       if offset > available
         raise CorruptionError.new(
           "match offset #{offset} exceeds decoded data " \
           "(#{available} bytes available); " \
           "missing dictionary")
-      end
-    end
-
-    @[AlwaysInline]
-    private def validate_offset(offset : UInt64, state : FrameState,
-                                pending : Int32 = 0) : Nil
-      if offset == 0 || offset > Int32::MAX.to_u64
-        raise CorruptionError.new("invalid match offset #{offset}")
-      end
-      # Offsets into dictionary bytes are allowed beyond `window_size`
-      # only while decoded output has not surpassed the window
-      # (RFC 8878 section 5); see module docs. Without a dictionary
-      # the classic `offset <= window_size` bound applies unchanged.
-      if state.dictionary?
-        if offset > state.window_size &&
-           state.decoded_in_frame + pending.to_u64 > state.window_size
-          raise CorruptionError.new(
-            "match offset #{offset} references dictionary bytes after " \
-            "decoded output surpassed window size #{state.window_size}")
-        end
-        if offset > state.window_size &&
-           offset > state.available_history_size + pending.to_u64
-          raise CorruptionError.new(
-            "match offset #{offset} exceeds dictionary and decoded data " \
-            "(#{state.available_history_size + pending.to_u64} bytes available); " \
-            "missing or wrong dictionary")
-        end
-      elsif offset > state.window_size
-        raise CorruptionError.new("invalid match offset #{offset}")
       end
     end
 
@@ -1897,10 +1855,44 @@ module Zstd
       previous
     end
 
+    # Same structural validation the StreamingDecoder applies to
+    # predefined FSE tables (issue #86 decoder parity).
+    private def validate_table(table : FSE::DecodeTable,
+                               max_symbol : Int32,
+                               max_accuracy_log : Int32,
+                               kind : Symbol) : Nil
+      accuracy_log = table.accuracy_log
+      if accuracy_log < 0 || accuracy_log > max_accuracy_log
+        raise CorruptionError.new(
+          "invalid #{kind} FSE accuracy log #{accuracy_log}")
+      end
+      entries = table.entries
+      expected = 1 << accuracy_log
+      if entries.size != expected
+        raise CorruptionError.new("invalid #{kind} FSE table size")
+      end
+      entries.each do |entry|
+        if entry.symbol < 0 || entry.symbol > max_symbol
+          raise CorruptionError.new(
+            "invalid #{kind} FSE symbol #{entry.symbol}")
+        end
+        if entry.nb_bits < 0 || entry.nb_bits > accuracy_log
+          raise CorruptionError.new("invalid #{kind} FSE bit count")
+        end
+        if entry.baseline < 0 || entry.baseline >= expected
+          raise CorruptionError.new("invalid #{kind} FSE baseline")
+        end
+        if entry.baseline + (1 << entry.nb_bits) > expected
+          raise CorruptionError.new("invalid #{kind} FSE state range")
+        end
+      end
+    end
+
     private def predefined_ll_table : FSE::DecodeTable
       existing = @predefined_ll
       return existing if existing
       table = FSE::DecodeTable.predefined_literals_length
+      validate_table(table, 35, 9, :ll)
       @predefined_ll = table
       table
     end
@@ -1909,6 +1901,7 @@ module Zstd
       existing = @predefined_of
       return existing if existing
       table = FSE::DecodeTable.predefined_offset
+      validate_table(table, 31, 8, :of)
       @predefined_of = table
       table
     end
@@ -1917,6 +1910,7 @@ module Zstd
       existing = @predefined_ml
       return existing if existing
       table = FSE::DecodeTable.predefined_match_length
+      validate_table(table, 52, 9, :ml)
       @predefined_ml = table
       table
     end

@@ -596,7 +596,7 @@ describe Zstd::Encoder do
     compressed = Zstd::Encoder.new(3, true).compress(data)
     assert_equal data, Zstd.decompress(compressed), "offset one roundtrip"
     sequences = zstd_repeat_offset_sequences(compressed)
-    assert_equal([{1, 1, 1}, {1, 12, 9}, {0, 1, 1}], sequences,
+    assert_equal([{1, 1, 1}, {1, 24, 21}, {0, 1, 1}], sequences,
       "offset one emitted as repeat code 1")
   end
 
@@ -610,11 +610,11 @@ describe Zstd::Encoder do
     compressed = Zstd::Encoder.new(3, true).compress(data)
     assert_equal data, Zstd.decompress(compressed), "ll0 repeated offsets roundtrip"
     sequences = zstd_repeat_offset_sequences(compressed)
-    assert_equal [{8, 3, 8}, {8, 1, 8}, {0, 4011, 4008}, {0, 1, 8}, {0, 8003, 8000}],
+    assert_equal [{8, 3, 8}, {8, 1, 8}, {0, 4067, 4064}, {0, 1, 8}, {0, 8003, 8000}],
       sequences, "ll0 matches reuse repeat offsets"
     ll_zero = sequences.select { |seq| seq[0] == 0 }
-    assert_equal [4011, 1, 8003], ll_zero.map { |seq| seq[1] }, "ll0 offset values"
-    assert_equal [4008, 8, 8000], ll_zero.map { |seq| seq[2] }, "ll0 resolved offsets"
+    assert_equal [4067, 1, 8003], ll_zero.map { |seq| seq[1] }, "ll0 offset values"
+    assert_equal [4064, 8, 8000], ll_zero.map { |seq| seq[2] }, "ll0 resolved offsets"
   end
 
   it "handles zero literals with the r1 minus one rule" do
@@ -691,7 +691,7 @@ describe Zstd::Encoder do
     assert_equal data, Zstd.decompress(compressed), "ratio corpus roundtrip"
     sequences = zstd_repeat_offset_sequences(compressed)
     assert_equal 5, sequences.size, "ratio corpus sequence count #{sequences.inspect}"
-    assert_equal [3, 1, 16011, 1, 32003], sequences.map { |seq| seq[1] },
+    assert_equal [3, 1, 16067, 1, 32003], sequences.map { |seq| seq[1] },
       "ratio corpus offset values"
     # Explicit-only emission of these sequences was 58 bytes;
     # repeat codes bring the frame to 55 bytes.
@@ -1035,5 +1035,203 @@ describe "Zstd::Encoder match-chain ring and incompressibility probe bounds" do
       "excess probe displacement should fall back to normal compression"
     assert_equal data, Zstd.decompress(compressed), "roundtrip"
     assert_equal data, zstd_cli_decompress(compressed), "CLI roundtrip" if zstd_cli
+  end
+end
+
+describe "Zstd::Encoder periodic short tails (issue 88)" do
+  it "roundtrips periodic inputs whose final block is 1 or 2 bytes" do
+    pattern = bytes_of("abcdefgh")
+    [131_073, 262_146].each do |size|
+      data = Bytes.new(size) { |i| pattern[i % pattern.size] }
+      frame = Zstd::Encoder.new(level: 3, checksum: true).compress(data)
+      assert_equal data, Zstd.decompress(frame), "size=#{size} roundtrip"
+      assert_equal data, zstd_cli_decompress(frame), "size=#{size} CLI" if zstd_cli
+
+      # The short tail must be emitted as a raw block rather than
+      # compacted into an invalid match_length < 3 sequence.
+      info = Zstd.frame_info(frame)
+      pos = info.header_size
+      blocks = [] of {Bool, UInt8, Int32}
+      loop do
+        header = Zstd.read_u24_le(frame, pos)
+        pos += 3
+        last = (header & 1_u32) != 0
+        btype = ((header >> 1) & 3_u32).to_u8
+        bsize = (header >> 3).to_i32
+        blocks << {last, btype, bsize}
+        pos += btype == 1_u8 ? 1 : bsize
+        break if last
+      end
+      tail = size % Zstd::MAX_BLOCK_SIZE
+      assert blocks.size >= 2, "size=#{size} spans multiple blocks"
+      last_block = blocks.last
+      assert last_block[0], "size=#{size} last block flagged last"
+      assert_equal Zstd::BlockType::RAW, last_block[1], "size=#{size} short tail is raw"
+      assert_equal tail, last_block[2], "size=#{size} raw tail size"
+    end
+  end
+end
+
+describe "Zstd::Encoder fast tier levels and repeat offsets (issue 89)" do
+  it "differentiates levels 1 2 and 3 and shrinks level 3 versus level 1" do
+    words = ["the", "quick", "brown", "fox", "jumps", "over", "lazy",
+             "dog", "zstandard", "compression", "frame", "sequence"]
+    rng = Random.new(6201_u64)
+    io = IO::Memory.new
+    while io.pos < 512 * 1024
+      io << words[rng.rand(words.size)]
+      io << ' '
+    end
+    data = io.to_slice[0, 512 * 1024].dup
+
+    level1 = Zstd::Encoder.new(level: 1, checksum: true).compress(data)
+    level2 = Zstd::Encoder.new(level: 2, checksum: true).compress(data)
+    level3 = Zstd::Encoder.new(level: 3, checksum: true).compress(data)
+
+    [level1, level2, level3].each_with_index do |frame, index|
+      assert_equal data, Zstd.decompress(frame), "level #{index + 1} roundtrip"
+      assert_equal data, zstd_cli_decompress(frame), "level #{index + 1} CLI" if zstd_cli
+    end
+    refute_equal level1, level2, "levels 1 and 2 are distinct"
+    refute_equal level2, level3, "levels 2 and 3 are distinct"
+    refute_equal level1, level3, "levels 1 and 3 are distinct (no inert level knob)"
+    assert level3.size <= level2.size, "level 3 is not larger than level 2: #{level3.size} vs #{level2.size}"
+    assert level2.size <= level1.size, "level 2 improves on level 1: #{level2.size} vs #{level1.size}"
+    assert level3.size < level1.size * 95 // 100,
+      "level 3 should shrink versus level 1: #{level3.size} vs #{level1.size}"
+  end
+
+  it "emits repeat-offset codes from the fast scanner at level 1" do
+    rng = Random.new(4242_u64)
+    pattern = Bytes.new(4096) { rng.rand(64).to_u8 }
+    io = IO::Memory.new
+    16.times do
+      io.write(pattern)
+      io.write(Bytes.new(64) { rng.rand(64).to_u8 })
+    end
+    data = io.to_slice.dup
+    frame = Zstd::Encoder.new(level: 1, checksum: true).compress(data)
+    assert_equal data, Zstd.decompress(frame), "fast scanner repeat roundtrip"
+    assert_equal data, zstd_cli_decompress(frame), "fast scanner repeat CLI" if zstd_cli
+    sequences = zstd_repeat_offset_sequences(frame)
+    assert(sequences.any? { |seq| seq[1] >= 1 && seq[1] <= 3 },
+      "fast scanner emits repeat-offset codes: #{sequences.inspect}")
+    assert(sequences.all? { |seq| seq[2] <= data.size },
+      "fast scanner offsets in range")
+  end
+
+  it "stays within a bounded factor of zstd -3 on a text-like corpus" do
+    skip "zstd CLI not installed" unless zstd_cli
+    words = ["the", "quick", "brown", "fox", "jumps", "over", "lazy",
+             "dog", "zstandard", "compression", "frame", "sequence"]
+    rng = Random.new(6201_u64)
+    io = IO::Memory.new
+    while io.pos < 256 * 1024
+      io << words[rng.rand(words.size)]
+      io << ' '
+    end
+    data = io.to_slice[0, 256 * 1024].dup
+    ours = Zstd::Encoder.new(level: 3, checksum: true).compress(data)
+    cli = zstd_cli_compress(data, ["-3"])
+    assert ours.size <= cli.size * 11 // 10,
+      "level 3 ratio gap versus zstd -3: ours=#{ours.size} cli=#{cli.size}"
+  end
+end
+
+class EncoderRingProbe < Zstd::Encoder
+  def chain_ring_capacity : Int32
+    super
+  end
+end
+
+describe "Zstd::Encoder fused literal selection and chain allocation (issue 96)" do
+  it "uses Huffman literals for <=16_384 skewed literals in the fused path" do
+    prefix_len = 12_000
+    token = Bytes.new(16) { |i| (i % 4).to_u8 }
+    rng = Random.new(0x5EED_u64)
+    data = Bytes.new(65_536) do |i|
+      i < prefix_len ? rng.rand(16).to_u8 : token[(i - prefix_len) % 16]
+    end
+    frame = Zstd::Encoder.new(level: 1, checksum: true).compress(data)
+    assert_equal data, Zstd.decompress(frame), "skewed literal roundtrip"
+    assert_equal data, zstd_cli_decompress(frame), "skewed literal CLI" if zstd_cli
+
+    info = Zstd.frame_info(frame)
+    pos = info.header_size
+    header = Zstd.read_u24_le(frame, pos)
+    assert_equal Zstd::BlockType::COMPRESSED, ((header >> 1) & 3_u32).to_u8,
+      "single compressed block"
+    payload = frame[pos + 3, (header >> 3).to_i32]
+    lit_type = payload[0] & 3_u8
+    assert_equal 2_u8, lit_type,
+      "skewed small literal block should pick Huffman, not raw"
+    assert frame.size < data.size // 8, "skewed literals compress well"
+  end
+
+  it "reuses the chain ring across encodes and matches a fresh encoder" do
+    words = ["the", "quick", "brown", "fox", "jumps", "over", "lazy",
+             "dog", "zstandard", "compression", "frame", "sequence"]
+    rng = Random.new(0x1717_u64)
+    io = IO::Memory.new
+    while io.pos < 256 * 1024
+      io << words[rng.rand(words.size)]
+      io << ' '
+    end
+    data = io.to_slice[0, 256 * 1024].dup
+    encoder = Zstd::Encoder.new(level: 4, checksum: true)
+    first = encoder.compress(data)
+    second = encoder.compress(data)
+    fresh = Zstd::Encoder.new(level: 4, checksum: true).compress(data)
+    assert_equal fresh, first, "first frame matches fresh encoder"
+    assert_equal fresh, second, "reused frame matches fresh encoder"
+    assert_equal data, Zstd.decompress(second), "reused roundtrip"
+  end
+
+  it "sizes the chain ring to the effective window for 256 KiB input" do
+    words = ["the", "quick", "brown", "fox", "jumps", "over", "lazy",
+             "dog", "zstandard", "compression", "frame", "sequence"]
+    rng = Random.new(0x1818_u64)
+    io = IO::Memory.new
+    while io.pos < 256 * 1024
+      io << words[rng.rand(words.size)]
+      io << ' '
+    end
+    data = io.to_slice[0, 256 * 1024].dup
+    encoder = EncoderRingProbe.new(level: 4, checksum: true)
+    frame = encoder.compress(data)
+    assert_equal data, Zstd.decompress(frame), "allocation fixture roundtrip"
+    ring_entries = encoder.chain_ring_capacity
+    assert ring_entries > 0, "chain ring was allocated"
+    assert ring_entries <= data.size,
+      "chain ring (#{ring_entries}) grows only to the effective window, not 8M entries"
+    assert ring_entries < (1 << 20), "ring far smaller than the 8 MiB window-sized ring"
+  end
+end
+
+describe "Zstd::Encoder chain ring allocation guard (issue 96)" do
+  # GC.stats.total_bytes is process-wide; quiesce other tests while measuring.
+  exclusive!
+
+  it "allocates far less than the window-sized chain ring for 256 KiB input" do
+    words = ["the", "quick", "brown", "fox", "jumps", "over", "lazy",
+             "dog", "zstandard", "compression", "frame", "sequence"]
+    rng = Random.new(0x1818_u64)
+    io = IO::Memory.new
+    while io.pos < 256 * 1024
+      io << words[rng.rand(words.size)]
+      io << ' '
+    end
+    data = io.to_slice[0, 256 * 1024].dup
+    encoder = Zstd::Encoder.new(level: 4, checksum: true)
+    GC.collect
+    before = GC.stats.total_bytes
+    frame = encoder.compress(data)
+    after = GC.stats.total_bytes
+    assert after >= before, "GC total_bytes moved backwards"
+    allocated = after - before
+    limit = 8_u64 * 1024_u64 * 1024_u64
+    assert allocated <= limit,
+      "256 KiB level 4 compress allocated #{allocated} bytes (limit #{limit}; catches 8M-entry ring)"
+    assert_equal data, Zstd.decompress(frame), "allocation fixture roundtrip"
   end
 end

@@ -1,4 +1,50 @@
 module Zstd
+  # Computes the number of readable bits in a backward bitstream of
+  # *byte_size* bytes ending in *last_byte* (whose highest set bit is
+  # the stream sentinel) without overflowing `Int32`. Bitstreams whose
+  # marker position does not fit in `Int32` (>= 2^28 bytes) raise
+  # `LimitError` with an explicit message instead of an arithmetic
+  # overflow escaping the `Zstd::Error` hierarchy.
+  def self.bitstream_marker_bits(byte_size : Int64, last_byte : UInt8) : Int32
+    raise CorruptionError.new("empty bitstream") if byte_size <= 0
+    raise CorruptionError.new("bitstream end marker missing") if last_byte == 0_u8
+    marker = (byte_size - 1_i64) * 8_i64 + (last_byte.bit_length - 1).to_i64
+    if marker > Int32::MAX
+      raise LimitError.new("bitstream too large: marker bit #{marker} exceeds Int32")
+    end
+    marker.to_i32
+  end
+
+  # Computes a `BitWriter` bit count in `Int64` and converts to `Int32`
+  # only after checking the range, raising `LimitError` for writers
+  # whose bit count would exceed `Int32`.
+  def self.bitstream_written_bits(byte_length : Int64, bit_count : Int32) : Int32
+    bits = byte_length * 8_i64 + bit_count.to_i64
+    if bits > Int32::MAX
+      raise LimitError.new("bitstream too large: #{bits} bits exceed Int32")
+    end
+    bits.to_i32
+  end
+
+  # Stores the low 32 bits of *buf* at *ptr* in little-endian byte
+  # order. `little_endian` is a parameter (defaulting to the host
+  # order) so the byte-store arm used on big-endian hosts is directly
+  # testable on little-endian machines.
+  @[AlwaysInline]
+  def self.store_flushed_word(ptr : Pointer(UInt8), buf : UInt64,
+                              little_endian : Bool = LITTLE_ENDIAN) : Nil
+    if little_endian
+      ptr.as(UInt32*)[0] = (buf & 0xFFFF_FFFF_u64).to_u32
+    else
+      i = 0
+      while i < 4
+        ptr[i] = ((buf >> (8 * i)) & 0xFF_u64).to_u8
+        i += 1
+      end
+    end
+    nil
+  end
+
   # Extracts *count* bits (0..32) starting at bit *start* from the
   # little-endian bitstream at *ptr*, independent of host byte order.
   # The caller must ensure 8 bytes are readable at `ptr + (start >> 3)`
@@ -16,12 +62,9 @@ module Zstd
     getter? overread : Bool
 
     def initialize(data : Bytes)
-      raise CorruptionError.new("empty bitstream") if data.empty?
-      last = data[data.size - 1]
-      raise CorruptionError.new("bitstream end marker missing") if last == 0_u8
-      marker = ((data.size - 1) * 8) + highbit(last)
       @data = data
-      @bits_remaining = marker
+      @bits_remaining = Zstd.bitstream_marker_bits(data.size.to_i64,
+        data.empty? ? 0_u8 : data[data.size - 1])
       @overread = false
     end
 
@@ -108,16 +151,6 @@ module Zstd
       @overread
     end
 
-    private def highbit(byte : UInt8) : Int32
-      bit = 0
-      value = byte
-      while value > 1_u8
-        value >>= 1
-        bit += 1
-      end
-      bit
-    end
-
     @[AlwaysInline]
     private def extract(start : Int32, count : Int32) : UInt32
       return 0_u32 if count == 0
@@ -131,9 +164,7 @@ module Zstd
       elsif LITTLE_ENDIAN && size >= 8
         word = (ptr + size - 8).as(UInt64*)[0]
         shift = ((byte_index - (size - 8)) << 3) + bit_offset
-        if shift < 64
-          return ((word >> shift) & mask).to_u32
-        end
+        return ((word >> shift) & mask).to_u32
       end
       needed = bit_offset + count
       bytes_needed = (needed + 7) >> 3
@@ -234,45 +265,25 @@ module Zstd
     def write_bits_unchecked(value : UInt64, count : Int32) : Nil
       @bit_buf |= value << @bit_count
       @bit_count += count
-      if @bit_count >= 32
-        pos = @length
-        buf = @bit_buf
-        if BitReader::LITTLE_ENDIAN
-          (@buffer.to_unsafe + pos).as(UInt32*)[0] = (buf & 0xFFFF_FFFF_u64).to_u32
-        else
-          i = 0
-          while i < 4
-            @buffer[pos + i] = (buf & 0xFF_u64).to_u8
-            buf >>= 8
-            i += 1
-          end
-        end
-        @length = pos + 4
-        @bit_buf = buf >> 32
-        @bit_count -= 32
-      end
+      flush_32_unchecked if @bit_count >= 32
+      nil
+    end
+
+    @[AlwaysInline]
+    private def flush_32_unchecked : Nil
+      pos = @length
+      buf = @bit_buf
+      Zstd.store_flushed_word(@buffer.to_unsafe + pos, buf)
+      @length = pos + 4
+      @bit_buf = buf >> 32
+      @bit_count -= 32
       nil
     end
 
     @[AlwaysInline]
     private def flush_32 : Nil
       ensure_capacity(4)
-      pos = @length
-      buf = @bit_buf
-      if BitReader::LITTLE_ENDIAN
-        (@buffer.to_unsafe + pos).as(UInt32*)[0] = (buf & 0xFFFF_FFFF_u64).to_u32
-      else
-        i = 0
-        while i < 4
-          @buffer[pos + i] = (buf & 0xFF_u64).to_u8
-          buf >>= 8
-          i += 1
-        end
-      end
-      @length = pos + 4
-      @bit_buf = buf >> 32
-      @bit_count -= 32
-      nil
+      flush_32_unchecked
     end
 
     @[AlwaysInline]
@@ -299,7 +310,6 @@ module Zstd
       needed = @length + additional
       return if needed <= @buffer.size
       new_size = @buffer.size
-      new_size = 256 if new_size == 0
       while new_size < needed
         new_size *= 2
       end
@@ -370,7 +380,7 @@ module Zstd
     end
 
     def bits_written : Int32
-      (@length << 3) + @bit_count
+      Zstd.bitstream_written_bits(@length.to_i64, @bit_count)
     end
   end
 end

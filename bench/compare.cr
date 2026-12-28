@@ -39,24 +39,35 @@ module ZstdCompare
     {% end %}
   end
 
+  # Timings are the best of `reps` runs after one discarded warmup
+  # call, matching benchmarks/support.cr. Both sides run with checksum
+  # enabled (stock passes `--check`).
   def self.measure_ours(data : Bytes, level : Int32, reps : Int32,
                         workers : Int32 = 1) : Tuple(Int32, Float64, Float64, Bool)
-    compressed = Bytes.empty
-    started = now
-    reps.times { compressed = Zstd.compress(data, level: level, checksum: true, workers: workers) }
-    compress_ms = (now - started).total_milliseconds / reps
-    decoded = Bytes.empty
-    started = now
-    reps.times { decoded = Zstd.decompress(compressed) }
-    decompress_ms = (now - started).total_milliseconds / reps
-    {compressed.size, compress_ms, decompress_ms, decoded == data}
+    compressed = Zstd.compress(data, level: level, checksum: true, workers: workers)
+    best_c = Float64::INFINITY
+    reps.times do
+      started = now
+      compressed = Zstd.compress(data, level: level, checksum: true, workers: workers)
+      elapsed = (now - started).total_milliseconds
+      best_c = elapsed if elapsed < best_c
+    end
+    decoded = Zstd.decompress(compressed)
+    best_d = Float64::INFINITY
+    reps.times do
+      started = now
+      decoded = Zstd.decompress(compressed)
+      elapsed = (now - started).total_milliseconds
+      best_d = elapsed if elapsed < best_d
+    end
+    {compressed.size, best_c, best_d, decoded == data}
   end
 
   def self.stock_compress(exe : String, data : Bytes, level : Int32,
                           threads : String = "-T1") : Bytes
     output = IO::Memory.new
     error = IO::Memory.new
-    args = [ZstdCliLevel.flag(level), "-q", "-c"]
+    args = [ZstdCliLevel.flag(level), "-q", "-c", "--check"]
     args.insert(1, threads) unless threads.empty?
     status = Process.run(exe, args, input: IO::Memory.new(data),
       output: output, error: error)
@@ -79,15 +90,23 @@ module ZstdCompare
 
   def self.measure_stock(exe : String, data : Bytes, level : Int32, reps : Int32,
                          threads : String = "-T1") : Tuple(Int32, Float64, Float64, Bool)
-    compressed = Bytes.empty
-    started = now
-    reps.times { compressed = stock_compress(exe, data, level, threads) }
-    compress_ms = (now - started).total_milliseconds / reps
-    decoded = Bytes.empty
-    started = now
-    reps.times { decoded = stock_decompress(exe, compressed) }
-    decompress_ms = (now - started).total_milliseconds / reps
-    {compressed.size, compress_ms, decompress_ms, decoded == data}
+    compressed = stock_compress(exe, data, level, threads)
+    best_c = Float64::INFINITY
+    reps.times do
+      started = now
+      compressed = stock_compress(exe, data, level, threads)
+      elapsed = (now - started).total_milliseconds
+      best_c = elapsed if elapsed < best_c
+    end
+    decoded = stock_decompress(exe, compressed)
+    best_d = Float64::INFINITY
+    reps.times do
+      started = now
+      decoded = stock_decompress(exe, compressed)
+      elapsed = (now - started).total_milliseconds
+      best_d = elapsed if elapsed < best_d
+    end
+    {compressed.size, best_c, best_d, decoded == data}
   end
 
   def self.parse_args(args : Array(String)) : Tuple(Int32, Array(Int32), Int32)
@@ -127,8 +146,9 @@ module ZstdCompare
 
   def self.report_row(exe : String?, name : String, data : Bytes, level : Int32,
                       reps : Int32, workers : Int32 = 4) : Bool
+    mt_flag = "-T#{workers}"
     ours_size, ours_c, ours_d, ours_ok = measure_ours(data, level, reps)
-    _mt_size, ours_mt_c, _mt_d, mt_ok = measure_ours(data, level, reps, workers)
+    mt_size, ours_mt_c, _mt_d, mt_ok = measure_ours(data, level, reps, workers)
     stock_size = 0
     stock_c = 0.0
     stock_mt_c = 0.0
@@ -137,14 +157,16 @@ module ZstdCompare
     if exe
       stock_size, stock_c, stock_d, stock_ok = measure_stock(exe, data, level, reps)
       _stock_mt_size, stock_mt_c, _stock_mt_d, stock_mt_ok =
-        measure_stock(exe, data, level, reps, "")
+        measure_stock(exe, data, level, reps, mt_flag)
       stock_ok = stock_ok && stock_mt_ok
     end
     ratio = ours_size.to_f / data.size.to_f
+    mt_ratio = mt_size.to_f / data.size.to_f
     status = ours_ok && mt_ok && stock_ok ? "ok" : "MISMATCH"
-    STDOUT.puts "%12s %9d %6d %9d %9d %8.4fx %7.2fms %7.2fms %7.2fms %7.2fms %7.2fms %7.2fms %s" % [
+    STDOUT.puts "%12s %9d %6d %9d %9d %8.4fx %9d %8.4fx %7.2fms %7.2fms %7.2fms %7.2fms %7.2fms %7.2fms %s" % [
       name, data.size, level, ours_size, exe ? stock_size : 0, ratio,
-      ours_c, ours_mt_c, stock_c, stock_mt_c, ours_d, stock_d, status,
+      mt_size, mt_ratio, ours_c, ours_mt_c, stock_c, stock_mt_c, ours_d,
+      stock_d, status,
     ]
     ours_ok && mt_ok && stock_ok
   end
@@ -158,22 +180,26 @@ module ZstdCompare
     level, sizes, workers = parse_args(args)
     exe = Process.find_executable("zstd")
     print_stock_version(exe)
-    STDOUT.puts "ours-mt uses #{workers} worker(s); stock-c uses -T1 and stock-mt-c uses the CLI default"
-    STDOUT.puts "%12s %9s %6s %9s %9s %9s %9s %9s %9s %9s %9s %9s %s" % [
-      "pattern", "input", "level", "ours", "stock", "ratio", "ours-c", "ours-mt-c",
-      "stock-c", "stock-mt-c", "ours-d", "stock-d", "status",
+    mt_flag = "-T#{workers}"
+    STDOUT.puts "ours-mt uses #{workers} worker(s); stock-c uses -T1 and stock-mt-c uses #{mt_flag}; " \
+                "both compress sides run with checksum enabled (stock passes --check)"
+    STDOUT.puts "%12s %9s %6s %9s %9s %8s %9s %8s %9s %9s %9s %9s %9s %9s %s" % [
+      "pattern", "input", "level", "ours", "stock", "ratio", "ours-mt", "mt-ratio",
+      "ours-c", "ours-mt-c", "stock-c", "stock-mt-c(#{mt_flag})", "ours-d",
+      "stock-d", "status",
     ]
 
     all_ok = true
+    reps = 5
     sizes.each do |size|
       PATTERNS.each do |name|
-        reps = size <= 65_536 ? 5 : 3
         all_ok = false unless report_row(exe, name, generate(name, size), level, reps, workers)
       end
     end
-    STDOUT.puts "timings are means over reps; stock columns include zstd CLI process " \
-                "startup and stdin/stdout transport, zstd.cr columns are in-process calls; " \
-                "-d columns omit compression"
+    STDOUT.puts "timings are best of #{reps} runs after one warmup call; stock columns include " \
+                "zstd CLI process startup and stdin/stdout transport, zstd.cr columns are " \
+                "in-process calls; -d columns omit compression; ours-mt/mt-ratio show the " \
+                "multithreaded frame (fresh per-chunk history), not the single-thread size"
     all_ok
   end
 end

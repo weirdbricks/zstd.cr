@@ -6,6 +6,8 @@
 # Crystal gate. Enabled by `git config core.hooksPath .githooks`.
 require "process"
 require "file_utils"
+ENV["ZSTD_DESCRIBE_CHECK_LIB"] = "1"
+require "./check_describe"
 
 SECRET_PATTERNS = /glpat-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----/
 
@@ -158,6 +160,11 @@ end
 
 snapshot = create_snapshot
 begin
+  unless DescribeNameCheck.check(snapshot, STDERR)
+    STDERR.puts "pre-commit: duplicate describe names are not allowed"
+    fail = true
+  end
+
   entries = ["src/zstd.cr", "spec/spec_helper.cr"]
   entries.concat(snapshot_glob(snapshot, "spec/*_spec.cr"))
   entries.concat(snapshot_glob(snapshot, "bench/*.cr"))

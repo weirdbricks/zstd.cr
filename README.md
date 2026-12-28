@@ -150,8 +150,10 @@ raises `ArgumentError`.
 For large or incremental data, `Zstd::StreamingEncoder` and
 `Zstd::StreamingDecoder` accept input in whatever chunks you have and
 write output into a buffer you supply. Nothing is held in memory
-beyond one block plus the match window, and chunk boundaries can fall
-anywhere — even mid-header or mid-bitstream.
+beyond one block plus the match window (the encoder's power-of-two
+history ring can round capacity up to at most 2× window + block,
+e.g. 16 MiB for the default 8 MiB window), and chunk boundaries can
+fall anywhere — even mid-header or mid-bitstream.
 
 The rhythm is the same on both sides: offer input, write out whatever
 came back, and check the result. If the output buffer filled up
@@ -258,7 +260,10 @@ both directions:
 - `output_full?` — the buffer filled with output still pending; drain
   it and call again.
 - `flush_complete?` — an encoder `flush` finished emitting its block.
-- `frame_complete?` — a frame ended cleanly.
+- `frame_complete?` — a frame ended cleanly. Completion is latched
+  across calls: if a no-checksum frame's final block outlives the
+  completing call (e.g. a 1-byte output buffer), the drain call that
+  delivers the remaining output reports `FrameComplete`.
 - `open_ended?` — decoder `end_input` accepted an unterminated frame.
 - `closed?` — encoder `close`/`abandon` sealed the frame; only a fully drained `close` guarantees an open decodable prefix (`abandon` may leave previously delivered bytes truncated).
 - `operation_complete?` / `drained?` — not `output_full?` (the
@@ -269,11 +274,15 @@ Errors are raised, never returned as a status (see
 getters, e.g. `pending_output_size`, `history_size`, and on the
 encoder `window_size` (1 KiB–8 MiB, default 8 MiB, via `window_size:`
 or `window_log:`), `repeat_offsets`, and `total_input_size` /
-`total_output_size`. The `feed_into` / `flush_into` / `finish_into` /
-`close_into` variants take an explicit per-call output cap smaller
-than the buffer, and `IO` overloads (`feed(input, io)`,
+`total_output_size`. These frame counters reset when a frame is sealed
+by `reset`, `close`, or `abandon`. The `feed_into` / `flush_into` /
+`finish_into` / `close_into` variants take an explicit per-call output
+cap smaller than the buffer, and `IO` overloads (`feed(input, io)`,
 `compress_to_io(input, output, chunk_size:)`) stream without you
-managing slices at all. Because output is always a prefix of the
+managing slices at all. IO overloads are all-or-raise: if the caller's
+`write` raises mid-call, the encoder latches a failed state and later
+operations raise `Zstd::Error` until `reset`, so consumed input is
+never re-fed. Because output is always a prefix of the
 unlimited-buffer byte stream, results don't depend on how you chunk
 input or size your buffers — down to 1-byte input and 1-byte output.
 
@@ -311,7 +320,7 @@ Errors derive from `Zstd::Error`:
 | --- | --- |
 | `CorruptionError` | Malformed, truncated, or checksum-mismatched input; invalid magic; trailing garbage after a frame. |
 | `UnsupportedError` | Unimplemented features, such as a nonzero dictionary ID with no dictionary supplied. |
-| `LimitError` | `max_size` or `max_window_size` exceeded. |
+| `LimitError` | `max_size` or `max_window_size` exceeded, or an invalid negative `max_size` (validated eagerly at decoder construction). |
 | `ArgumentError` | Invalid arguments, e.g. an out-of-range compression level. |
 
 ```crystal
@@ -383,11 +392,20 @@ The name mapping is mechanical: `ZSTD_createCCtx` →
 `LibZstd.get_error_name(err)`. `compress_stream2` returns bytes still
 to flush (`0` when drained/complete); both `Flush` and `End` absorb
 any offered input first, exactly like `ZSTD_e_flush`/`ZSTD_e_end`.
-`decompress_stream` reports
+`Flush` is also accepted while an `End` is draining and continues that
+drain; `Continue` is rejected in that phase without moving either
+cursor. After a completed `End`, the next call starts a new frame
+automatically (`reset` is only needed to abandon a partial frame or
+after an error), matching libzstd's session reset. `decompress_stream`
+stops consuming at the current frame's end, leaving any following
+frame's bytes in `src`, and reports
 `suggested_input_size` as `0` for terminal states (`FrameComplete`
 and `OpenEnded`) and a nonzero parser-specific input hint for
-nonterminal states (`Hint` and `OutputFull`). Contexts are reusable after
-`reset` (required after `End`, `finish`, or an error); `set_level`
+nonterminal states (`Hint` and `OutputFull`). `Dctx::Result` includes
+the shared `Zstd::StreamingResult` predicates (`needs_input?` is true
+only for `Hint`, false on `OutputFull`; `flush_complete?`/`closed?`
+are always false). Contexts are reusable after `reset`, which is
+required after errors or partial frames; `set_level`
 applies from the next frame. Suggested buffer sizes:
 `cstream_out_size` is 131,591 and `dstream_out_size` is 131,072 —
 though any buffer size works. For new code, the native
@@ -413,9 +431,13 @@ Crystal API.
 The encoder favours a small, clear implementation over squeezing out
 the last byte: its output is always a valid standard frame. At the
 default level 3 its compressed sizes are slightly smaller than the
-stock CLI's on text-like data (about 0.5% at 64 KiB and 6.5% at 1 MiB
+stock CLI's on text-like data (about 5% at 64 KiB and 6.5% at 1 MiB
 in the fixtures below) and comparable on the other fixtures; higher
-levels are less tuned than libzstd's. Streaming frames declare
+levels are less tuned than libzstd's. Caveat: those comparisons use
+equal level *numbers*, but level meaning differs between zstd.cr and
+libzstd (see "Levels and capabilities" above), so they are not
+iso-effort comparisons; the fixtures are small synthetic inputs and
+the stock CLI columns include process startup. Streaming frames declare
 an unknown content size with a window descriptor (1 KiB–8 MiB, default
 8 MiB); one-shot frames carry the known size. Only complete frames can
 go through one-shot `Zstd.decompress`.
@@ -425,53 +447,71 @@ go through one-shot `Zstd.decompress`.
 ### Compared with the stock zstd CLI
 
 `just bench-compare` (`bench/compare.cr`) benchmarks zstd.cr against
-the stock `zstd` CLI (v1.5.7) at level 3 on shared fixtures, with the CLI
-pinned to one worker (`-T1`). The zstd.cr columns are in-process library
-timings (the compress/decompress calls including result allocation); the
-stock columns are end-to-end CLI invocations and include process startup
-and stdin/stdout pipe transport. Both are means over repeated runs with
-no overhead subtracted, so the stock columns are not codec-only and the
-process/transport cost flatters small-file rows:
+the stock `zstd` CLI (v1.5.7) at level 3 on shared fixtures, with the
+single-threaded CLI pinned to one worker (`-T1`). Both compress sides run
+with checksum enabled (stock passes `--check`), and timings are the best
+of 5 runs after one warmup call with no overhead subtracted. The
+multithreaded columns pin the stock CLI to `-T<workers>` matching
+zstd.cr's `--workers` (default `-T4`) and print the actual flag used plus
+the `ours-mt` frame size/ratio; MT frames use fresh per-chunk history, so
+their size can exceed the single-thread size. The zstd.cr columns are
+in-process library timings (the compress/decompress calls including
+result allocation); the stock columns are end-to-end CLI invocations and
+include process startup and stdin/stdout pipe transport, so the stock
+columns are not codec-only and the process/transport cost flatters
+small-file rows. The size columns are also equal-level-number comparisons
+on synthetic fixtures, not iso-effort ratio comparisons:
 
 | pattern | input | zstd.cr bytes | stock bytes | ratio | zstd.cr compress | stock compress | zstd.cr decompress | stock decompress |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| text-like | 65,536 | 10,603 | 10,663 | 0.1618x | 0.65ms | 2.76ms | 0.08ms | 1.68ms |
-| repetitive | 65,536 | 38 | 37 | 0.0006x | 0.35ms | 2.28ms | 0.02ms | 1.82ms |
-| random | 65,536 | 65,550 | 65,549 | 1.0002x | 0.25ms | 2.65ms | 0.02ms | 1.79ms |
-| zeros | 65,536 | 15 | 23 | 0.0002x | 0.18ms | 2.48ms | 0.02ms | 1.84ms |
-| text-like | 1,048,576 | 157,105 | 168,071 | 0.1498x | 1.98ms | 7.05ms | 1.01ms | 4.04ms |
-| repetitive | 1,048,576 | 117 | 121 | 0.0001x | 0.23ms | 4.19ms | 0.34ms | 3.13ms |
-| random | 1,048,576 | 1,048,613 | 1,048,610 | 1.0000x | 0.62ms | 5.71ms | 0.15ms | 4.35ms |
-| zeros | 1,048,576 | 45 | 51 | 0.0000x | 0.18ms | 4.32ms | 0.14ms | 3.25ms |
+| text-like | 65,536 | 10,131 | 10,663 | 0.1546x | 0.59ms | 2.60ms | 0.11ms | 1.94ms |
+| repetitive | 65,536 | 38 | 37 | 0.0006x | 0.07ms | 2.92ms | 0.05ms | 1.86ms |
+| random | 65,536 | 65,550 | 65,549 | 1.0002x | 0.26ms | 2.93ms | 0.01ms | 2.16ms |
+| zeros | 65,536 | 15 | 23 | 0.0002x | 0.01ms | 2.55ms | 0.02ms | 1.84ms |
+| text-like | 1,048,576 | 157,140 | 168,071 | 0.1499x | 7.71ms | 7.50ms | 1.16ms | 4.30ms |
+| repetitive | 1,048,576 | 117 | 121 | 0.0001x | 0.11ms | 4.71ms | 0.14ms | 3.53ms |
+| random | 1,048,576 | 1,048,613 | 1,048,610 | 1.0000x | 0.47ms | 6.22ms | 0.10ms | 5.00ms |
+| zeros | 1,048,576 | 45 | 51 | 0.0000x | 0.13ms | 4.94ms | 0.15ms | 3.59ms |
 
 At 1 MiB, zstd.cr's output is smaller than the CLI's on text-like data
-(6.5%) and its decompression is faster on every fixture. Incompressible
-data is detected with a bounded scan and emitted raw. Run
+(6.5%), and its in-process decompression is faster on every fixture
+here; note that at small sizes the stock decompress times are dominated
+by CLI process startup and pipe transport rather than codec work, and
+the equal-level comparison is not on libzstd's level scale. These timings
+are machine/load dependent; regenerate them with `just bench-compare`.
+Incompressible data is detected with a bounded scan and emitted raw. Run
 `just bench-throughput` for MB/s figures on large inputs; every column
-there reports the best of the same number of repetitions with no
-overhead subtraction, comparing in-process zstd.cr calls against full
-end-to-end zstd CLI invocations (process startup and stdin/stdout
-transport included for stock), so neither column is a codec-only
-measurement. Pass `--size`/`--level`/`--workers` to `bench/compare.cr`
-and `bench/throughput.cr` (negative levels are passed to the stock CLI
-as `--fast=N`); the multithreaded columns use the stock CLI's default
-worker count and zstd.cr's opt-in `workers:` (default 4). On 16 MiB
-text-like data at level 3, zstd.cr's in-process call reaches ~550 MB/s
-compress and ~1,270 MB/s decompress versus ~300 MB/s and ~640 MB/s for
-the end-to-end single-threaded CLI. With 4 workers at level 1 on that
-fixture, zstd.cr compresses at ~1,440 MB/s versus ~720 MB/s for the
-stock CLI in its default multithreaded mode (single-threaded: ~383
-MB/s), producing one standard frame.
+there reports the best of 5 runs after one warmup call with no overhead
+subtraction, comparing in-process zstd.cr calls against full end-to-end
+zstd CLI invocations (process startup and stdin/stdout transport included
+for stock), so neither column is a codec-only measurement. Pass
+`--size`/`--level`/`--workers` to `bench/compare.cr` and
+`bench/throughput.cr` (negative levels are passed to the stock CLI as
+`--fast=N`); the multithreaded stock columns use `-T<workers>` matching
+zstd.cr's opt-in `workers:` (default `-T4`), both compress sides run with
+checksum enabled (stock passes `--check`), and the output shows the MT
+frame sizes/ratios. On 16 MiB text-like data at level 3, zstd.cr's
+in-process single-thread call reaches ~136 MB/s compress and ~848 MB/s
+decompress versus ~285 MB/s and ~609 MB/s for the end-to-end
+single-threaded CLI (`-T1`). With 4 workers (`-T4`) at level 1 on that
+fixture, zstd.cr compresses at ~1,340 MB/s versus ~701 MB/s for the
+stock CLI pinned to `-T4` (single-threaded: ~329 MB/s), producing one
+standard frame; the MT frame is ~0.3% larger on this fixture because
+chunks use fresh history. These figures are regenerated on the current
+tree and are not isolated codec benchmarks (stock includes process/pipe
+overhead; level scales differ between implementations).
 
 `just bench-incompressible` (`bench/incompressible.cr`) is a release-mode
 microbenchmark guard for large random/incompressible one-shot
 compression: it reports MB/s and per-compress allocation ratio, verifies
 the roundtrip, and exits non-zero if the output buffer grows repeatedly
-(allocating more than 1.5x the input).
+(allocating more than 1.5x the input) or if the allocation metric is
+unavailable (a missing metric fails closed rather than passing).
 
 `just bench-streaming` (`bench/streaming.cr`) is an opt-in release-mode
 benchmark for the streaming paths, separate from the specs: it measures
-`StreamingEncoder`/`StreamingDecoder` throughput across configured
+`StreamingEncoder`/`StreamingDecoder` throughput (best of reps after one
+warmup call) across configured
 window sizes (64 KiB, 1 MiB, and the default 8 MiB) on long streams that
 span multiple windows, random/incompressible input, small-flush and
 flush-every-chunk/block patterns, checksum-enabled vs checksum-disabled

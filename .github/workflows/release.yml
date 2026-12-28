@@ -10,23 +10,63 @@ permissions:
 
 jobs:
   checks:
-    name: Test, lint, and format
+    name: Test (Crystal ${{ matrix.crystal }})
     runs-on: ubuntu-latest
-    container: crystallang/crystal:1.22.2-alpine
+    strategy:
+      fail-fast: false
+      matrix:
+        crystal: ["1.22.2", "1.10.0"]
+    container: crystallang/crystal:${{ matrix.crystal }}-alpine
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
       - name: Install shards and zstd CLI
         run: apk add --no-cache zstd && shards install
       - name: Run specs
-        run: crystal spec
+        env:
+          CRYSTAL_WORKERS: "4"
+        run: crystal spec --parallel 4
+
+  lint:
+    name: Format, ameba, describe names, and typecheck (Crystal 1.22.2)
+    runs-on: ubuntu-latest
+    container: crystallang/crystal:1.22.2-alpine
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Install shards
+        run: shards install
       - name: Check formatting
         run: crystal tool format src spec bench scripts benchmarks --check
       - name: Run ameba
         run: crystal lib/ameba/bin/ameba.cr
+      - name: Check duplicate describe names
+        run: crystal run scripts/check_describe.cr
+      - name: Typecheck benches, benchmarks, and scripts
+        shell: sh
+        run: |
+          set -e
+          for entry in bench/*.cr benchmarks/*.cr scripts/*.cr; do
+            [ -f "$entry" ] || continue
+            if grep -q 'require "\./vendor/' "$entry"; then
+              missing=0
+              for req in $(grep -oE 'require "\./vendor/[^"]+"' "$entry" | sed -E 's/^require "//; s/"$//'); do
+                target="$(dirname "$entry")/${req#./}.cr"
+                if [ ! -f "$target" ]; then
+                  missing=1
+                fi
+              done
+              if [ "$missing" -eq 1 ]; then
+                echo "skipping $entry (optional vendored dependency absent)"
+                continue
+              fi
+            fi
+            echo "typechecking $entry"
+            crystal build --no-codegen --warnings all --exclude-warnings lib --error-on-warnings "$entry" -o /dev/null
+          done
 
   release:
-    needs: checks
+    needs: [checks, lint]
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -41,7 +81,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if gh release view "${GITHUB_REF_NAME}" > /dev/null 2>&1; then
-            gh release edit "${GITHUB_REF_NAME}" --verify-tag --generate-notes
+            # gh release edit has no --generate-notes flag; notes were
+            # generated when the release was created.
+            gh release edit "${GITHUB_REF_NAME}" --verify-tag
           else
             gh release create "${GITHUB_REF_NAME}" --verify-tag --generate-notes
           fi

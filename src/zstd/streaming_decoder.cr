@@ -548,22 +548,6 @@ module Zstd
         dictionary_history_size + decoded_in_frame
       end
 
-      def history_byte_at(offset : Int32) : UInt8?
-        return @output[@output_size - offset] if offset <= @output_size
-        remaining = offset - @output_size
-        if remaining <= @history_count
-          return history_ring_byte(remaining)
-        end
-        dict = @dictionary
-        computed : UInt8? = nil
-        return computed unless dict
-        virtual_size = dict.size.to_u64 + decoded_in_frame
-        return computed if offset.to_u64 > virtual_size
-        dict_index = virtual_size - offset.to_u64
-        return computed if dict_index >= dict.size.to_u64
-        dict[dict_index.to_i32]
-      end
-
       # Contiguous bytes decoded for the current block so far.
       def output : Bytes
         @output[0, @output_size]
@@ -573,26 +557,6 @@ module Zstd
       # frame `window_size`).
       def history_size : Int32
         @history_count
-      end
-
-      # Bytes held in the current block's output buffer (<= 128 KiB once
-      # the block completes; transferred to the pending-output queue by
-      # `take_block_output`).
-      def block_output_size : Int32
-        @output_size
-      end
-
-      # Back-references read history from the tail: the byte `offset`
-      # bytes before the most recently decoded byte. Offsets are
-      # validated (1..window_size and <= bytes decoded in frame) before
-      # use, so overlapping copies (offset < length) read bytes written
-      # earlier in the same match, exactly as in `Decoder`.
-      def history_byte(offset : Int32) : UInt8
-        if offset <= @output_size
-          @output[@output_size - offset]
-        else
-          history_ring_byte(offset - @output_size)
-        end
       end
 
       # Drop all retained history (frame completed or abandoned).
@@ -814,13 +778,6 @@ module Zstd
         end
       end
 
-      private def history_ring_byte(distance : Int32) : UInt8
-        index = @history_start + @history_count - distance
-        cap = @history.size
-        index -= cap if index >= cap
-        @history[index]
-      end
-
       private def ensure_output_capacity(needed : Int32) : Nil
         return if @output.size >= needed
         cap = @output.size.to_i64
@@ -960,7 +917,8 @@ module Zstd
     @huffman_cache : TableCache(Huffman::DecodeTable)
     @literals_scratch : Bytes
     @state : State
-    @input_buffer : Array(UInt8)
+    @input_buffer : Bytes
+    @input_size : Int32
     @input_offset : Int32
     @pending : Bytes
     @pending_size : Int32
@@ -977,6 +935,11 @@ module Zstd
     @finished : Bool
     @open_ended : Bool
     @last_block_non_final : Bool
+    # Set when a standard frame completes and stays set until a Result has
+    # reported `Status::FrameComplete` after all of that frame's output was
+    # drained. This lets a frame whose final block outlives the completing
+    # call still surface completion on a later drain call (issue #77).
+    @frame_complete_pending : Bool
 
     # Creates a streaming decoder.
     #
@@ -995,6 +958,11 @@ module Zstd
                    parsed_dictionary : Dictionary? = nil)
       @parsed_dictionary = parsed_dictionary || Dictionary.parse(dictionary)
       @dictionary = @parsed_dictionary.try(&.content)
+      if limit = @max_size
+        if limit < 0
+          raise LimitError.new("max_size must not be negative")
+        end
+      end
       @predefined_ll = nil
       @predefined_of = nil
       @predefined_ml = nil
@@ -1008,7 +976,8 @@ module Zstd
       @huffman_cache = TableCache(Huffman::DecodeTable).new
       @literals_scratch = Bytes.empty
       @state = State::FrameMagic
-      @input_buffer = Array(UInt8).new
+      @input_buffer = Bytes.empty
+      @input_size = 0
       @input_offset = 0
       @pending = Bytes.empty
       @pending_size = 0
@@ -1026,6 +995,7 @@ module Zstd
       @finished = false
       @open_ended = false
       @last_block_non_final = false
+      @frame_complete_pending = false
       reset_state
     end
 
@@ -1061,16 +1031,54 @@ module Zstd
     # the parser's current field/block requirement (at most one block
     # payload), never by the size of the caller's offered slice.
     def buffered_input_size : Int32
-      @input_buffer.size - @input_offset
+      @input_size - @input_offset
     end
 
     # Backing capacity of the internal compressed-input buffer, in
-    # bytes. Backing storage that grew past `INPUT_BUFFER_RETAIN_CAPACITY`
-    # is released when the buffer becomes logically empty (see
-    # `buffered_input_size`), so a completed block or skippable frame
-    # does not pin an oversized allocation between calls.
+    # bytes. One block-sized scratch is retained between blocks/calls
+    # (issue #97) so block-at-a-time input does not reallocate and
+    # re-grow the buffer per block; backing above the bounded retention
+    # cap is released when the buffer becomes logically empty.
     def buffered_input_capacity : Int32
-      @input_buffer.@capacity
+      @input_buffer.size
+    end
+
+    # Number of compressed bytes the parser currently needs buffered in
+    # total for the current parser state (not the remaining delta). This
+    # is the single source of truth used by `top_up`: fixed-size fields
+    # report their width (magic 4, skippable size 4, block header 3,
+    # checksum 4), the frame header reports its descriptor/tail width,
+    # block payloads report the declared payload size (1 for RLE), and
+    # states that consume caller input directly report 0. Exposed so
+    # callers/specs can verify parser progress consistency.
+    def required_input_size : Int32
+      input_requirement
+    end
+
+    private def input_requirement : Int32
+      case @state
+      when State::FrameMagic
+        4
+      when State::FrameHeader
+        return 1 if buffered_input_size < 1
+        frame_header_tail_size(buffered_bytes[0])
+      when State::SkippableSize
+        4
+      when State::SkippablePayload
+        0
+      when State::BlockHeader
+        3
+      when State::BlockPayload
+        if @block_type == BlockType::RLE
+          1
+        else
+          @block_size.to_i32
+        end
+      when State::Checksum
+        4
+      else
+        0
+      end
     end
 
     # Bytes retained in the current frame's circular sliding history
@@ -1204,6 +1212,18 @@ module Zstd
       drive(input, output, Mode::Continue)
     end
 
+    # Like `feed`, but stops consuming input at the end of the first
+    # standard frame that completes: any following frame's bytes are
+    # left unconsumed in `input` (reported via `Result#input_consumed`)
+    # and the result reports `Status::FrameComplete` once that frame's
+    # output is drained. Used by `LibZstd::Dctx#decompress_stream` to
+    # mirror `ZSTD_decompressStream`'s per-frame zero-return contract
+    # (issue #78).
+    def feed_one_frame(input : Bytes, output : Bytes) : Result
+      ensure_open
+      drive(input, output, Mode::Continue, stop_at_frame: true)
+    end
+
     # Delivers pending output without new input. Equivalent to
     # `feed(Bytes.empty, output)`.
     def next_output(output : Bytes) : Result
@@ -1323,6 +1343,11 @@ module Zstd
         end
         case result.status
         when Status::NeedsInput
+          unless remaining.empty?
+            raise Error.new(
+              "streaming decoder left #{remaining.size} input bytes " \
+              "unconsumed in NeedsInput state")
+          end
           break
         when Status::OutputFull
           next
@@ -1348,7 +1373,8 @@ module Zstd
         frame.discard_history
       end
       @state = State::FrameMagic
-      @input_buffer = Array(UInt8).new
+      @input_buffer = Bytes.empty
+      @input_size = 0
       @input_offset = 0
       @pending = Bytes.empty
       @pending_size = 0
@@ -1366,6 +1392,7 @@ module Zstd
       @finished = false
       @open_ended = false
       @last_block_non_final = false
+      @frame_complete_pending = false
       nil
     end
 
@@ -1376,63 +1403,55 @@ module Zstd
     end
 
     private def buffered_bytes : Bytes
-      size = @input_buffer.size - @input_offset
+      size = @input_size - @input_offset
       return Bytes.empty if size <= 0
-      @input_buffer.to_unsafe.to_slice(@input_buffer.size)[@input_offset, size]
+      @input_buffer[@input_offset, size]
     end
 
     # Backing capacity of the input buffer retained between calls.
     # Larger backing stores are released when the buffer becomes
     # logically empty so a completed block or header does not pin its
     # allocation for the decoder's lifetime.
-    private INPUT_BUFFER_RETAIN_CAPACITY = 4096
-
-    # Number of bytes the parser currently needs buffered, based on the
-    # resumable parser state. `top_up` copies at most up to this many
-    # bytes (minus what is already buffered), so an offered slice larger
-    # than the parser's current field/block requirement is left
-    # unconsumed for the caller to re-offer after output drains.
-    private def required_input_size : Int32
-      case @state
-      when State::FrameMagic
-        4
-      when State::FrameHeader
-        return 1 if buffered_input_size < 1
-        frame_header_tail_size(buffered_bytes[0])
-      when State::SkippableSize
-        4
-      when State::SkippablePayload
-        0
-      when State::BlockHeader
-        3
-      when State::BlockPayload
-        if @block_type == BlockType::RLE
-          1
-        else
-          @block_size.to_i32
-        end
-      when State::Checksum
-        4
-      else
-        0
-      end
-    end
+    # Retain at most one block-sized compressed-input scratch between
+    # blocks (bounded memory; issue #97). Skippable payloads and raw
+    # payloads available in the caller's slice never grow it.
+    private INPUT_BUFFER_RETAIN_CAPACITY = MAX_BLOCK_SIZE
 
     private def release_empty_input_buffer : Nil
-      if @input_buffer.@capacity > INPUT_BUFFER_RETAIN_CAPACITY
-        @input_buffer = Array(UInt8).new
-      else
-        @input_buffer.clear
+      if @input_buffer.size > INPUT_BUFFER_RETAIN_CAPACITY
+        @input_buffer = Bytes.empty
       end
+      @input_size = 0
       @input_offset = 0
       nil
     end
 
     private def consume_input(count : Int32) : Nil
       @input_offset += count
-      if @input_offset >= @input_buffer.size
+      if @input_offset >= @input_size
         release_empty_input_buffer
       end
+      nil
+    end
+
+    # Grow the compressed-input scratch geometrically up to one block
+    # (bounded, retained between blocks; issue #97), copying the buffered
+    # bytes to the new backing store.
+    private def ensure_input_capacity(needed : Int32) : Nil
+      current = @input_buffer.size
+      return if current >= needed
+      new_cap = current == 0 ? 256 : current
+      while new_cap < needed
+        new_cap *= 2
+      end
+      new_cap = INPUT_BUFFER_RETAIN_CAPACITY if new_cap > INPUT_BUFFER_RETAIN_CAPACITY
+      new_cap = needed if new_cap < needed
+      grown = Slice(UInt8).new(
+        GC.malloc_atomic(new_cap.to_u64).as(UInt8*), new_cap)
+      if @input_size > 0
+        grown[0, @input_size].copy_from(@input_buffer[0, @input_size])
+      end
+      @input_buffer = grown
       nil
     end
 
@@ -1444,17 +1463,19 @@ module Zstd
       take = Math.min(room, available)
       return 0 if take <= 0
       if @input_offset > 0
-        leftover = @input_buffer.size - @input_offset
+        leftover = @input_size - @input_offset
         if leftover > 0
-          buf = @input_buffer.to_unsafe.to_slice(@input_buffer.size)
-          buf[0, leftover].move_from(buf[@input_offset, leftover])
-          @input_buffer.truncate(0, leftover)
+          @input_buffer[0, leftover].move_from(
+            @input_buffer[@input_offset, leftover])
+          @input_size = leftover
           @input_offset = 0
         else
           release_empty_input_buffer
         end
       end
-      @input_buffer.concat(input[from, take])
+      ensure_input_capacity(@input_size + take)
+      @input_buffer[@input_size, take].copy_from(input[from, take])
+      @input_size += take
       take
     end
 
@@ -1476,10 +1497,9 @@ module Zstd
     end
 
     private def drive(input : Bytes, output : Bytes,
-                      mode : Mode) : Result
+                      mode : Mode, stop_at_frame : Bool = false) : Result
       input_copied = 0
       output_written = 0
-      completed_frame = false
       loop do
         unless pending_empty?
           if output_written < output.size
@@ -1488,13 +1508,14 @@ module Zstd
           end
           break
         end
-        # Skippable payloads are discarded directly from the caller's
-        # slice rather than copied into the bounded input buffer.
-        if @state.skippable_payload? && buffered_input_size == 0 &&
-           input_copied < input.size
-          direct = consume_skippable_from(input, input_copied)
+        # In single-frame mode (LibZstd Dctx), stop at the frame boundary
+        # before parsing any following frame's bytes.
+        break if stop_at_frame && @frame_complete_pending
+        if input_copied < input.size
+          direct, completed = consume_direct_input(input, input_copied)
           if direct > 0
             input_copied += direct
+            @frame_complete_pending = true if completed
             next
           end
         end
@@ -1502,21 +1523,51 @@ module Zstd
         if step.need_input?
           unless mode.continue?
             finish_at_boundary_or_raise(mode)
-            completed_frame = true
             break
           end
           if input_copied < input.size
-            copied = top_up(input, input_copied)
-            input_copied += copied
-            break if copied == 0
+            input_copied += refill_input(input, input_copied)
             next
           end
           break
         end
-        completed_frame = true if step.frame_completed?
+        @frame_complete_pending = true if step.frame_completed?
       end
-      status = result_status(completed_frame)
+      status = result_status
       Result.new(input_copied, output_written, status)
+    end
+
+    # Tops up the bounded input buffer when the parser needs more data;
+    # failing to accept any offered byte while the parser still reports
+    # `NeedInput` means the step requirement and `required_input_size`
+    # drifted, which is a loud internal error rather than a silent stall
+    # (or dropped input in `decompress_chunk`; issue #85).
+    private def refill_input(input : Bytes, from : Int32) : Int32
+      copied = top_up(input, from)
+      if copied == 0
+        raise Error.new(
+          "streaming decoder internal error: parser needs more input " \
+          "in state #{@state} with #{input.size - from} bytes " \
+          "offered (requirement #{required_input_size}, " \
+          "buffered #{buffered_input_size})")
+      end
+      copied
+    end
+
+    # Consumes input directly from the caller's slice when possible,
+    # avoiding a copy into the bounded input buffer: skippable payloads
+    # are discarded, and a block payload fully available in the slice is
+    # decoded in place. Returns `{consumed, frame_completed}`.
+    private def consume_direct_input(input : Bytes, from : Int32) : {Int32, Bool}
+      if @state.skippable_payload? && buffered_input_size == 0
+        direct = consume_skippable_from(input, from)
+        return {direct, false} if direct > 0
+      end
+      if @state.block_payload? && buffered_input_size == 0
+        direct, step = decode_block_payload_from(input, from)
+        return {direct, step.frame_completed?} if direct > 0
+      end
+      {0, false}
     end
 
     private def consume_skippable_from(input : Bytes, from : Int32) : Int32
@@ -1532,13 +1583,13 @@ module Zstd
       take
     end
 
-    private def result_status(completed_frame : Bool) : Status
+    private def result_status : Status
       if @finished
         @open_ended ? Status::OpenEnded : Status::FrameComplete
       elsif !pending_empty?
         Status::OutputFull
-      elsif completed_frame && @state.frame_magic? &&
-            buffered_input_size == 0
+      elsif @frame_complete_pending
+        @frame_complete_pending = false
         Status::FrameComplete
       else
         Status::NeedsInput
@@ -1640,7 +1691,7 @@ module Zstd
     end
 
     private def step_frame_magic : Step
-      return Step::NeedInput if buffered_input_size < 4
+      return Step::NeedInput if buffered_input_size < input_requirement
       magic = Zstd.read_u32_le(buffered_bytes, 0)
       consume_input(4)
       if magic == MAGIC
@@ -1711,7 +1762,7 @@ module Zstd
     end
 
     private def step_skippable_size : Step
-      return Step::NeedInput if buffered_input_size < 4
+      return Step::NeedInput if buffered_input_size < input_requirement
       @skippable_remaining = Zstd.read_u32_le(buffered_bytes, 0).to_u64
       consume_input(4)
       @state = @skippable_remaining == 0 ? State::FrameMagic : State::SkippablePayload
@@ -1733,7 +1784,7 @@ module Zstd
     end
 
     private def step_block_header : Step
-      return Step::NeedInput if buffered_input_size < 3
+      return Step::NeedInput if buffered_input_size < input_requirement
       header = Zstd.read_u24_le(buffered_bytes, 0)
       last = (header & 1_u32) != 0
       block_type = ((header >> 1) & 3_u32).to_u8
@@ -1761,7 +1812,7 @@ module Zstd
     end
 
     private def step_block_payload : Step
-      needed = @block_type == BlockType::RLE ? 1_u64 : @block_size
+      needed = input_requirement.to_u64
       return Step::NeedInput if buffered_input_size.to_u64 < needed
       frame = @frame || raise CorruptionError.new("block outside frame")
       take = needed.to_i32
@@ -1770,6 +1821,28 @@ module Zstd
       # leftover input is retained in place.
       decode_block(frame, buffered_bytes[0, take])
       consume_input(take)
+      finish_decoded_block(frame)
+    end
+
+    # Decodes a block payload that is fully available contiguously in the
+    # caller's input slice, bypassing the bounded input buffer copy. Used
+    # by `drive` when no bytes of the payload were previously buffered.
+    private def decode_block_payload_from(input : Bytes, from : Int32) : {Int32, Step}
+      needed = input_requirement.to_u64
+      return {0, Step::Progress} if needed == 0
+      return {0, Step::Progress} if needed > (input.size - from).to_u64
+      frame = @frame || raise CorruptionError.new("block outside frame")
+      take = needed.to_i32
+      decode_block(frame, input[from, take])
+      step = finish_decoded_block(frame)
+      {take, step}
+    end
+
+    # Common block-completion bookkeeping after `decode_block`: update the
+    # incremental checksum, transfer block output to the pending queue,
+    # advance the parser state, and finish the frame when the block was
+    # final.
+    private def finish_decoded_block(frame : FrameState) : Step
       if checksum = frame.checksum_state
         output = frame.output
         checksum.update(output) unless output.empty?
@@ -1799,7 +1872,7 @@ module Zstd
     end
 
     private def step_checksum : Step
-      return Step::NeedInput if buffered_input_size < 4
+      return Step::NeedInput if buffered_input_size < input_requirement
       expected = Zstd.read_u32_le(buffered_bytes, 0)
       consume_input(4)
       frame = @frame || raise CorruptionError.new("checksum outside frame")
@@ -1874,9 +1947,6 @@ module Zstd
     private def frame_budget(total_before : UInt64) : UInt64?
       limit = @max_size
       return unless limit
-      if limit < 0
-        raise LimitError.new("max_size must not be negative")
-      end
       max = limit.to_u64
       if total_before > max
         raise LimitError.new("decompressed size exceeds max_size #{limit}")

@@ -118,15 +118,6 @@ module Zstd
       formatted_magic?(data)
     end
 
-    # The content portion of a formatted dictionary, or *data*
-    # itself for a raw dictionary. Empty/nil input yields empty
-    # bytes. Raises `CorruptionError` for a malformed formatted
-    # dictionary.
-    def self.content_bytes(data : Bytes?) : Bytes
-      dict = parse(data)
-      dict ? dict.content : Bytes.empty
-    end
-
     # Validate a parsed frame header's dictionary ID against the
     # supplied dictionary, following libzstd (RFC 8878 section 5):
     #
@@ -177,7 +168,9 @@ module Zstd
       if pos >= bytes.size
         raise CorruptionError.new("truncated formatted dictionary Huffman table")
       end
-      huffman, consumed = Huffman.read_table(bytes, pos)
+      # Formatted dictionaries permit 12-bit Huffman trees (libzstd's
+      # HUF_TABLELOG_ABSOLUTEMAX); frames remain limited to 11 bits.
+      huffman, consumed = Huffman.read_table(bytes, pos, Huffman::MAX_DICTIONARY_BITS)
       if consumed <= 0 || pos + consumed > bytes.size
         raise CorruptionError.new("invalid formatted dictionary Huffman table size")
       end

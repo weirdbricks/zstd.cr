@@ -62,6 +62,7 @@ module Zstd::FSE
 
       size = 1 << accuracy_log
       raise CorruptionError.new("FSE distribution sum mismatch") unless normalized_total(normalized) == size
+      raise CorruptionError.new("FSE distribution must have at least two symbols") unless at_least_two_symbols?(normalized)
 
       table_symbols = Array(Int32).new(size, -1)
       symbol_next = Array(Int32).new(normalized.size, 0)
@@ -95,14 +96,17 @@ module Zstd::FSE
         raise ArgumentError.new("FSE next-state buffer too small: need #{charnum}, got #{next_buf.size}")
       end
       total = 0
+      nonzero = 0
       i = 0
       while i < charnum
         count = counts[i]
         raise CorruptionError.new("invalid FSE normalized count") if count < -1
         total += count == -1 ? 1 : count
+        nonzero += 1 unless count == 0
         i += 1
       end
       raise CorruptionError.new("FSE distribution sum mismatch") unless total == size
+      raise CorruptionError.new("FSE distribution must have at least two symbols") if nonzero < 2
 
       symbols_ptr = symbol_buf.to_unsafe
       next_ptr = next_buf.to_unsafe
@@ -195,6 +199,20 @@ module Zstd::FSE
       total
     end
 
+    # The reference FSE decoder rejects a distribution whose only
+    # nonzero count is the full table (`normalizedCounter[charnum-1]
+    # == 1 << tableLog`): a valid FSE table must have at least two
+    # symbols with nonzero probability (a single-symbol stream uses
+    # RLE mode instead).
+    private def self.at_least_two_symbols?(normalized : Array(Int32)) : Bool
+      nonzero = 0
+      normalized.each do |count|
+        nonzero += 1 unless count == 0
+        return true if nonzero >= 2
+      end
+      false
+    end
+
     private def self.lay_negative_symbols(normalized : Array(Int32),
                                           table_symbols : Array(Int32),
                                           symbol_next : Array(Int32)) : Int32
@@ -272,16 +290,6 @@ module Zstd::FSE
       end
       Slice(Entry).new(entries_ptr, size)
     end
-
-    private def self.highbit(value : Int32) : Int32
-      bit = -1
-      v = value
-      while v > 0
-        bit += 1
-        v >>= 1
-      end
-      bit
-    end
   end
 
   PREDEFINED_LITERALS_LENGTH = DecodeTable.from_normalized([
@@ -339,10 +347,8 @@ module Zstd::FSE
     @row_for : Array(Int32)
     @entries : Slice(Entry)
     @counts : Array(Int32)
-    @step_table : Slice(UInt32)?
 
-    EMPTY             = 0xFFFF_u16
-    UPDATE_BITS_SHIFT =         16
+    UPDATE_BITS_SHIFT = 16
 
     def initialize(@table)
       @accuracy_log = @table.accuracy_log
@@ -387,7 +393,6 @@ module Zstd::FSE
       entries.each { |entry| counts[entry.symbol] += 1 }
       @counts = counts
       @direct = @accuracy_log <= 10 ? build_direct(offsets, states) : nil
-      @step_table = nil
     end
 
     def self.for(table : DecodeTable) : EncodeCodec
@@ -400,28 +405,6 @@ module Zstd::FSE
 
     def direct? : Bool
       !@direct.nil?
-    end
-
-    def step_table_rows : Slice(UInt32)
-      if table = @step_table
-        return table
-      end
-      direct = @direct || raise ArgumentError.new("FSE table has no direct encoding rows")
-      entries = @entries
-      size = direct.size
-      table = Slice(UInt32).new(GC.malloc_atomic(size * sizeof(UInt32)).as(UInt32*), size)
-      mask = (1 << @accuracy_log) - 1
-      i = 0
-      while i < size
-        state = direct[i].to_i32
-        entry = entries[state]
-        bits = entry.nb_bits
-        value = (i & mask) - entry.baseline
-        table[i] = value.to_u32 | (bits.to_u32 << 10) | (state.to_u32 << 16)
-        i += 1
-      end
-      @step_table = table
-      table
     end
 
     def direct_rows : Slice(UInt16)
@@ -756,16 +739,12 @@ module Zstd::FSE
     def initialize(@mode, @table, @description, @rle_symbol,
                    @initial_state, @packed_updates, @cost_bits)
     end
-
-    def updates : Array({Int32, Int32})
-      Array({Int32, Int32}).new(@packed_updates.size) do |i|
-        value = @packed_updates[i]
-        {(value & 0xFFFF).to_i32, ((value >> 16) & 0xF).to_i32}
-      end
-    end
   end
 
-  private struct PlanCandidate
+  # Shape-only result of the frequency planner: which table mode to
+  # emit and its table/description, without backward-encoded state
+  # (that depends on symbol order and is derived by the fused writer).
+  struct PlanChoice
     getter mode : Int32
     getter table : DecodeTable
     getter description : Bytes?
@@ -788,6 +767,21 @@ module Zstd::FSE
   # `ArgumentError` only when no table can encode the codes (which
   # cannot happen for sequence codes within the type's range).
   LARGE_STREAM_THRESHOLD = 4096
+  # The frequency planner used to accept a repeat table when its
+  # estimated cost was within 1024 bits of the entropy ideal, and the
+  # large-stream exact path used a 512-bit version; both could return
+  # a strictly more expensive table. The slack is now zero (all
+  # candidates are compared), kept as named constants so the boundary
+  # is explicit and regression-tested.
+  REPEAT_SLACK_BITS              = 0
+  LARGE_STREAM_REPEAT_SLACK_BITS = 0
+  # Lower bound on any custom FSE candidate's non-update cost: a table
+  # description is at least one byte (8 bits) and accuracy_log >= 5.
+  # If an already-evaluated repeat/predefined candidate is within this
+  # floor of the empirical entropy ideal, a custom table's cross
+  # entropy (which is >= the ideal) plus description/log can never beat
+  # it, so the custom build can be skipped safely.
+  MIN_CUSTOM_COST_BITS = 8 + 5
 
   def self.plan_encoding(codes : Array(Int32), max_symbol : Int32,
                          max_accuracy_log : Int32, predefined : DecodeTable,
@@ -797,21 +791,36 @@ module Zstd::FSE
       predefined, previous, updates)
   end
 
+  def self.plan_encoding(codes : Array(Int32), max_symbol : Int32,
+                         max_accuracy_log : Int32, predefined : DecodeTable,
+                         previous : DecodeTable?, updates : Slice(UInt32)) : EncodePlan
+    plan_encoding(Slice.new(codes.to_unsafe, codes.size), max_symbol, max_accuracy_log,
+      predefined, previous, updates)
+  end
+
+  # Frequency-based planner for the fused encoder path. It selects a
+  # table using the exact-cost candidate set (repeat/predefined/custom
+  # at the ideal and maximum accuracy logs, evaluated with the
+  # cross-entropy model available from frequencies alone). Ties prefer
+  # repeat, then predefined, then custom; there is no slack shortcut.
+  # The returned `PlanChoice` is shape-only: the fused writer re-derives
+  # backward-encoded states and updates live with `FastFse`. Callers
+  # needing state/updates must use `plan_encoding`, not this planner.
   def self.plan_for_encoder(n : Int32, max_symbol : Int32, max_accuracy_log : Int32,
-                            previous : DecodeTable?, frequencies : Slice(Int32)) : EncodePlan?
+                            previous : DecodeTable?, frequencies : Slice(Int32)) : PlanChoice?
     plan_for_encoder(n, max_symbol, max_accuracy_log, previous, frequencies,
       predefined_table_for(max_symbol))
   end
 
   def self.plan_for_encoder(n : Int32, max_symbol : Int32, max_accuracy_log : Int32,
                             previous : DecodeTable?, frequencies : Slice(Int32),
-                            predefined : DecodeTable?) : EncodePlan?
+                            predefined : DecodeTable?) : PlanChoice?
     plan_for_encoder_impl(n, max_symbol, max_accuracy_log, predefined, previous, frequencies)
   end
 
   def self.plan_for_encoder(n : Int32, max_symbol : Int32, max_accuracy_log : Int32,
                             predefined : DecodeTable?, previous : DecodeTable?,
-                            frequencies : Slice(Int32)) : EncodePlan?
+                            frequencies : Slice(Int32)) : PlanChoice?
     plan_for_encoder_impl(n, max_symbol, max_accuracy_log, predefined, previous, frequencies)
   end
 
@@ -827,16 +836,20 @@ module Zstd::FSE
                                          max_accuracy_log : Int32,
                                          predefined : DecodeTable?,
                                          previous : DecodeTable?,
-                                         frequencies : Slice(Int32)) : EncodePlan?
+                                         frequencies : Slice(Int32)) : PlanChoice?
     return if n <= 0
+    return if max_symbol < 0 || max_accuracy_log < 5 || max_accuracy_log > 15
     distinct = 0
     first_symbol = -1
     ideal = 0.0
     total = n.to_f64
     limit = Math.min(max_symbol, frequencies.size - 1)
+    freq_array = Array(Int32).new(max_symbol + 1, 0)
     i = 0
     while i <= limit
       f = frequencies[i]
+      return if f < 0
+      freq_array[i] = f
       if f > 0
         distinct += 1
         first_symbol = i if first_symbol < 0
@@ -847,68 +860,45 @@ module Zstd::FSE
     return if distinct == 0
     if distinct == 1
       table = DecodeTable.rle(first_symbol)
-      return EncodePlan.new(MODE_RLE, table, nil, first_symbol, 0,
-        Slice(UInt32).empty, 8 + table.accuracy_log)
+      return PlanChoice.new(MODE_RLE, table, nil, first_symbol, 8 + table.accuracy_log)
     end
-    best : PlanCandidate? = nil
-    prev_codec : EncodeCodec? = nil
+    freq_view = Slice.new(freq_array.to_unsafe, freq_array.size)
+    best : PlanChoice? = nil
     if prev = previous
       codec = EncodeCodec.for(prev)
-      prev_codec = codec
-      if codec.direct? && codec.supports?(frequencies, max_symbol)
-        cost = prev.accuracy_log + codec.cross_entropy_bits(frequencies, max_symbol).ceil.to_i32
-        best = pick_candidate(best, PlanCandidate.new(MODE_REPEAT, prev, nil, nil, cost))
+      if codec.direct? && codec.supports?(freq_view, max_symbol)
+        cost = prev.accuracy_log + codec.cross_entropy_bits(freq_view, max_symbol).ceil.to_i32
+        best = pick_candidate(best, PlanChoice.new(MODE_REPEAT, prev, nil, nil, cost))
       end
     end
     if pre = predefined
       codec = EncodeCodec.for(pre)
-      if codec.direct? && codec.supports?(frequencies, max_symbol)
-        cost = pre.accuracy_log + codec.cross_entropy_bits(frequencies, max_symbol).ceil.to_i32
-        best = pick_candidate(best, PlanCandidate.new(MODE_PREDEFINED, pre, nil, nil, cost))
+      if codec.direct? && codec.supports?(freq_view, max_symbol)
+        cost = pre.accuracy_log + codec.cross_entropy_bits(freq_view, max_symbol).ceil.to_i32
+        best = pick_candidate(best, PlanChoice.new(MODE_PREDEFINED, pre, nil, nil, cost))
       end
     end
     if current = best
-      if current.mode == MODE_REPEAT && current.cost_bits.to_f64 <= ideal + 1024.0
-        return EncodePlan.new(MODE_REPEAT, current.table, nil, nil, 0,
-          Slice(UInt32).empty, current.cost_bits)
+      if current.cost_bits.to_f64 <= ideal + MIN_CUSTOM_COST_BITS
+        return current
       end
     end
-    freq_array = Array(Int32).new(max_symbol + 1, 0)
-    i = 0
-    while i <= limit
-      freq_array[i] = frequencies[i]
-      i += 1
+    # Evaluate the custom table at the same accuracy logs the exact
+    # planner tries (ideal log for the stream length plus the maximum)
+    # and cost every candidate with the same model: no early repeat
+    # shortcut and no zero-frequency boost spending current-block bits.
+    accuracy_logs(n, max_accuracy_log).each do |accuracy_log|
+      normalized = build_normalized(freq_array, accuracy_log, max_accuracy_log)
+      next unless normalized
+      description = write_table_description(normalized, accuracy_log)
+      table = DecodeTable.from_normalized(normalized, accuracy_log)
+      codec = EncodeCodec.for(table)
+      next unless codec.direct? && codec.supports?(freq_view, max_symbol)
+      cost = description.size * 8 + table.accuracy_log +
+             codec.cross_entropy_bits(freq_view, max_symbol).ceil.to_i32
+      best = pick_candidate(best, PlanChoice.new(MODE_FSE, table, description, nil, cost))
     end
-    if pc = prev_codec
-      prev_counts = pc.counts_array
-      size = freq_array.size
-      j = 0
-      while j < size
-        if freq_array[j] == 0 && j < prev_counts.size && prev_counts[j] > 0
-          freq_array[j] = 1
-        end
-        j += 1
-      end
-    end
-    normalized = build_normalized(freq_array, max_accuracy_log, max_accuracy_log)
-    unless normalized
-      if chosen = best
-        return EncodePlan.new(chosen.mode, chosen.table, chosen.description, chosen.rle_symbol,
-          0, Slice(UInt32).empty, chosen.cost_bits)
-      end
-      return
-    end
-    description = write_table_description(normalized, max_accuracy_log)
-    table = DecodeTable.from_normalized(normalized, max_accuracy_log)
-    codec = EncodeCodec.for(table)
-    if codec.supports?(frequencies, max_symbol)
-      custom_cost = description.size * 8 + table.accuracy_log +
-                    codec.cross_entropy_bits(frequencies, max_symbol).ceil.to_i32
-      best = pick_candidate(best, PlanCandidate.new(MODE_FSE, table, description, nil, custom_cost))
-    end
-    chosen = best || return
-    EncodePlan.new(chosen.mode, chosen.table, chosen.description, chosen.rle_symbol,
-      0, Slice(UInt32).empty, chosen.cost_bits)
+    best
   rescue ArgumentError
     nil
   rescue CorruptionError
@@ -961,7 +951,7 @@ module Zstd::FSE
       end
     end
 
-    best : PlanCandidate? = nil
+    best : PlanChoice? = nil
     if prev = previous
       best = pick_candidate(best, evaluate_candidate(codes, MODE_REPEAT, prev, 0, nil, nil))
     end
@@ -1018,8 +1008,8 @@ module Zstd::FSE
     raise ArgumentError.new("symbol #{code} absent from FSE table")
   end
 
-  private def self.pick_candidate(current : PlanCandidate?,
-                                  candidate : PlanCandidate?) : PlanCandidate?
+  private def self.pick_candidate(current : PlanChoice?,
+                                  candidate : PlanChoice?) : PlanChoice?
     return current unless candidate
     return candidate unless current
     candidate.cost_bits < current.cost_bits ? candidate : current
@@ -1078,88 +1068,49 @@ module Zstd::FSE
       # included -- reachable only when caller-supplied frequencies
       # disagree with the stream).
       fill_rle_updates(codes, first, updates)
-      best = PlanCandidate.new(MODE_RLE, table, nil, first, 8 + table.accuracy_log)
+      rle_best = PlanChoice.new(MODE_RLE, table, nil, first, 8 + table.accuracy_log)
       if prev = previous
         if candidate = evaluate_candidate(codes, MODE_REPEAT, prev, 0, nil, nil)
-          best = pick_candidate(candidate, best)
+          rle_best = pick_candidate(candidate, rle_best)
         end
       end
       if candidate = evaluate_candidate(codes, MODE_PREDEFINED, predefined, 0, nil, nil)
-        best = pick_candidate(best, candidate)
+        rle_best = pick_candidate(rle_best, candidate)
       end
-      if best.mode == MODE_RLE
+      if rle_best.mode == MODE_RLE
         return EncodePlan.new(MODE_RLE, table, nil, first, 0,
-          updates[0, codes.size - 1], best.cost_bits)
+          updates[0, codes.size - 1], rle_best.cost_bits)
       end
-      state, _ = EncodeCodec.for(best.table).encode_into(codes, updates)
-      return EncodePlan.new(best.mode, best.table, nil, nil, state,
-        updates[0, codes.size - 1], best.cost_bits)
+      state, _ = EncodeCodec.for(rle_best.table).encode_into(codes, updates)
+      return EncodePlan.new(rle_best.mode, rle_best.table, nil, nil, state,
+        updates[0, codes.size - 1], rle_best.cost_bits)
     end
     return if distinct < 2
-    ideal = 0.0
-    total = codes.size.to_f64
-    j = 0
-    while j <= max_symbol && j < frequencies.size
-      f = frequencies[j]
-      ideal += f.to_f64 * Math.log2(total / f.to_f64) if f > 0
-      j += 1
-    end
-    repeat_candidate : PlanCandidate? = nil
-    repeat_state = 0
+    best : PlanChoice? = nil
     if prev = previous
-      begin
-        codec = EncodeCodec.for(prev)
-        initial_state, update_bits = codec.encode_into(codes, updates)
-        cost = prev.accuracy_log + update_bits
-        repeat_candidate = PlanCandidate.new(MODE_REPEAT, prev, nil, nil, cost)
-        repeat_state = initial_state
-      rescue ArgumentError
-        repeat_candidate = nil
+      if candidate = evaluate_candidate(codes, MODE_REPEAT, prev, 0, nil, nil)
+        best = pick_candidate(best, candidate)
       end
     end
-    predefined_candidate = evaluate_candidate(codes, MODE_PREDEFINED, predefined, 0, nil, nil)
-    if repeat = repeat_candidate
-      # Keep the repeat shortcut only when repeat already beats the
-      # predefined candidate as well; otherwise evaluate the remaining
-      # candidates exactly.
-      if repeat.cost_bits.to_f64 <= ideal + 512.0 &&
-         (predefined_candidate.nil? || repeat.cost_bits <= predefined_candidate.cost_bits)
-        return EncodePlan.new(MODE_REPEAT, repeat.table, nil, nil, repeat_state,
-          updates[0, codes.size - 1], repeat.cost_bits)
-      end
+    best = pick_candidate(best, evaluate_candidate(codes, MODE_PREDEFINED, predefined, 0, nil, nil))
+    # Exact custom candidates across the same accuracy logs the
+    # generic path uses. The update buffer is not touched until the
+    # winning table is re-encoded below.
+    accuracy_logs(codes.size, max_accuracy_log).each do |accuracy_log|
+      candidate = custom_candidate_at_log(codes, frequencies, accuracy_log,
+        max_symbol, max_accuracy_log)
+      best = pick_candidate(best, candidate)
     end
-    best = pick_candidate(repeat_candidate, predefined_candidate)
-    if current = best
-      normalized = build_normalized(frequencies, max_accuracy_log, max_accuracy_log) || return
-      description = write_table_description(normalized, max_accuracy_log)
-      table = DecodeTable.from_normalized(normalized, max_accuracy_log)
-      codec = EncodeCodec.for(table)
-      # Repeat updates (when present) are already in `updates`; cost the
-      # custom candidate without overwriting them and only encode it when
-      # it wins, so a winning repeat is never re-encoded.
-      custom_update_bits = codec.cost_without_updates(codes)
-      custom_cost = description.size * 8 + table.accuracy_log + custom_update_bits
-      if custom_cost < current.cost_bits
-        custom_state, _ = codec.encode_into(codes, updates)
-        return EncodePlan.new(MODE_FSE, table, description, nil, custom_state,
-          updates[0, codes.size - 1], custom_cost)
-      end
-      if current.mode == MODE_REPEAT
-        return EncodePlan.new(MODE_REPEAT, current.table, nil, nil, repeat_state,
-          updates[0, codes.size - 1], current.cost_bits)
-      end
-      state, _ = EncodeCodec.for(current.table).encode_into(codes, updates)
-      return EncodePlan.new(MODE_PREDEFINED, current.table, nil, nil, state,
-        updates[0, codes.size - 1], current.cost_bits)
+    chosen = best || return
+    if chosen.mode == MODE_FSE
+      codec = EncodeCodec.for(chosen.table)
+      state, _ = codec.encode_into(codes, updates)
+      return EncodePlan.new(MODE_FSE, chosen.table, chosen.description, nil, state,
+        updates[0, codes.size - 1], chosen.cost_bits)
     end
-    normalized = build_normalized(frequencies, max_accuracy_log, max_accuracy_log) || return
-    description = write_table_description(normalized, max_accuracy_log)
-    table = DecodeTable.from_normalized(normalized, max_accuracy_log)
-    codec = EncodeCodec.for(table)
-    custom_state, custom_update_bits = codec.encode_into(codes, updates)
-    custom_cost = description.size * 8 + table.accuracy_log + custom_update_bits
-    EncodePlan.new(MODE_FSE, table, description, nil, custom_state,
-      updates[0, codes.size - 1], custom_cost)
+    state, _ = EncodeCodec.for(chosen.table).encode_into(codes, updates)
+    EncodePlan.new(chosen.mode, chosen.table, nil, nil, state,
+      updates[0, codes.size - 1], chosen.cost_bits)
   rescue ArgumentError
     nil
   rescue CorruptionError
@@ -1168,17 +1119,17 @@ module Zstd::FSE
 
   private def self.evaluate_candidate(codes : Slice(Int32), mode : Int32, table : DecodeTable,
                                       header_bits : Int32, description : Bytes?,
-                                      rle_symbol : Int32?) : PlanCandidate?
+                                      rle_symbol : Int32?) : PlanChoice?
     codec = EncodeCodec.for(table)
     update_bits = codec.cost_without_updates(codes)
     cost = header_bits + table.accuracy_log + update_bits
-    PlanCandidate.new(mode, table, description, rle_symbol, cost)
+    PlanChoice.new(mode, table, description, rle_symbol, cost)
   rescue ArgumentError
     nil
   end
 
   private def self.custom_candidate(codes : Slice(Int32), max_symbol : Int32,
-                                    max_accuracy_log : Int32) : PlanCandidate?
+                                    max_accuracy_log : Int32) : PlanChoice?
     frequencies = Array(Int32).new(max_symbol + 1, 0)
     distinct = 0
     codes.each do |code|
@@ -1187,7 +1138,7 @@ module Zstd::FSE
       distinct += 1 if frequencies[code] == 1
     end
     return if distinct < 2
-    best : PlanCandidate? = nil
+    best : PlanChoice? = nil
     accuracy_logs(codes.size, max_accuracy_log).each do |accuracy_log|
       candidate = custom_candidate_at_log(codes, frequencies, accuracy_log, max_symbol, max_accuracy_log)
       best = pick_candidate(best, candidate)
@@ -1197,7 +1148,7 @@ module Zstd::FSE
 
   private def self.custom_candidate_at_log(codes : Slice(Int32), frequencies : Array(Int32),
                                            accuracy_log : Int32, max_symbol : Int32,
-                                           max_accuracy_log : Int32) : PlanCandidate?
+                                           max_accuracy_log : Int32) : PlanChoice?
     normalized = build_normalized(frequencies, accuracy_log, max_accuracy_log)
     return unless normalized
     description = write_table_description(normalized, accuracy_log)
@@ -1562,13 +1513,18 @@ module Zstd::FSE
     size = 1 << accuracy_log
     total = 0
     last_nonzero = -1
+    nonzero = 0
     normalized.each_with_index do |count, i|
       raise ArgumentError.new("invalid FSE normalized count") if count < -1
       total += count == -1 ? 1 : count
-      last_nonzero = i if count != 0
+      if count != 0
+        last_nonzero = i
+        nonzero += 1
+      end
     end
     raise ArgumentError.new("FSE distribution sum mismatch") unless total == size
     raise ArgumentError.new("FSE distribution has no nonzero symbol") if last_nonzero < 0
+    raise ArgumentError.new("FSE distribution must have at least two symbols") if nonzero < 2
     nil
   end
 

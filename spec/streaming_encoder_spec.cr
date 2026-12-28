@@ -1659,7 +1659,7 @@ describe "zstd streaming encoder finalization latch" do
       assert_equal 0, encoder.pending_input_size, "abandon discards pending input"
       assert encoder.closed?, "encoder closed after abandon"
       assert encoder.finished?, "encoder finished after abandon"
-      assert_equal 5_u64, encoder.total_input_size, "abandon retains consumed total"
+      assert_equal 0_u64, encoder.total_input_size, "abandon clears consumed total"
       assert_end_input_rejected(prefix)
       assert_raises(Zstd::Error) { encoder.finish(Bytes.new(64)) }
       assert_raises(Zstd::Error) { encoder.feed("x".to_slice, Bytes.new(64)) }
@@ -2174,10 +2174,10 @@ describe "zstd streaming encoder repeat offsets" do
     frame_bytes = streaming_compress(data, input_chunk: 4096)
     assert_equal data, Zstd.decompress(frame_bytes), "ll0 roundtrip"
     sequences = zstd_repeat_offset_sequences(frame_bytes)
-    assert_equal([{8, 3, 8}, {8, 1, 8}, {0, 4131, 4128}, {0, 1, 8}, {0, 1, 4128}, {0, 1, 8}],
+    assert_equal([{8, 3, 8}, {8, 1, 8}, {0, 4067, 4064}, {0, 1, 8}, {0, 1, 4064}, {0, 1, 8}],
       sequences, "ll0 matches reuse repeat offsets")
     ll_zero = sequences.select { |seq| seq[0] == 0 }
-    assert_equal [4128, 8, 4128, 8], ll_zero.map { |seq| seq[2] }, "ll0 resolved offsets"
+    assert_equal [4064, 8, 4064, 8], ll_zero.map { |seq| seq[2] }, "ll0 resolved offsets"
   end
 
   it "handles zero literals under the r1 minus one rule" do
@@ -2297,7 +2297,7 @@ describe "zstd streaming encoder repeat offsets" do
     frame_bytes = streaming_compress(data, input_chunk: 4096)
     assert_equal data, Zstd.decompress(frame_bytes), "ratio roundtrip"
     sequences = zstd_repeat_offset_sequences(frame_bytes)
-    assert_equal [3, 1, 16131, 1, 1, 1], sequences.map { |seq| seq[1] },
+    assert_equal [3, 1, 16067, 1, 1, 1], sequences.map { |seq| seq[1] },
       "streaming ratio offset values"
     assert frame_bytes.size < 100,
       "repeat offsets keep periodic frame small (size=#{frame_bytes.size})"
@@ -2458,5 +2458,319 @@ describe "zstd streaming encoder full-range Huffman literals" do
     assert_equal data, Zstd.decompress(frame_bytes), "streaming raw-selection roundtrip"
     assert frame_bytes.size >= data.size - 64, "expected near-raw size-selection output"
     assert_equal data, zstd_cli_decompress(frame_bytes), "CLI raw-selection" if zstd_cli
+  end
+end
+
+class StreamingEncoderBoundsProbe < Zstd::StreamingEncoder
+  def ring_capacities : {Int32, Int32}
+    {data_ring_capacity, chain_ring_capacity}
+  end
+
+  def pending_input_id : UInt64
+    pending_input_object_id
+  end
+
+  def scratch_capacities : {Int32, Int32, Int32, Int32}
+    sequence_scratch_capacities
+  end
+end
+
+class StreamingEncoderFailWriteIO < IO
+  getter written : Int32 = 0
+  getter write_attempts : Int32 = 0
+
+  def initialize(@fail_after : Int32)
+    @buffer = IO::Memory.new
+  end
+
+  def read(slice : Bytes) : Int32
+    raise IO::Error.new("simulated read failure")
+  end
+
+  def write(slice : Bytes) : Nil
+    @write_attempts += 1
+    remaining = @fail_after - @written
+    if remaining > 0
+      take = Math.min(remaining, slice.size)
+      @buffer.write(slice[0, take])
+      @written += take
+      slice = slice[take, slice.size - take]
+      return if slice.empty?
+    end
+    raise IO::Error.new("simulated write failure after #{@written} bytes")
+  end
+
+  def data : Bytes
+    @buffer.to_slice.dup
+  end
+end
+
+module StreamingEncoderRegressionHelpers
+  # Streams *data* through *encoder* in 128 KiB chunks, discarding
+  # output into *outbuf*, and finishes the frame.
+  def se_stream_discard(encoder : Zstd::StreamingEncoder, data : Bytes,
+                        outbuf : Bytes, chunk_size : Int32 = Zstd::MAX_BLOCK_SIZE) : Nil
+    offset = 0
+    while offset < data.size
+      take = Math.min(chunk_size, data.size - offset)
+      chunk = data[offset, take]
+      while chunk.size > 0
+        result = encoder.feed(chunk, outbuf)
+        if result.input_consumed > 0
+          chunk = chunk[result.input_consumed, chunk.size - result.input_consumed]
+        end
+        flunk "stream made no progress" if result.input_consumed == 0 && result.output_written == 0
+      end
+      offset += take
+    end
+    loop do
+      result = encoder.finish(outbuf)
+      break if result.frame_complete?
+      flunk "finish made no progress" if result.output_written == 0
+    end
+    nil
+  end
+
+  def se_stream_collect(encoder : Zstd::StreamingEncoder, data : Bytes,
+                        chunk_size : Int32 = 4096, output_size : Int32 = 4096) : Bytes
+    collected = IO::Memory.new
+    offset = 0
+    while offset < data.size
+      take = Math.min(chunk_size, data.size - offset)
+      chunk = data[offset, take]
+      while chunk.size > 0
+        buffer = Bytes.new(output_size)
+        result = encoder.feed(chunk, buffer)
+        collected.write(buffer[0, result.output_written]) if result.output_written > 0
+        if result.input_consumed > 0
+          chunk = chunk[result.input_consumed, chunk.size - result.input_consumed]
+        end
+        flunk "stream made no progress" if result.input_consumed == 0 && result.output_written == 0
+      end
+      offset += take
+    end
+    do_finish(encoder, collected, output_size)
+    collected.to_slice.dup
+  end
+
+  def se_assert_failed_latch(encoder : Zstd::StreamingEncoder) : Nil
+    sentinel = Bytes.new(64) { 0xA5_u8 }
+    assert_raises(Zstd::Error) { encoder.feed("more".to_slice, sentinel) }
+    sentinel.each { |byte| assert_equal 0xA5_u8, byte, "failed feed left buffer untouched" }
+    assert_raises(Zstd::Error) { encoder.flush(sentinel) }
+    assert_raises(Zstd::Error) { encoder.finish(sentinel) }
+    assert_raises(Zstd::Error) { encoder.close(sentinel) }
+    assert_raises(Zstd::Error) { encoder.abandon }
+    output = IO::Memory.new
+    input = IO::Memory.new("more")
+    assert_raises(Zstd::Error) { encoder.feed("more".to_slice, output) }
+    assert_equal 0, output.size, "failed-latch IO feed wrote nothing"
+    assert_raises(Zstd::Error) { encoder.compress_to_io(input, output) }
+    assert_equal 0, input.pos, "failed-latch compress_to_io did not read input"
+    assert_equal 0, output.size, "failed-latch compress_to_io wrote nothing"
+    # The original input is never re-fed: retrying with a working output
+    # still raises without consuming/writing.
+    retry_out = Bytes.new(128) { 0x3C_u8 }
+    assert_raises(Zstd::Error) { encoder.feed("retry".to_slice, retry_out) }
+    retry_out.each { |byte| assert_equal 0x3C_u8, byte, "retry feed touched output" }
+  end
+end
+
+class Minitest::Spec
+  include StreamingEncoderRegressionHelpers
+end
+
+describe "zstd streaming encoder buffer reuse and allocation bounds (issues 80 and 97)" do
+  # GC.stats.total_bytes is process-wide; run with all other tests quiesced
+  # so allocation guards measure only this encoder.
+  exclusive!
+
+  it "records low allocation for sequence-dense streaming input" do
+    rng = Random.new(42_u64)
+    size = 512 * 1024
+    data = Bytes.new(size) { rng.rand(4).to_u8 }
+    outbuf = Bytes.new(300_000)
+    encoder = StreamingEncoderBoundsProbe.new(level: 3, checksum: true, window_size: 131_072_u64)
+    se_stream_discard(encoder, data, outbuf)
+    encoder.reset
+    scratch_before = encoder.scratch_capacities
+    assert scratch_before.all? { |cap| cap > 0 },
+      "persistent sequence scratch buffers were sized: #{scratch_before}"
+    limit = 4_u64 * size.to_u64
+    allocated = UInt64::MAX
+    4.times do |attempt|
+      GC.collect
+      before = GC.stats.total_bytes
+      se_stream_discard(encoder, data, outbuf)
+      after = GC.stats.total_bytes
+      delta = after >= before ? after - before : 0_u64
+      allocated = delta if delta < allocated
+      break if allocated <= limit
+      encoder.reset if attempt < 3
+    end
+    assert allocated <= limit,
+      "sequence-dense 512 KiB streaming allocated #{allocated} bytes (limit #{limit})"
+    assert_equal scratch_before, encoder.scratch_capacities,
+      "sequence scratch capacity reused across blocks (no per-block growth)"
+  end
+
+  it "reuses pending input and stays within ring bounds after warmup across 16 MiB" do
+    total_size = 16 * 1024 * 1024
+    rng = Random.new(97_u64)
+    data = Bytes.new(total_size) { rng.rand(256).to_u8 }
+    outbuf = Bytes.new(300_000)
+    encoder = StreamingEncoderBoundsProbe.new(level: 3, checksum: true)
+    se_stream_discard(encoder, data, outbuf)
+    encoder.reset
+    id_before = encoder.pending_input_id
+    limit = (total_size // 2).to_u64
+    allocated = UInt64::MAX
+    3.times do |attempt|
+      GC.collect
+      before = GC.stats.total_bytes
+      se_stream_discard(encoder, data, outbuf)
+      after = GC.stats.total_bytes
+      delta = after >= before ? after - before : 0_u64
+      allocated = delta if delta < allocated
+      break if allocated <= limit
+      encoder.reset if attempt < 2
+    end
+    id_after = encoder.pending_input_id
+    assert_equal id_before, id_after, "pending-input buffer object is reused"
+    assert allocated <= limit,
+      "16 MiB streaming allocated #{allocated} bytes post-warmup (limit #{limit})"
+    assert encoder.history_size <= encoder.window_size,
+      "history bounded by window after 16 MiB"
+  end
+
+  it "keeps pending-input identity stable and power-of-two ring bounds" do
+    probe = StreamingEncoderBoundsProbe.new(level: 1, checksum: true, window_size: 65_536_u64)
+    outbuf = Bytes.new(200_000)
+    first_id = probe.pending_input_id
+    data = Bytes.new(3 * 65_536) { |i| (i % 251).to_u8 }
+    se_stream_discard(probe, data, outbuf, chunk_size: 4096)
+    assert_equal first_id, probe.pending_input_id,
+      "pending input buffer reused (clear, not replace) across blocks"
+    data_ring, chain_ring = probe.ring_capacities
+    assert probe.history_size <= probe.window_size.to_i32,
+      "retained history never exceeds window"
+    assert data_ring >= probe.window_size.to_i32 + probe.effective_block_size,
+      "data ring covers window plus block"
+    assert data_ring <= 2 * (probe.window_size.to_i32 + probe.effective_block_size),
+      "data ring capacity is next power-of-two rounded (bounded by 2x)"
+    assert chain_ring <= probe.window_size.to_i32 * 2,
+      "chain ring capacity bounded by power-of-two of window"
+  end
+end
+
+describe "zstd streaming encoder IO failure contract and seal counters (issue 104)" do
+  it "latches failed state after feed IO write failure until reset" do
+    data = Bytes.new(140_000) { |i| (97 + (i % 7)).to_u8 }
+    encoder = Zstd::StreamingEncoder.new(checksum: true)
+    failing = StreamingEncoderFailWriteIO.new(4)
+    error = assert_raises(IO::Error) { encoder.feed(data, failing) }
+    assert_equal 4, failing.written, "partial write occurred before raising"
+    assert error.message.to_s.includes?("simulated write failure")
+    se_assert_failed_latch(encoder)
+    encoder.reset
+    frame = se_stream_collect(encoder, "recovered feed frame".to_slice)
+    assert_equal "recovered feed frame".to_slice, Zstd.decompress(frame),
+      "reset clears failed state and no consumed bytes leak"
+  end
+
+  it "latches failed state after flush IO write failure until reset" do
+    encoder = Zstd::StreamingEncoder.new(checksum: true)
+    encoder.feed("hello flush".to_slice, Bytes.new(1024))
+    failing = StreamingEncoderFailWriteIO.new(1)
+    assert_raises(IO::Error) { encoder.flush(failing) }
+    assert_equal 1, failing.written, "flush partial write"
+    se_assert_failed_latch(encoder)
+    encoder.reset
+    frame = se_stream_collect(encoder, "recovered flush frame".to_slice)
+    assert_equal "recovered flush frame".to_slice, Zstd.decompress(frame),
+      "reset after flush failure works"
+  end
+
+  it "latches failed state after finish IO write failure until reset" do
+    encoder = Zstd::StreamingEncoder.new(checksum: true)
+    encoder.feed("hello finish".to_slice, Bytes.new(1024))
+    failing = StreamingEncoderFailWriteIO.new(1)
+    assert_raises(IO::Error) { encoder.finish(failing) }
+    assert_equal 1, failing.written, "finish partial write"
+    se_assert_failed_latch(encoder)
+    encoder.reset
+    frame = se_stream_collect(encoder, "recovered finish frame".to_slice)
+    assert_equal "recovered finish frame".to_slice, Zstd.decompress(frame),
+      "reset after finish failure works"
+  end
+
+  it "latches failed state after close IO write failure until reset" do
+    encoder = Zstd::StreamingEncoder.new(checksum: true)
+    encoder.feed("hello close".to_slice, Bytes.new(1024))
+    failing = StreamingEncoderFailWriteIO.new(1)
+    assert_raises(IO::Error) { encoder.close(failing) }
+    assert_equal 1, failing.written, "close partial write"
+    se_assert_failed_latch(encoder)
+    encoder.reset
+    frame = se_stream_collect(encoder, "recovered close frame".to_slice)
+    assert_equal "recovered close frame".to_slice, Zstd.decompress(frame),
+      "reset after close failure works"
+  end
+
+  it "latches failed state after compress_to_io write failure until reset" do
+    data = Bytes.new(140_000) { |i| (97 + (i % 7)).to_u8 }
+    encoder = Zstd::StreamingEncoder.new(checksum: true)
+    input = IO::Memory.new(data)
+    failing = StreamingEncoderFailWriteIO.new(4)
+    assert_raises(IO::Error) { encoder.compress_to_io(input, failing) }
+    assert_equal 4, failing.written, "compress_to_io partial write"
+    se_assert_failed_latch(encoder)
+    encoder.reset
+    io_out = IO::Memory.new
+    encoder.compress_to_io(IO::Memory.new("recovered io"), io_out)
+    assert_equal "recovered io".to_slice, Zstd.decompress(io_out.to_slice.dup),
+      "reset after compress_to_io failure works"
+  end
+
+  it "zeroes counters and frame state on abandon and close seals" do
+    data = ("abcdefgh" * 1000).to_slice.dup
+    data2 = "fresh next frame payload".to_slice.dup
+
+    abandoned = Zstd::StreamingEncoder.new(checksum: true)
+    outbuf = Bytes.new(16_384)
+    abandoned.feed(data, outbuf)
+    abandoned.flush(outbuf)
+    assert abandoned.total_input_size > 0_u64, "input counted before abandon"
+    assert abandoned.total_output_size > 0_u64, "output counted before abandon"
+    abandoned.abandon
+    assert_equal 0_u64, abandoned.total_input_size, "abandon clears input counter"
+    assert_equal 0_u64, abandoned.total_output_size, "abandon clears output counter"
+    assert_equal 0, abandoned.history_size, "abandon clears history"
+    assert_equal({1, 4, 8}, abandoned.repeat_offsets, "abandon resets repeats")
+    assert_equal 0, abandoned.pending_input_size, "abandon clears pending input"
+    assert_equal 0, abandoned.pending_output_size, "abandon clears pending output"
+    abandoned.reset
+    reused = se_stream_collect(abandoned, data2)
+    fresh = se_stream_collect(Zstd::StreamingEncoder.new(checksum: true), data2)
+    assert_equal fresh, reused, "abandoned frame state does not leak after reset"
+    assert_equal data2, Zstd.decompress(reused), "reused frame decodes"
+
+    closed = Zstd::StreamingEncoder.new(checksum: true)
+    closed.feed(data, outbuf)
+    closed.flush(outbuf)
+    assert closed.total_input_size > 0_u64, "input counted before close"
+    assert closed.total_output_size > 0_u64, "output counted before close"
+    collected = IO::Memory.new
+    drain_close(closed, collected, 16_384)
+    assert closed.closed?, "close sealed"
+    assert_equal 0_u64, closed.total_input_size, "close seal clears input counter"
+    assert_equal 0_u64, closed.total_output_size, "close seal clears output counter"
+    assert_equal 0, closed.history_size, "close seal clears history"
+    assert_equal({1, 4, 8}, closed.repeat_offsets, "close seal resets repeats")
+    assert_equal 0, closed.pending_input_size, "close seal clears pending input"
+    assert_equal 0, closed.pending_output_size, "close seal clears pending output"
+    closed.reset
+    reused_close = se_stream_collect(closed, data2)
+    assert_equal fresh, reused_close, "closed frame state does not leak after reset"
   end
 end
