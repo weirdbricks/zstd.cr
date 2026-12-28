@@ -13,9 +13,27 @@ human-readable record and is not read by the workflow.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-27
+
+Maintenance release resolving the full MiMo review sweep (#77-#104)
+plus follow-up benchmark validation. Wire format is unchanged: frames
+remain standard zstd frames decodable by the `zstd` CLI and libzstd.
+Highlights include streaming frame-completion/adapter correctness,
+decoder allocation and dictionary-path performance, encoder plan
+caching and allocation reuse, release/CI/benchmark hygiene, and broad
+regression coverage (699 specs). Level 1 remains the fast scanner tier
+(with repeat-offset codes); levels 2-3 use the chain matcher for smaller
+frames at lower compression throughput. Follow-up validation restored
+decoder throughput after the bit-reader refactor (macro-expanded readers
+and a specialized seed-free sequence loop) and avoided materializing
+non-winning FSE planner tables.
+
 ### Added
 
 - Opt-in streaming and memory benchmarks (`bench/streaming.cr`, `just bench-streaming`; issue #75): release-mode throughput for streaming encode/decode across configured windows (including the default 8 MiB window) and multi-window streams, random/incompressible input, small-flush and flush-every-chunk/block patterns, checksum-disabled decode, and GC allocation/RSS measurements with graceful `n/a` fallbacks.
+- Streaming decoder completion latching (`FrameComplete` survives a final block that outlives the completing call) and `feed_one_frame`; libzstd `Dctx#decompress_stream` now stops per frame (issues #77, #78).
+- Shape-only `FSE::PlanChoice` planner contract, shared encoder/FSE plan caches keyed by frequencies and previous table (exact path also by code signature), and encoder parity/planning specs (issues #90, #101).
+- Duplicate `describe` scan (`scripts/check_describe.cr`) wired into pre-commit and CI (issue #100), plus decoder frame-atomicity, dictionary fast-path, repeat-offset matrix, parity, overflow, and conformance regression specs.
 
 ### Changed
 
@@ -26,10 +44,34 @@ human-readable record and is not read by the workflow.
   produces no partial writes for that frame (earlier complete frames in
   concatenated input are already written). Documentation now directs
   bounded-memory/incremental consumers to `Zstd::StreamingDecoder`.
+- `Zstd::LibZstd` adapter semantics: `Flush` accepted during a pending `End` drain, auto-reset after a completed `End`, per-frame `decompress_stream`, and `Dctx::Result` now includes `StreamingResult` predicates with `needs_input?` true only for `Hint` (issues #78, #94).
+- Low-level encoder effort: level 1 is the fast scanner tier with repeat-offset bookkeeping; levels 2-3 use the chain matcher with small depths so levels 1/2/3 are distinct and compress smaller (issue #89).
+- Performance and allocation work: streaming encoder reuses pending input, sequence scratch, and bit writer (issues #80, #97); streaming decoder decodes complete payloads directly from the caller slice and retains bounded input scratch (#97); one-shot decoder uses the packed dictionary sequence loop, atomic unknown-size growth, and normalized decoded-frame coordinates (#81, #82, #87); chain ring reuse and small-literal literal selection (#96); offset == window accepted consistently (#95).
+- CI runs specs with `CRYSTAL_WORKERS=4 --parallel 4`, scans describe names, and typechecks `bench/`, `benchmarks/`, and `scripts/` with warnings as errors; release checks use the same Crystal 1.10.0/1.22.2 matrix (issue #99). Benchmarks pin stock `-T<workers>`, pass `--check`, report MT sizes, and use warmup plus best-of-5 (issues #83, #98).
+- Release workflow creates releases with generated notes and updates existing releases via `gh release edit --verify-tag` only (issue #79); README/AGENTS document the updated contracts.
 
 ### Fixed
 
 - Release publication is gated on the test, lint, and format checks (issue #59): the release workflow runs `crystal spec`, the formatting check, and ameba before verifying the tag/version match and creating or updating the GitHub release, so a failing tag cannot publish a release.
+- Streaming decoder stalls and dropped tails are rejected (`required_input_size` shares one requirement source; `decompress_chunk` raises on unconsumed input), negative `max_size` is rejected eagerly, and open-frame one-shot rejection and default `max_window_size` are pinned (issues #85, #100, #104).
+- Encoder periodic 1-2 byte tails emit raw instead of invalid matches (#88), Int64 size/bitstream arithmetic prevents bare `OverflowError` near 2 GiB/256 MiB (#102), big-endian bitstream flush retains bits (#92), and word-copy capacity slack is documented and widened to 64 bytes (#91).
+- FSE/Huffman conformance: single-symbol FSE distributions are rejected, weight-FSE symbols are bounded by `max_bits`, and 12-bit formatted-dictionary Huffman trees are accepted (#93).
+- FSE planner compares repeat/predefined/custom at zero slack across ideal and max accuracy logs with bounded named constants (#90); dead FSE constants/methods, unreachable bitstream/frame-header branches, and unused decoder/dictionary helpers are removed (#101, #103).
+- Streaming encoder IO overloads latch a failed state so a raising `write` never re-feeds consumed input; `seal_closed`/`abandon` zero per-frame counters and re-init the checksum (#104).
+- Decoder throughput restored after the bit-reader refactor via macro-expanded shared bit readers and a dedicated seed-free plain sequence loop; streaming encoder/decoder benchmarks improved throughput and allocation.
+
+### Consumer pin (openrsync and other shard consumers)
+
+Pin the released tag in the consumer's `shard.yml`:
+
+```yaml
+dependencies:
+  zstd:
+    github: weirdbricks/zstd.cr
+    tag: v0.2.1
+```
+
+(or `version: ~> 0.2.1`; then `shards install`).
 
 ## [0.2.0] - 2026-12-27
 
@@ -409,6 +451,7 @@ dependencies:
 
 (or `version: ~> 0.1.0`; then `shards install`).
 
+[0.2.1]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.2.1
 [0.2.0]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.2.0
 [0.1.4]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.1.4
 [0.1.3]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.1.3
