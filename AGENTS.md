@@ -15,8 +15,10 @@ Hard constraints:
   format details.
 - Public API lives in `src/zstd.cr`; keep signatures compatible with it
   unless a task explicitly changes the API.
-- Library code targets Crystal `>= 1.10.0` (`shard.yml`). CI tests Crystal
-  `1.10.0` and `1.22.2`.
+- Library code targets Crystal `>= 1.10.0` (`shard.yml`). CI spec matrix
+  tests Crystal `1.19.0` and `1.22.2` (the minitest development fork
+  requires `Time::Instant` and `WaitGroup`), and a compile-only job checks
+  `src/zstd.cr` on Crystal `1.10.0`.
 
 ## Architecture
 
@@ -342,7 +344,8 @@ changes touching `.cr`, `shard.yml`, `shard.lock`, or `.ameba.yml`:
   --error-on-warnings`. Warnings are errors, so keep builds warning-free.
 
 CI runs the same describe-name scan and typecheck, and runs specs with
-`CRYSTAL_WORKERS=4 ... --parallel 4` on both Crystal 1.10.0 and 1.22.2.
+`CRYSTAL_WORKERS=4 ... --parallel 4` on Crystal 1.19.0 and 1.22.2; a
+compile-only job checks `src/zstd.cr` on Crystal 1.10.0.
 
 Formatting is enforced separately with `just format-check`.
 
@@ -524,8 +527,9 @@ Formatting is enforced separately with `just format-check`.
 
 Tags must be `v<version>` matching `version:` in `shard.yml` exactly; the
 release workflow (`.github/workflows/release.yml`, triggered on `v*` tag
-pushes) runs the test matrix (Crystal 1.22.2 and 1.10.0), lint, format,
-describe-name, and typecheck jobs and checks
+pushes) runs the spec matrix (Crystal 1.22.2 and 1.19.0), a Crystal
+1.10.0 source compile check, lint, format, describe-name, and typecheck
+jobs and checks
 `GITHUB_REF_NAME = v${version}` before creating or updating the GitHub
 release. Release notes are generated from commits at create time
 (`gh release create --verify-tag --generate-notes`); updating an existing

@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crystal: ["1.22.2", "1.10.0"]
+        crystal: ["1.22.2", "1.19.0"]
     container: crystallang/crystal:${{ matrix.crystal }}-alpine
     steps:
       - name: Check out repository
@@ -65,8 +65,18 @@ jobs:
             crystal build --no-codegen --warnings all --exclude-warnings lib --error-on-warnings "$entry" -o /dev/null
           done
 
+  compat:
+    name: Library compile (Crystal 1.10.0)
+    runs-on: ubuntu-latest
+    container: crystallang/crystal:1.10.0-alpine
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Compile library source
+        run: crystal build --no-codegen src/zstd.cr
+
   release:
-    needs: [checks, lint]
+    needs: [checks, lint, compat]
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
