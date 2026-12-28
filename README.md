@@ -431,7 +431,7 @@ Crystal API.
 The encoder favours a small, clear implementation over squeezing out
 the last byte: its output is always a valid standard frame. At the
 default level 3 its compressed sizes are slightly smaller than the
-stock CLI's on text-like data (about 5% at 64 KiB and 6.5% at 1 MiB
+stock CLI's on text-like data (about 15% at 64 KiB and 18% at 1 MiB
 in the fixtures below) and comparable on the other fixtures; higher
 levels are less tuned than libzstd's. Caveat: those comparisons use
 equal level *numbers*, but level meaning differs between zstd.cr and
@@ -464,17 +464,17 @@ on synthetic fixtures, not iso-effort ratio comparisons:
 
 | pattern | input | zstd.cr bytes | stock bytes | ratio | zstd.cr compress | stock compress | zstd.cr decompress | stock decompress |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| text-like | 65,536 | 10,131 | 10,663 | 0.1546x | 0.59ms | 2.60ms | 0.11ms | 1.94ms |
-| repetitive | 65,536 | 38 | 37 | 0.0006x | 0.07ms | 2.92ms | 0.05ms | 1.86ms |
-| random | 65,536 | 65,550 | 65,549 | 1.0002x | 0.26ms | 2.93ms | 0.01ms | 2.16ms |
-| zeros | 65,536 | 15 | 23 | 0.0002x | 0.01ms | 2.55ms | 0.02ms | 1.84ms |
-| text-like | 1,048,576 | 157,140 | 168,071 | 0.1499x | 7.71ms | 7.50ms | 1.16ms | 4.30ms |
-| repetitive | 1,048,576 | 117 | 121 | 0.0001x | 0.11ms | 4.71ms | 0.14ms | 3.53ms |
-| random | 1,048,576 | 1,048,613 | 1,048,610 | 1.0000x | 0.47ms | 6.22ms | 0.10ms | 5.00ms |
-| zeros | 1,048,576 | 45 | 51 | 0.0000x | 0.13ms | 4.94ms | 0.15ms | 3.59ms |
+| text-like | 65,536 | 9,051 | 10,663 | 0.1381x | 1.07ms | 2.50ms | 0.07ms | 1.71ms |
+| repetitive | 65,536 | 38 | 37 | 0.0006x | 0.08ms | 2.31ms | 0.01ms | 1.72ms |
+| random | 65,536 | 65,550 | 65,549 | 1.0002x | 0.03ms | 2.47ms | 0.01ms | 1.88ms |
+| zeros | 65,536 | 15 | 23 | 0.0002x | 0.01ms | 2.44ms | 0.02ms | 1.78ms |
+| text-like | 1,048,576 | 137,979 | 168,071 | 0.1316x | 10.23ms | 6.99ms | 0.79ms | 3.83ms |
+| repetitive | 1,048,576 | 117 | 121 | 0.0001x | 0.11ms | 3.96ms | 0.10ms | 3.15ms |
+| random | 1,048,576 | 1,048,613 | 1,048,610 | 1.0000x | 0.18ms | 5.79ms | 0.10ms | 4.02ms |
+| zeros | 1,048,576 | 45 | 51 | 0.0000x | 0.11ms | 4.45ms | 0.11ms | 3.27ms |
 
 At 1 MiB, zstd.cr's output is smaller than the CLI's on text-like data
-(6.5%), and its in-process decompression is faster on every fixture
+(17.9%), and its in-process decompression is faster on every fixture
 here; note that at small sizes the stock decompress times are dominated
 by CLI process startup and pipe transport rather than codec work, and
 the equal-level comparison is not on libzstd's level scale. These timings
@@ -491,11 +491,11 @@ for stock), so neither column is a codec-only measurement. Pass
 zstd.cr's opt-in `workers:` (default `-T4`), both compress sides run with
 checksum enabled (stock passes `--check`), and the output shows the MT
 frame sizes/ratios. On 16 MiB text-like data at level 3, zstd.cr's
-in-process single-thread call reaches ~136 MB/s compress and ~848 MB/s
-decompress versus ~285 MB/s and ~609 MB/s for the end-to-end
+in-process single-thread call reaches ~99 MB/s compress and ~1,491 MB/s
+decompress versus ~328 MB/s and ~627 MB/s for the end-to-end
 single-threaded CLI (`-T1`). With 4 workers (`-T4`) at level 1 on that
-fixture, zstd.cr compresses at ~1,340 MB/s versus ~701 MB/s for the
-stock CLI pinned to `-T4` (single-threaded: ~329 MB/s), producing one
+fixture, zstd.cr compresses at ~1,458 MB/s versus ~831 MB/s for the
+stock CLI pinned to `-T4` (single-threaded: ~386 MB/s), producing one
 standard frame; the MT frame is ~0.3% larger on this fixture because
 chunks use fresh history. These figures are regenerated on the current
 tree and are not isolated codec benchmarks (stock includes process/pipe
@@ -538,30 +538,32 @@ roundtrips are verified. Level 3 results:
 
 | pattern | input | zstd.cr bytes | libzstd bytes | zstd.cr compress | libzstd compress | zstd.cr decompress | libzstd decompress |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| text-like | 65,536 | 10,603 | 10,664 | 530.6 MB/s | 423.2 MB/s | 1299.4 MB/s | 856.2 MB/s |
-| repetitive | 65,536 | 38 | 38 | 10775.9 MB/s | 3980.9 MB/s | 8012.8 MB/s | 4562.0 MB/s |
-| random | 65,536 | 65,550 | 65,550 | 6443.3 MB/s | 3592.0 MB/s | 9058.0 MB/s | 9191.2 MB/s |
-| zeros | 65,536 | 15 | 24 | 9920.6 MB/s | 6313.1 MB/s | 9920.6 MB/s | 6578.9 MB/s |
-| text-like | 1,048,576 | 157,105 | 168,074 | 599.7 MB/s | 504.7 MB/s | 1455.8 MB/s | 1341.6 MB/s |
-| repetitive | 1,048,576 | 117 | 124 | 12804.1 MB/s | 4135.6 MB/s | 10373.4 MB/s | 4448.4 MB/s |
-| random | 1,048,576 | 1,048,613 | 1,048,613 | 7358.4 MB/s | 3816.8 MB/s | 11614.4 MB/s | 6553.1 MB/s |
-| zeros | 1,048,576 | 45 | 54 | 10183.3 MB/s | 3897.1 MB/s | 13477.1 MB/s | 8658.0 MB/s |
-| text-like | 16,777,216 | 2,444,595 | 2,685,806 | 582.9 MB/s | 466.3 MB/s | 1397.4 MB/s | 1207.6 MB/s |
-| repetitive | 16,777,216 | 1,438 | 1,565 | 10008.1 MB/s | 3427.4 MB/s | 7082.2 MB/s | 3475.5 MB/s |
-| random | 16,777,216 | 16,777,614 | 16,777,614 | 5769.9 MB/s | 2564.3 MB/s | 6475.4 MB/s | 4396.7 MB/s |
-| zeros | 16,777,216 | 526 | 535 | 8657.1 MB/s | 2763.8 MB/s | 7054.4 MB/s | 4732.3 MB/s |
+| text-like | 65,536 | 9,051 | 10,664 | 115.8 MB/s | 507.3 MB/s | 1313.0 MB/s | 1230.3 MB/s |
+| repetitive | 65,536 | 38 | 38 | 12019.2 MB/s | 4223.0 MB/s | 9469.7 MB/s | 3655.0 MB/s |
+| random | 65,536 | 65,550 | 65,550 | 4223.0 MB/s | 3834.4 MB/s | 8928.6 MB/s | 10964.9 MB/s |
+| zeros | 65,536 | 15 | 24 | 10080.6 MB/s | 6510.4 MB/s | 8445.9 MB/s | 7911.4 MB/s |
+| text-like | 1,048,576 | 137,979 | 168,074 | 101.7 MB/s | 509.6 MB/s | 1538.7 MB/s | 1344.8 MB/s |
+| repetitive | 1,048,576 | 117 | 124 | 11600.9 MB/s | 4073.3 MB/s | 9881.4 MB/s | 3728.6 MB/s |
+| random | 1,048,576 | 1,048,613 | 1,048,613 | 7485.0 MB/s | 3973.0 MB/s | 11947.4 MB/s | 6793.5 MB/s |
+| zeros | 1,048,576 | 45 | 54 | 9233.6 MB/s | 3320.1 MB/s | 13140.6 MB/s | 8143.3 MB/s |
+| text-like | 16,777,216 | 2,203,116 | 2,685,806 | 99.4 MB/s | 473.7 MB/s | 1490.0 MB/s | 1229.6 MB/s |
+| repetitive | 16,777,216 | 1,438 | 1,565 | 9967.0 MB/s | 3350.9 MB/s | 7401.2 MB/s | 3433.0 MB/s |
+| random | 16,777,216 | 16,777,614 | 16,777,614 | 5931.0 MB/s | 2541.5 MB/s | 6428.5 MB/s | 5066.5 MB/s |
+| zeros | 16,777,216 | 526 | 535 | 8961.1 MB/s | 2775.8 MB/s | 7172.6 MB/s | 4780.8 MB/s |
 
 Across all three sizes and four patterns, zstd.cr's geometric-mean time
 relative to didactic-drunk (values below 1 mean zstd.cr is faster) is
-0.54x compress and 0.71x decompress at level 1; 0.50x and 0.66x at
-level 3; and 0.25x and 0.64x at level 9. zstd.cr now leads the C binding
-on the compute-heavy text-like fixture (582.9 vs 466.3 MB/s compress and
-1397.4 vs 1207.6 MB/s decompress at level 3, 16 MiB); with reusable
+0.63x compress and 0.75x decompress at level 1; 0.8x and 0.68x at
+level 3; and 0.3x and 0.95x at level 9. zstd.cr is faster on most cells,
+including 16 MiB text-like decompression at level 3 (1490.0 vs 1229.6
+MB/s), while its level-2/3 chain matcher trades compression speed for
+smaller frames on text-like data (99.4 vs 473.7 MB/s compress at level
+3, 16 MiB, producing 2,203,116 vs 2,685,806 bytes). With reusable
 preallocated output buffers instead of the default per-call allocation,
-libzstd reaches ~481.8 MB/s compress and ~1,332.8 MB/s decompress on that
+libzstd reaches ~479.9 MB/s compress and ~1330.3 MB/s decompress on that
 fixture. zstd.cr wins repetitive, zeros, random, and most decompression
-cells; level-1 64 KiB text-like decompression is the only cell that can
-trail libzstd, and only within benchmark noise. See
+cells; small text-like level-1 compression/decompression and level-3
+text-like compression can trail libzstd. See
 `benchmarks/README.md` for the harnesses, CSV layout,
 and full level tables; `benchmarks/results/` is git-ignored.
 
