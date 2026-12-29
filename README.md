@@ -25,7 +25,7 @@ What you get:
 dependencies:
   zstd:
     github: weirdbricks/zstd.cr
-    tag: v0.2.2
+    tag: v0.2.3
 ```
 
 Then run `shards install`. Requires Crystal `>= 1.10.0`. See
@@ -514,6 +514,11 @@ verifies roundtrips and requires level 3 < level 2 < level 1 in size
 fixture it checks the speed bound only. It exits non-zero if either
 level is more than 4x slower than level 1, catching a regression back
 to the slow chain-matcher tier or unbounded long-match insertion.
+`just bench-streaming-history` (`bench/streaming_history.cr`) guards the
+streaming encoder's persistent hash chains (issue #106): on a text-like
+fixture it verifies roundtrips and requires default 8 MiB-window encoding
+to stay within 4x of 64 KiB-window encoding, catching a return to
+rebuilding the full retained history on every block.
 
 `just bench-streaming` (`bench/streaming.cr`) is an opt-in release-mode
 benchmark for the streaming paths, separate from the specs: it measures
@@ -586,6 +591,8 @@ just bench-compare   # vs the stock zstd CLI
 just bench-throughput # crystal run bench/throughput.cr --release (MB/s vs CLI)
 just bench-streaming # crystal run bench/streaming.cr --release (streaming/memory)
 just bench-incompressible # crystal run bench/incompressible.cr --release (random guard)
+just bench-default-level # crystal run bench/default_level.cr --release (default-level guard)
+just bench-streaming-history # crystal run bench/streaming_history.cr --release (streaming-history guard)
 just interop         # scripts/interop.cr — CLI interoperability specs
 ```
 

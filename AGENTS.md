@@ -314,6 +314,11 @@ Hard constraints:
   (each at least 1% below level 1); a repeating-4 KiB long-match fixture
   checks the speed bound without ratio requirements. It catches a return
   to the slow chain-matcher tier or unbounded long-match insertion.
+  `bench/streaming_history.cr` (`just bench-streaming-history`) guards
+  the streaming encoder's persistent hash chains (issue #106): default
+  8 MiB-window streaming encode must stay within 4x of 64 KiB-window
+  streaming encode on the same text-like input, catching a return to
+  per-block full-history reinsertion.
 - `scripts/interop.cr` runs the CLI interoperability specs
   (`crystal spec spec/interop_spec.cr`, warning + skips without the
   `zstd` CLI). Differential streaming verification beyond that lives
@@ -336,6 +341,7 @@ just bench-throughput # crystal run bench/throughput.cr --release (MB/s vs CLI)
 just bench-streaming  # crystal run bench/streaming.cr --release (streaming/memory)
 just bench-incompressible # crystal run bench/incompressible.cr --release (random guard)
 just bench-default-level # crystal run bench/default_level.cr --release (default-level guard)
+just bench-streaming-history # crystal run bench/streaming_history.cr --release (streaming-history guard)
 just interop         # ./scripts/interop.cr (runs spec/interop_spec.cr)
 ```
 

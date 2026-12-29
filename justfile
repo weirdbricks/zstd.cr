@@ -46,6 +46,9 @@ bench-incompressible:
 bench-default-level:
     crystal run bench/default_level.cr --release
 
+bench-streaming-history:
+    crystal run bench/streaming_history.cr --release
+
 interop:
     ./scripts/interop.cr
 

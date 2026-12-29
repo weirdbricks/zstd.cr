@@ -13,6 +13,36 @@ human-readable record and is not read by the workflow.
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-29
+
+Patch release adding a streaming-encoder history regression guard for
+issue #106 and documenting the persistent hash-chain behavior. The
+streaming encoder already keeps persistent circular history and hash
+chains across blocks/feed calls (issue #51), indexing only newly
+appended positions instead of rebuilding the full 8 MiB window per
+128 KiB block. No wire-format, API, or encoder behavior changes.
+
+### Added
+
+- `bench/streaming_history.cr` (`just bench-streaming-history`): release
+  guard verifying roundtrips and requiring default 8 MiB-window
+  streaming encode to stay within 4x of 64 KiB-window encode on
+  text-like input, catching a regression to per-block full-history
+  reinsertion (issue #106). README and AGENTS document the guard.
+
+### Consumer pin (openrsync and other shard consumers)
+
+Pin the released tag in the consumer's `shard.yml`:
+
+```yaml
+dependencies:
+  zstd:
+    github: weirdbricks/zstd.cr
+    tag: v0.2.3
+```
+
+(or `version: ~> 0.2.3`; then `shards install`).
+
 ## [0.2.2] - 2026-12-27
 
 Patch release restoring default-level (3) one-shot compression throughput
@@ -485,6 +515,7 @@ dependencies:
 
 (or `version: ~> 0.1.0`; then `shards install`).
 
+[0.2.3]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.2.3
 [0.2.2]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.2.2
 [0.2.1]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.2.1
 [0.2.0]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.2.0
