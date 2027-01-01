@@ -11,7 +11,8 @@ What you get:
   `Zstd.decompress`), plus writing decoded output straight to an `IO`.
 - Streaming encoder/decoder with bounded output buffers, so you can
   feed input in any chunk sizes and stop writing output whenever your
-  buffer fills up.
+  buffer fills up; the streaming encoder can also use multiple
+  `workers:` for parallel block compression.
 - Raw, RLE, and compressed blocks; Huffman-compressed literals; FSE
   sequence coding; repeat offsets; skippable and concatenated frames.
 - Optional xxHash64 content checksums, decompression limits, and raw
@@ -117,33 +118,67 @@ decoder.decompress_to_io(compressed, io)
 
 ### Multithreaded compression
 
-One-shot compression can opt into multiple Crystal `Thread` workers with
-`workers:` (default `1`, the unchanged single-threaded path):
+One-shot compression and the streaming encoder can opt into multiple
+Crystal `Thread` workers with `workers:` (default `1`, the unchanged
+single-threaded path; `StreamingEncoder#workers` exposes the value and
+`workers < 1` raises `ArgumentError`):
 
 ```crystal
 compressed = Zstd.compress(data, level: 1, workers: 4)
 encoder = Zstd::Encoder.new(level: 1, checksum: true, workers: 4)
+streamer = Zstd::StreamingEncoder.new(level: 3, checksum: true, workers: 4)
 ```
 
-The option is on `Zstd.compress` and `Zstd::Encoder`; the streaming
-encoder/decoder and `LibZstd` adapter stay single-threaded. Inputs smaller
-than two 128 KiB blocks (`262,144` bytes) always take the single-threaded
-path, so their output is byte-identical regardless of `workers`. Larger
-inputs are split deterministically for a given input and worker count:
-whole 128 KiB blocks are distributed across exactly
-`min(workers, total_blocks)` contiguous chunks in input order. Each chunk
-gets `total_blocks / jobs` blocks and the first `total_blocks % jobs`
+The option is on `Zstd.compress`, `Zstd::Encoder`, and
+`Zstd::StreamingEncoder`; `StreamingDecoder` and the `LibZstd` adapter
+stay single-threaded (`LibZstd` constructs its encoder with the default
+worker count). Inputs smaller than two 128 KiB blocks (`262,144` bytes)
+always take the single-threaded path, so their output is byte-identical
+regardless of `workers`; with a smaller configured streaming window the
+parallel threshold is `ceil(262,144 / effective_block_size)` blocks
+(at least two). In streaming mode, blocks below the threshold stay on
+the stateful single-thread path and produce output byte-identical to
+`workers: 1`.
+
+One-shot input is split deterministically for a given input and worker
+count: whole 128 KiB blocks are distributed across exactly
+`min(workers, total_blocks)` contiguous chunks in input order. Each
+chunk gets `total_blocks / jobs` blocks and the first `total_blocks % jobs`
 chunks get one extra block, so chunk sizes differ by at most one block.
 Each chunk is compressed as standalone zstd blocks (raw
 offset encodings, predefined/custom/RLE FSE tables, fresh LZ77 history;
 the first chunk may also seed matches from a configured dictionary), and
 the block payloads are concatenated under one standard frame header with
 the total content size, dictionary id, and a single checksum over the
-whole input. Output is therefore one normal frame decodable by
-`Zstd.decompress` and the `zstd` CLI, deterministic for a fixed worker
-count, and differs by worker count or from single-thread output only in
-the block encodings and chunk-boundary match history. `workers < 1`
-raises `ArgumentError`.
+whole input.
+
+The streaming encoder uses a reusable, lazily created worker pool that
+persists across `feed` calls within a frame and is stopped on
+`finish`/`close`/`abandon`/`reset` (no thread is spawned per tiny
+`feed`). Once at least the threshold block count is buffered, blocks
+are compressed as deterministic block-aligned chunks in input order.
+The first parallel batch is the threshold block count; subsequent
+batches hold `max(workers, threshold blocks)` blocks (at the default
+window, `workers` blocks), so buffered input/output and in-flight work
+stay bounded to O(`workers`) blocks — at most roughly `workers` blocks
+in flight. Each parallel chunk is encoded as standalone blocks (fresh
+LZ77 history per chunk, raw offset encodings (`offset + 3`), fresh
+sequence FSE tables per block with repeat-table mode disabled, no
+repeat-offset codes across chunk boundaries). The output is one standard
+stock zstd frame (unknown content size, non-single-segment, configured
+window descriptor, optional checksum over the whole input), decodable
+by `Zstd.decompress`, `StreamingDecoder`, and the stock `zstd` CLI.
+Output is deterministic for fixed `workers` and input chunking, differs
+by worker count (and from single-threaded output) in chunk boundaries
+and block encodings, and has somewhat different ratio — the same
+fresh-history caveat as one-shot parallel mode.
+
+A raw or formatted dictionary still seeds normal pre-parallel blocks,
+and seeds the first parallel chunk only when that chunk starts at frame
+offset 0 (the one-shot first-chunk policy); later chunks start with
+fresh empty history, so dictionary matches do not carry across later
+chunks. Formatted dictionary IDs and frame dictionary-ID emission are
+unchanged.
 
 ## Streaming
 
@@ -154,6 +189,14 @@ beyond one block plus the match window (the encoder's power-of-two
 history ring can round capacity up to at most 2× window + block,
 e.g. 16 MiB for the default 8 MiB window), and chunk boundaries can
 fall anywhere — even mid-header or mid-bitstream.
+
+With `StreamingEncoder.new(workers: N)` (`N > 1`) blocks above the
+parallel threshold are batched across a worker pool (see
+[Multithreaded compression](#multithreaded-compression)); pending
+output can then hold up to one parallel batch of blocks rather than a
+single block, so keep an output buffer of that scale or rely on the
+capped resume loop. `StreamingDecoder` and the `LibZstd` adapter remain
+single-threaded.
 
 The rhythm is the same on both sides: offer input, write out whatever
 came back, and check the result. If the output buffer filled up
@@ -226,10 +269,10 @@ How you end a streaming session matters:
 
 | Operation | Effect |
 | --- | --- |
-| encoder `feed` | Absorb input; encode each full block as it fills (`Last_Block = 0` only). Raises `Error` without consuming input once finalization has started (a capped `finish` emitted the final block). |
-| encoder `flush` | Emit buffered input as a non-final block right away; frame and state carry on, so the receiver can consume those bytes immediately. Raises `Error` without writing once finalization has started. |
+| encoder `feed` | Absorb input; encode each full block as it fills (`Last_Block = 0` only), or parallel batches of whole blocks when `workers > 1` and the threshold is reached. Raises `Error` without consuming input once finalization has started (a capped `finish` emitted the final block). |
+| encoder `flush` | Emit buffered input as a non-final block right away (in parallel mode, any buffered parallel batch as non-final blocks); frame and state carry on, so the receiver can consume those bytes immediately. Raises `Error` without writing once finalization has started. |
 | encoder `finish` | Write the final block (and checksum, if enabled). The frame is complete; `reset` before reuse. Under a capped output buffer the final block may be emitted before all output drains (`NeedMoreOutput`): finalization is latched from that point, so repeat `finish` until `FrameComplete`. |
-| encoder `close` | Flush buffered input as a non-final block, drain it, and seal the frame *without* a final block or checksum. Once fully drained (`closed?`, `Status::Closed`), the emitted bytes are a valid open (unterminated) frame prefix decodable by the streaming decoder's `end_input`. A capped call returning `NeedMoreOutput` has not delivered its flushed block yet; keep calling until `closed?` before treating the bytes as a prefix. If a capped `finish` already emitted the final block and is draining, `close` drains that finish and returns `FrameComplete` instead of open-sealing the finalized frame. |
+| encoder `close` | Flush buffered input as a non-final block or blocks (including any buffered parallel batch), drain it, and seal the frame *without* a final block or checksum. Once fully drained (`closed?`, `Status::Closed`), the emitted bytes are a valid open (unterminated) frame prefix decodable by the streaming decoder's `end_input`. A capped call returning `NeedMoreOutput` has not delivered its flushed block(s) yet; keep calling until `closed?` before treating the bytes as a prefix. If a capped `finish` already emitted the final block and is draining, `close` drains that finish and returns `FrameComplete` instead of open-sealing the finalized frame. |
 | encoder `abandon` | Cancel immediately *without* emitting anything further: discard buffered input and any undrained pending output, with no final block or checksum. Not prefix-preserving: previously delivered bytes may end mid-header, mid-block, or mid-checksum (whenever an earlier call returned `NeedMoreOutput` with pending output undrained), so the decoder's `end_input` rejects them as truncated. Only a fully drained `close` guarantees a decodable open prefix. Abandoning while a capped `finish` is draining still cancels: it discards the undrained tail and reports `Closed`. |
 | decoder `finish` | Strict: the stream must hold complete frames. Raises `CorruptionError` on an open frame, truncation, partial checksum, or empty input. |
 | decoder `end_input` / `close` | Lenient: accepts an open frame that ends exactly at a block boundary, reporting `Status::OpenEnded`. Still rejects empty streams and truncated headers/blocks/checksums, including partially delivered bytes left by `abandon`. Actual decoded output is capped incrementally by `max_size`; a declared frame content size above the remaining budget is rejected with `LimitError` once a final block completes the frame, not for an open prefix. Declared frame content sizes are accepted across the full `UInt64` range; only actual decoded output is checked incrementally against them, the budget, and the window. |
@@ -275,7 +318,9 @@ getters, e.g. `pending_output_size`, `history_size`, and on the
 encoder `window_size` (1 KiB–8 MiB, default 8 MiB, via `window_size:`
 or `window_log:`), `repeat_offsets`, and `total_input_size` /
 `total_output_size`. These frame counters reset when a frame is sealed
-by `reset`, `close`, or `abandon`. The `feed_into` / `flush_into` /
+by `reset`, `close`, or `abandon`. With `workers > 1`,
+`pending_output_size` can cover up to one parallel batch of blocks
+rather than a single block. The `feed_into` / `flush_into` /
 `finish_into` / `close_into` variants take an explicit per-call output
 cap smaller than the buffer, and `IO` overloads (`feed(input, io)`,
 `compress_to_io(input, output, chunk_size:)`) stream without you
@@ -291,6 +336,11 @@ across blocks (inserting only newly appended positions, bounded by the
 declared window), and falls back to raw blocks for incompressible or
 unprofitable blocks just like the one-shot encoder; history, repeat
 offsets, and previous-block FSE tables still reset per frame as above.
+Parallel chunks (`workers > 1`) instead use fresh history, raw offset
+encodings, no repeat-offset codes across chunk boundaries, and no
+repeat FSE tables across chunks; pre-parallel blocks and the first
+parallel chunk when it starts at frame offset 0 may seed from a
+dictionary, later chunks do not.
 
 ## Dictionaries
 
@@ -305,6 +355,11 @@ Pass `dictionary:` (a `Bytes?`) to `Zstd.compress`/`decompress`, the
   carries a dictionary ID, Huffman/FSE tables, and initial repeat
   offsets. Decoders seed per-frame state from these; encoders seed
   history and emit the dictionary ID.
+
+With `workers > 1`, a dictionary seeds normal pre-parallel blocks and
+only the first parallel chunk when it starts at frame offset 0; later
+chunks have fresh empty history, so dictionary matches do not carry
+across later chunks. Formatted dictionary ID emission is unchanged.
 
 A frame declaring a nonzero dictionary ID requires a formatted
 dictionary with the matching ID (`CorruptionError` on mismatch,
@@ -426,6 +481,7 @@ Crystal API.
 | xxHash64 content checksum | Verified when enabled | Optional, on by default |
 | Dictionaries (raw and formatted) | Yes | Yes |
 | Streaming, bounded output | `StreamingDecoder` | `StreamingEncoder`, plus `compress_to_io` |
+| Multithreaded compression | — (single-threaded) | `Encoder` / `Zstd.compress` and `StreamingEncoder` with `workers:`; `LibZstd` stays single-threaded |
 | Open (never-finalized) frames | `end_input`/`close` → `OpenEnded` | `flush`, `close`, `abandon` |
 
 The encoder favours a small, clear implementation over squeezing out

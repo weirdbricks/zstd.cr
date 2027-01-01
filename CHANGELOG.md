@@ -13,6 +13,32 @@ human-readable record and is not read by the workflow.
 
 ## [Unreleased]
 
+### Added
+
+- Multithreaded streaming compression (issue #107):
+  `Zstd::StreamingEncoder.new(..., workers: N)` (default `1`, getter
+  `#workers`, `workers < 1` raises `ArgumentError`) compresses blocks
+  across a reusable lazily created pool of Crystal `Thread` workers once
+  at least the parallel threshold (`PARALLEL_MIN_SIZE` = two 128 KiB
+  blocks, `262,144` bytes; scaled to `ceil(262144 /
+  effective_block_size)` blocks for smaller configured windows) is
+  buffered. `workers: 1` and sub-threshold inputs keep the existing
+  stateful single-thread path with byte-identical output; parallel
+  batches are deterministic block-aligned chunks in input order (first
+  batch the threshold count, later batches `max(workers, threshold
+  blocks)` blocks, bounding buffered input/output to O(workers) blocks)
+  encoded as standalone blocks under one standard stock zstd frame
+  decodable by `Zstd.decompress`, `StreamingDecoder`, and the `zstd`
+  CLI. Existing streaming status/backpressure/open-frame/rsync and
+  dictionary behavior is preserved (a dictionary seeds only the first
+  parallel chunk when it starts at frame offset 0; later chunks have
+  fresh history; formatted dictionary-ID emission is unchanged).
+  `StreamingDecoder` and the `LibZstd` adapter remain single-threaded.
+  Added `spec/streaming_multithreading_spec.cr` and documented the
+  option, threshold, pool, memory bounds, caveats, and dictionary
+  seeding in README (`Multithreaded compression`, `Streaming`, and
+  `Dictionaries`) and `AGENTS.md`.
+
 ## [0.2.3] - 2026-12-29
 
 Patch release adding a streaming-encoder history regression guard for

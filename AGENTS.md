@@ -97,9 +97,11 @@ Hard constraints:
   Crystal `Thread` using standalone blocks (raw offset values, no
   repeat FSE tables, fresh history; first chunk may seed dictionary),
   block streams concatenated under one standard frame header with total
-  FCS/dictionary id and one whole-input checksum. Streaming/LibZstd
-  remain single-threaded. Dictionary-free one-shot inputs >= 64 KiB at
-  levels 1-3 use the fast scanner tier (with repeat-offset codes);
+  FCS/dictionary id and one whole-input checksum. `StreamingDecoder` and
+  the `LibZstd` adapter remain single-threaded; `StreamingEncoder` has
+  its own opt-in `workers:` pooling (below). Dictionary-free one-shot
+  inputs >= 64 KiB at levels 1-3 use the fast scanner tier (with
+  repeat-offset codes);
   levels 2-3 tune interior match insertion (`fast_dense_match_limit`:
   every-byte insertion for matches up to 12/18 bytes, bounded
   three-point insertion for longer matches) so levels 1/2/3 are
@@ -118,7 +120,8 @@ Hard constraints:
   write errors; `seal_closed`/`abandon` zero per-frame counters and
   re-init xxh. Specs: `spec/multithreading_spec.cr`,
   `spec/encoder_parity_spec.cr`, `spec/encoder_planning_spec.cr`,
-  `spec/encoder_fast_tier_spec.cr`.
+  `spec/encoder_fast_tier_spec.cr`,
+  `spec/streaming_multithreading_spec.cr`.
 - `src/zstd/streaming_status.cr` shared streaming status vocabulary
   (issue #11): `Zstd::StreamingResult` module included by both
   `StreamingEncoder::Result` and `StreamingDecoder::Result`. Unified
@@ -216,7 +219,44 @@ Hard constraints:
   output, `close` drains the pending finish and returns `FrameComplete`
   instead of open-sealing, and `abandon` still cancels (discards the
   undrained tail, returns `Closed`); only `finish` drains or `reset`
-  clears the state. Self-contained block/FSE/
+  clears the state. Opt-in streaming multithreading (issue #107):
+  `StreamingEncoder.new(..., workers: N)` defaults to 1 (getter
+  `#workers`; `workers < 1` raises `ArgumentError`) and keeps the
+  existing stateful single-thread path with byte-identical output. With
+  `workers > 1`, below the parallel threshold
+  (`PARALLEL_MIN_SIZE = MAX_BLOCK_SIZE * 2 = 262,144` bytes; with a
+  smaller configured window it is `ceil(262144 / effective_block_size)`
+  blocks, at least two) output is still byte-identical to `workers: 1`.
+  Once the threshold block count is buffered, blocks are compressed
+  across a reusable lazily created `ParallelWorkerPool` of Crystal
+  `Thread`s persisted across `feed` calls within a frame and stopped on
+  `finish`/`close`/`abandon`/`reset` (no thread per tiny feed) in
+  deterministic block-aligned chunks in input order. First parallel
+  batch is the threshold block count; later batches hold
+  `max(workers, threshold blocks)` blocks (default window: `workers`),
+  bounding buffered input/output and in-flight work to O(workers)
+  blocks. Each chunk is encoded as standalone blocks: fresh LZ77
+  history, raw offset encodings (`offset + 3`), fresh sequence FSE
+  tables per block with repeat-table mode disabled, no repeat-offset
+  codes across chunk boundaries. Output is one standard stock frame
+  (unknown content size, non-single-segment, configured window
+  descriptor, optional checksum over all input), decodable by
+  `Zstd.decompress`/`StreamingDecoder`/CLI; deterministic for fixed
+  workers and input chunking, differs by worker count and from
+  single-threaded output in chunk boundaries/encodings with somewhat
+  different ratio (same caveat as one-shot parallel mode). The
+  streaming contract is preserved (`feed`/`flush`/`finish`/`close`/
+  `abandon` status semantics, capped backpressure, resume
+  cursor/prefix behavior, open frames via `flush`/`close`, rsync
+  `MAX_DATA_COUNT` chunks with per-file flush); pending output can
+  hold up to one parallel batch of blocks rather than one block. A raw
+  or formatted dictionary seeds normal pre-parallel blocks and seeds
+  the first parallel chunk only when that chunk starts at frame offset
+  0 (one-shot first-chunk policy); later chunks have fresh empty
+  history, so dictionary matches do not carry across later chunks, and
+  formatted dictionary-ID/frame emission is unchanged. `Zstd::LibZstd`
+  constructs `StreamingEncoder` with default `workers: 1` and stays
+  single-threaded. Self-contained block/FSE/
   Huffman emission duplicated from `encoder.cr`.
 - `src/zstd/streaming_decoder.cr` incremental streaming decoder
   (`StreamingDecoder` feed/next_output/finish/end_input/close state
@@ -280,6 +320,12 @@ Hard constraints:
   differentially tests streaming (incl. flush/open-frame bytes)
   against the `zstd` CLI; it skips without the CLI, and all
   CLI-dependent specs honor `ZSTD_SKIP_CLI=1` through `zstd_cli`.
+- `spec/streaming_multithreading_spec.cr` streaming encoder `workers:`
+  specs (issue #107): default/single-thread and sub-threshold
+  byte-identical output, `workers < 1` `ArgumentError`, parallel
+  roundtrips/CLI interop, bounded pending-output batches, flush/close
+  open-frame compatibility, pool reuse/reset, and dictionary
+  first-chunk seeding.
 - `spec/openrsync_wire_spec.cr` openrsync wire contract (issue #16):
   one persistent context across files, `MAX_DATA_COUNT` (16,383-byte)
   chunking, `flush` after each file, never-finalized open frames,

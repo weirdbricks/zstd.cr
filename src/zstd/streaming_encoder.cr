@@ -75,14 +75,27 @@ module Zstd
   # encoder's only retained output is the not-yet-delivered pending
   # block, held in an internal `IO::Memory` that grows to one block
   # (at most `effective_block_size` bytes plus frame overhead) and is
-  # reused across drains until it empties. Input is taken by slice
+  # reused across drains until it empties. With `workers > 1` the
+  # pending output can instead hold one parallel batch (up to
+  # `max(workers, threshold blocks)` blocks). Input is taken by slice
   # reference but copied into the reusable pending-input buffer as it is
   # consumed; the buffer is cleared (not reallocated) after each encoded
-  # block, and sequence/entropy scratch buffers and the block-build IO
-  # are reused across blocks, so callers may reuse or mutate their input
-  # slice as soon as a call returns. The `max_output` overloads and the
-  # `IO` overloads keep the same contract; the `IO` overloads additionally
-  # use a bounded internal scratch buffer.
+  # block (or parallel batch), and sequence/entropy scratch buffers and
+  # the block-build IO are reused across blocks, so callers may reuse or
+  # mutate their input slice as soon as a call returns. The `max_output`
+  # overloads and the `IO` overloads keep the same contract; the `IO`
+  # overloads additionally use a bounded internal scratch buffer.
+  #
+  # With `workers > 1` (see `#workers`) the encoder buffers until the
+  # parallel threshold (`PARALLEL_MIN_SIZE` bytes, scaled to whole
+  # blocks for a smaller configured window) is reached, then compresses
+  # deterministic block-aligned chunks on a reusable pool of Crystal
+  # `Thread` workers persisted across `feed` calls within a frame and
+  # stopped on `finish`/`close`/`abandon`/`reset`. Parallel chunks are
+  # standalone blocks (fresh LZ77 history per chunk, raw offsets, fresh
+  # sequence FSE tables per block, no repeat offsets across chunk
+  # boundaries) inside the same standard frame. Below the threshold
+  # output stays byte-identical to `workers: 1`.
   #
   # ## IO overload failure semantics
   #
@@ -96,7 +109,9 @@ module Zstd
   # The three operations mirror the usual streaming state machine:
   #
   # * `feed` ("continue") absorbs input, encoding a block whenever a full
-  #   128 KiB block has accumulated. Input that does not fit (because the
+  #   128 KiB block has accumulated (with `workers > 1`, a deterministic
+  #   batch of whole blocks once the parallel threshold is buffered).
+  #   Input that does not fit (because the
   #   output buffer filled) is not consumed; the caller re-offers the
   #   unconsumed remainder, starting at `result.resume_input_offset`.
   # * `flush` ends the current block at a partial boundary
@@ -287,7 +302,21 @@ module Zstd
     # bytes), after rounding any requested `window_size`/`window_log`
     # up to the nearest representable window descriptor value.
     getter window_size : UInt64
+    # Number of compression workers. `1` (the default) keeps the
+    # single-threaded path and byte-identical output. Values above 1
+    # encode whole blocks in parallel once at least two 128 KiB blocks
+    # (`PARALLEL_MIN_SIZE`) are buffered, using a reusable worker pool
+    # and deterministic block-aligned chunks in input order. Parallel
+    # chunks are encoded as standalone blocks (fresh LZ77 history per
+    # chunk, raw offset encodings, no repeat FSE table modes) inside the
+    # same standard frame.
+    getter workers : Int32
 
+    @parallel_active : Bool
+    @parallel_first_batch : Bool
+    @parallel_pool : ParallelWorkerPool?
+    @frame_emitted_input : UInt64
+    @standalone_blocks : Bool
     @incomp_seen : Array(UInt64)?
     @dictionary_seed : Bytes
     @data_ring : Bytes
@@ -304,12 +333,13 @@ module Zstd
     @io_scratch : Bytes
     @io_input_scratch : Bytes
 
-    HASH_LOG         = 16
-    HASH_SIZE        = 1 << HASH_LOG
-    WINDOW_SIZE      = 8 * 1024 * 1024
-    MAX_MATCH_LENGTH = 131_074
-    IO_CHUNK_SIZE    =    8192
-    DEFAULT_IO_CHUNK =   16384
+    HASH_LOG          = 16
+    HASH_SIZE         = 1 << HASH_LOG
+    WINDOW_SIZE       = 8 * 1024 * 1024
+    MAX_MATCH_LENGTH  = 131_074
+    IO_CHUNK_SIZE     =    8192
+    DEFAULT_IO_CHUNK  =   16384
+    PARALLEL_MIN_SIZE = MAX_BLOCK_SIZE * 2
     # Smallest window the RFC 8878 window descriptor can represent
     # (exponent 0, mantissa 0).
     MIN_WINDOW_SIZE = 1024_u64
@@ -443,6 +473,151 @@ module Zstd
       end
     end
 
+    private struct ParallelChunk
+      getter index : Int32
+      getter data : Bytes
+      getter? final_block : Bool
+      getter dictionary_seed : Bytes?
+
+      def initialize(@index : Int32, @data : Bytes, @final_block : Bool,
+                     @dictionary_seed : Bytes?)
+      end
+    end
+
+    private class ParallelSpinLock
+      def initialize
+        @locked = Atomic(Int32).new(0)
+      end
+
+      def synchronize(&)
+        while @locked.swap(1) != 0
+          Thread.yield
+        end
+        begin
+          yield
+        ensure
+          @locked.set(0)
+        end
+      end
+    end
+
+    private class ParallelWorkerPool
+      @lock = ParallelSpinLock.new
+      @jobs = Array(ParallelChunk).new
+      @results = Array(Bytes?).new(0, nil)
+      @errors = Array(Exception?).new(0, nil)
+      @next_job = 0
+      @completed = 0
+      @shutdown = false
+      @threads : Array(Thread)
+
+      def initialize(level : Int32, window_size : UInt64, worker_count : Int32)
+        @threads = [] of Thread
+        encoders = Array(StreamingEncoder).new(worker_count) do
+          StreamingEncoder.new(level: level, checksum: false, window_size: window_size)
+        end
+        encoders.each do |encoder|
+          @threads << Thread.new { worker_loop(encoder) }
+        end
+      end
+
+      private def worker_loop(encoder : StreamingEncoder) : Nil
+        loop do
+          job : ParallelChunk? = nil
+          stop = false
+          @lock.synchronize do
+            stop = @shutdown
+            if @next_job < @jobs.size
+              job = @jobs[@next_job]
+              @next_job += 1
+            end
+          end
+          if current = job
+            result : Bytes? = nil
+            error : Exception? = nil
+            begin
+              result = encoder.encode_parallel_chunk(current.data,
+                current.final_block?, current.dictionary_seed)
+            rescue ex
+              error = ex
+            end
+            @lock.synchronize do
+              @results[current.index] = result
+              @errors[current.index] = error
+              @completed += 1
+            end
+          elsif stop
+            break
+          else
+            Thread.sleep(0.0002.seconds)
+          end
+        end
+      end
+
+      def run(chunks : Array(ParallelChunk)) : Array(Bytes)
+        return [] of Bytes if chunks.empty?
+        @lock.synchronize do
+          @jobs = chunks
+          @results = Array(Bytes?).new(chunks.size, nil)
+          @errors = Array(Exception?).new(chunks.size, nil)
+          @next_job = 0
+          @completed = 0
+        end
+        loop do
+          done = false
+          @lock.synchronize { done = @completed >= chunks.size }
+          break if done
+          Thread.sleep(0.0001.seconds)
+        end
+        outputs = Array(Bytes).new(chunks.size)
+        first_error : Exception? = nil
+        @lock.synchronize do
+          chunks.size.times do |i|
+            if ex = @errors[i]
+              first_error ||= ex
+            else
+              outputs << (@results[i] || Bytes.empty)
+            end
+          end
+        end
+        raise first_error if first_error
+        outputs
+      end
+
+      def stop : Nil
+        @lock.synchronize { @shutdown = true }
+        @threads.each(&.join)
+        @threads.clear
+      end
+    end
+
+    # Deterministic partition of *block_count* whole/partial blocks
+    # across worker jobs. Up to two blocks use `min(workers,
+    # block_count)` one-block chunks; larger batches keep one job in
+    # reserve so at least one chunk spans blocks, making chunk
+    # boundaries depend on the worker count while staying within
+    # `workers` blocks per batch.
+    protected def self.parallel_chunk_ranges_for_blocks(block_count : Int32,
+                                                        workers : Int32) : Array(Tuple(Int32, Int32))
+      return [] of Tuple(Int32, Int32) if block_count <= 0
+      jobs = if workers <= 2 || block_count <= 2
+               Math.min(workers, block_count)
+             else
+               Math.min(workers - 1, block_count)
+             end
+      jobs = 1 if jobs < 1
+      base = block_count // jobs
+      remainder = block_count % jobs
+      ranges = [] of Tuple(Int32, Int32)
+      block = 0
+      jobs.times do |idx|
+        count = base + (idx < remainder ? 1 : 0)
+        ranges << {block, count}
+        block += count
+      end
+      ranges
+    end
+
     # Creates an encoder for a new frame.
     #
     # *level* selects match-search effort (same range as `Encoder`:
@@ -469,14 +644,28 @@ module Zstd
     # input only). Only the last `window_size` bytes are usable.
     # `reset` re-seeds it for the next frame; `close`/`abandon` clear
     # the live history until `reset`.
+    #
+    # *workers* (default `1`) keeps the single-threaded path and output
+    # byte-identical. With `workers > 1`, once at least two whole
+    # blocks (`PARALLEL_MIN_SIZE`, 262,144 bytes at the default block
+    # size) are buffered, blocks are compressed across a reusable pool
+    # of Crystal `Thread` workers using deterministic block-aligned
+    # chunks in input order; batched blocks are a bounded multiple of
+    # `workers` blocks. A dictionary seeds only the first chunk when it
+    # starts the frame (the same policy as one-shot parallel mode).
+    # `workers < 1` raises `ArgumentError`.
     def initialize(@level : Int32 = DEFAULT_LEVEL, @checksum : Bool = true,
                    window_size : UInt64? = nil, window_log : Int32? = nil,
                    dictionary : Bytes? = nil,
-                   parsed_dictionary : Dictionary? = nil)
+                   parsed_dictionary : Dictionary? = nil,
+                   @workers : Int32 = 1)
       @parsed_dictionary = parsed_dictionary || Dictionary.parse(dictionary)
       @dictionary = @parsed_dictionary.try(&.content)
       if @level < MIN_LEVEL || @level > MAX_LEVEL
         raise ArgumentError.new("invalid zstd compression level #{@level}")
+      end
+      if @workers < 1
+        raise ArgumentError.new("invalid worker count #{@workers}: must be >= 1")
       end
       if window_size && window_log
         raise ArgumentError.new("window_size and window_log are mutually exclusive")
@@ -513,6 +702,11 @@ module Zstd
       @ml_scratch = SeqScratch.new
       @io_scratch = Bytes.empty
       @io_input_scratch = Bytes.empty
+      @parallel_active = false
+      @parallel_first_batch = true
+      @parallel_pool = nil
+      @frame_emitted_input = 0_u64
+      @standalone_blocks = false
       reset_frame_history
       @repeat_offsets = initial_repeats
       @sequence_tables = SequencesState.new
@@ -530,7 +724,10 @@ module Zstd
     # materializing the configured dictionary tail (if any) at absolute
     # positions 0...seed.size. Existing ring/prev allocations are reused.
     private def reset_frame_history : Nil
-      seed = @dictionary_seed
+      reset_history_to(@dictionary_seed)
+    end
+
+    private def reset_history_to(seed : Bytes) : Nil
       @abs_end = seed.size
       @history_size = seed.size
       @inserted_pos = 0
@@ -542,6 +739,23 @@ module Zstd
           @data_mask = cap - 1
         end
         ring_write_bytes(0, seed)
+      end
+      nil
+    end
+
+    private def reset_parallel_state : Nil
+      stop_parallel_pool
+      @parallel_active = false
+      @parallel_first_batch = true
+      @frame_emitted_input = 0_u64
+      @standalone_blocks = false
+      nil
+    end
+
+    private def stop_parallel_pool : Nil
+      if pool = @parallel_pool
+        pool.stop
+        @parallel_pool = nil
       end
       nil
     end
@@ -702,6 +916,12 @@ module Zstd
       @pending_input.object_id
     end
 
+    # Object identity of the lazy parallel worker pool, or `0_u64` when
+    # no pool is live (single-threaded path, finished, or reset).
+    protected def parallel_pool_object_id : UInt64
+      @parallel_pool.try(&.object_id) || 0_u64
+    end
+
     # Capacities of the reusable per-symbol sequence scratch buffers
     # (exposed to specs to pin allocation-free reuse across blocks).
     protected def sequence_scratch_capacities : {Int32, Int32, Int32, Int32}
@@ -732,6 +952,7 @@ module Zstd
       @pending_input.clear
       @pending_output.clear
       @pending_output_pos = 0
+      reset_parallel_state
       reset_frame_history
       @repeat_offsets = initial_repeats
       @sequence_tables = SequencesState.new
@@ -802,17 +1023,21 @@ module Zstd
       end
 
       consumed = 0
-      while consumed < input.size
-        space = effective_block_size - @pending_input.size
-        take = Math.min(space, input.size - consumed)
-        chunk = input[consumed, take]
-        absorb(chunk)
-        consumed += take
-        break if @pending_input.size < effective_block_size
+      if @workers > 1
+        consumed, written = feed_parallel_loop(input, output, written)
+      else
+        while consumed < input.size
+          space = effective_block_size - @pending_input.size
+          take = Math.min(space, input.size - consumed)
+          chunk = input[consumed, take]
+          absorb(chunk)
+          consumed += take
+          break if @pending_input.size < effective_block_size
 
-        encode_pending_block(last: false)
-        written = drain_into(output, written)
-        break if pending_output_size > 0
+          encode_pending_block(last: false)
+          written = drain_into(output, written)
+          break if pending_output_size > 0
+        end
       end
 
       if pending_output_size > 0
@@ -820,6 +1045,34 @@ module Zstd
       else
         result(Status::NeedMoreInput, consumed, written)
       end
+    end
+
+    private def feed_parallel_loop(input : Bytes, output : Bytes,
+                                   written : Int32) : {Int32, Int32}
+      consumed = 0
+      while consumed < input.size
+        target_bytes = parallel_target_blocks * effective_block_size
+        space = target_bytes - @pending_input.size
+        if space <= 0
+          @parallel_active = true
+          @parallel_first_batch = false
+          emit_parallel_pending(last: false)
+          written = drain_into(output, written)
+          break if pending_output_size > 0
+          next
+        end
+        take = Math.min(space, input.size - consumed)
+        absorb(input[consumed, take])
+        consumed += take
+        if @pending_input.size >= target_bytes
+          @parallel_active = true
+          @parallel_first_batch = false
+          emit_parallel_pending(last: false)
+          written = drain_into(output, written)
+          break if pending_output_size > 0
+        end
+      end
+      {consumed, written}
     end
 
     # `String` convenience overload of `feed`.
@@ -911,7 +1164,15 @@ module Zstd
       return result(Status::NeedMoreOutput, 0, written) if pending_output_size > 0
 
       if @pending_input.size > 0
-        encode_pending_block(last: false)
+        if @workers > 1 && parallel_pending_ready?
+          @parallel_active = true
+          @parallel_first_batch = false
+          emit_parallel_pending(last: false)
+        elsif @workers > 1
+          emit_stateful_pending(last: false)
+        else
+          encode_pending_block(last: false)
+        end
         written = drain_into(output, written)
       end
 
@@ -979,8 +1240,19 @@ module Zstd
       return result(Status::NeedMoreOutput, 0, written) if pending_output_size > 0
 
       unless @frame_tail_emitted
-        encode_pending_block(last: true)
+        if @workers > 1
+          if parallel_pending_ready?
+            @parallel_active = true
+            @parallel_first_batch = false
+            emit_parallel_pending(last: true)
+          else
+            emit_stateful_pending(last: true)
+          end
+        else
+          encode_pending_block(last: true)
+        end
         @frame_tail_emitted = true
+        stop_parallel_pool
       end
       written = drain_into(output, written)
 
@@ -1065,7 +1337,15 @@ module Zstd
 
       written = drain_into(output, 0)
       if pending_output_size == 0 && @pending_input.size > 0
-        encode_pending_block(last: false)
+        if @workers > 1 && parallel_pending_ready?
+          @parallel_active = true
+          @parallel_first_batch = false
+          emit_parallel_pending(last: false)
+        elsif @workers > 1
+          emit_stateful_pending(last: false)
+        else
+          encode_pending_block(last: false)
+        end
         written = drain_into(output, written)
       end
 
@@ -1193,6 +1473,7 @@ module Zstd
       @pending_input.clear
       @pending_output.clear
       @pending_output_pos = 0
+      reset_parallel_state
       @history_size = 0
       @abs_end = 0
       @inserted_pos = 0
@@ -1270,8 +1551,131 @@ module Zstd
       if last && @checksum
         Zstd.write_u32_le(@pending_output, (@xxh.digest & 0xFFFF_FFFF_u64).to_u32)
       end
+      @frame_emitted_input += chunk.size.to_u64
       @pending_input.clear
       nil
+    end
+
+    private def parallel_min_blocks : Int32
+      block = effective_block_size
+      return 2 if block <= 0
+      blocks = (PARALLEL_MIN_SIZE + block - 1) // block
+      blocks < 2 ? 2 : blocks
+    end
+
+    private def parallel_threshold_bytes : Int32
+      parallel_min_blocks * effective_block_size
+    end
+
+    private def parallel_pending_ready? : Bool
+      @parallel_active || @pending_input.size >= parallel_threshold_bytes
+    end
+
+    private def parallel_batch_blocks : Int32
+      min = parallel_min_blocks
+      @workers > min ? @workers : min
+    end
+
+    private def parallel_target_blocks : Int32
+      @parallel_active && !@parallel_first_batch ? parallel_batch_blocks : parallel_min_blocks
+    end
+
+    private def ensure_parallel_pool : ParallelWorkerPool
+      pool = @parallel_pool
+      if pool.nil?
+        pool = ParallelWorkerPool.new(@level, @window_size, @workers)
+        @parallel_pool = pool
+      end
+      pool
+    end
+
+    private def emit_stateful_pending(last : Bool) : Nil
+      emit_frame_header
+      total = @pending_input.size
+      block = effective_block_size
+      if total == 0
+        write_block(Bytes.empty, last)
+      else
+        data = @pending_input.to_slice
+        offset = 0
+        while offset < total
+          len = Math.min(block, total - offset)
+          full_block = len == block
+          block_last = last && offset + len >= total && !full_block
+          write_block(data[offset, len], block_last)
+          offset += len
+        end
+        if last && total % block == 0
+          write_block(Bytes.empty, true)
+        end
+      end
+      if last && @checksum
+        Zstd.write_u32_le(@pending_output, (@xxh.digest & 0xFFFF_FFFF_u64).to_u32)
+      end
+      @frame_emitted_input += total.to_u64
+      @pending_input.clear
+      nil
+    end
+
+    private def emit_parallel_pending(last : Bool) : Nil
+      total = @pending_input.size
+      if total == 0
+        emit_frame_header
+        write_block(Bytes.empty, last)
+        if last && @checksum
+          Zstd.write_u32_le(@pending_output, (@xxh.digest & 0xFFFF_FFFF_u64).to_u32)
+        end
+        return
+      end
+      data = @pending_input.to_slice
+      block = effective_block_size
+      block_count = (total + block - 1) // block
+      ranges = self.class.parallel_chunk_ranges_for_blocks(block_count, @workers)
+      chunks = Array(ParallelChunk).new(ranges.size)
+      ranges.each_with_index do |(start_block, count), idx|
+        start_byte = start_block * block
+        end_byte = Math.min(total, (start_block + count) * block)
+        chunk_data = data[start_byte, end_byte - start_byte]
+        seed = idx == 0 && @frame_emitted_input == 0_u64 && !@dictionary_seed.empty? ? @dictionary_seed : nil
+        chunk_last = last && idx == ranges.size - 1
+        chunks << ParallelChunk.new(idx, chunk_data, chunk_last, seed)
+      end
+      outputs = ensure_parallel_pool.run(chunks)
+      emit_frame_header
+      outputs.each { |payload| @pending_output.write(payload) unless payload.empty? }
+      if last && @checksum
+        Zstd.write_u32_le(@pending_output, (@xxh.digest & 0xFFFF_FFFF_u64).to_u32)
+      end
+      @frame_emitted_input += total.to_u64
+      @abs_end += total
+      update_history_size
+      @pending_input.clear
+      nil
+    end
+
+    protected def encode_parallel_chunk(data : Bytes, final_block : Bool,
+                                        dictionary_seed : Bytes?) : Bytes
+      reset_history_to(dictionary_seed || Bytes.empty)
+      @repeat_offsets = {1, 4, 8}
+      @sequence_tables = SequencesState.new
+      @pending_output.clear
+      @pending_output_pos = 0
+      @standalone_blocks = true
+      if data.empty?
+        write_block_header(@pending_output, final_block, BlockType::RAW, 0) if final_block
+      else
+        offset = 0
+        block = effective_block_size
+        while offset < data.size
+          len = Math.min(block, data.size - offset)
+          block_last = final_block && offset + len >= data.size
+          write_block(data[offset, len], block_last)
+          offset += len
+        end
+      end
+      @pending_output.to_slice.dup
+    ensure
+      @standalone_blocks = false
     end
 
     private def write_block(chunk : Bytes, last : Bool) : Nil
@@ -1298,9 +1702,13 @@ module Zstd
         write_block_header(@pending_output, last, BlockType::COMPRESSED, compressed.size)
         @pending_output.write(compressed)
         # Only an emitted compressed block advances the decoder's
-        # repeat state; commit the tentative state only now.
-        @repeat_offsets = suffix_repeats
-        @sequence_tables = suffix_tables
+        # repeat state; commit the tentative state only now. Standalone
+        # parallel blocks carry raw offsets and fresh tables, so their
+        # state never carries across blocks/chunks.
+        unless @standalone_blocks
+          @repeat_offsets = suffix_repeats
+          @sequence_tables = suffix_tables
+        end
       else
         write_block_header(@pending_output, last, BlockType::RAW, chunk.size)
         @pending_output.write(chunk)
@@ -1504,11 +1912,12 @@ module Zstd
     # never sees these sequences, so its repeat state must not move.
     private def encode_compressed_block(chunk : Bytes, chunk_start : Int32,
                                         chunk_end : Int32) : {Bytes?, {Int32, Int32, Int32}, SequencesState}
+      tables = @standalone_blocks ? SequencesState.new : @sequence_tables
       if incompressible_block?(chunk) && !history_match_probe?(chunk_start, chunk_end)
         # Skip the chain scan for incompressible blocks, but still insert
         # their positions so a later block can match against them.
         catch_up_insertion(chunk_end)
-        return {nil, @repeat_offsets, @sequence_tables}
+        return {nil, @repeat_offsets, tables}
       end
       @literal_io.clear
       @sequences.clear
@@ -1534,10 +1943,10 @@ module Zstd
           pos += 1
         end
       end
-      return {nil, @repeat_offsets, @sequence_tables} if @sequences.empty?
+      return {nil, @repeat_offsets, tables} if @sequences.empty?
 
       write_ring_slice(@literal_io, anchor, chunk_end - anchor) if anchor < chunk_end
-      build_compressed_block(@literal_io.to_slice, @sequences, @sequence_tables, chunk.size)
+      build_compressed_block(@literal_io.to_slice, @sequences, tables, chunk.size)
     end
 
     private def write_ring_slice(io : IO, abs_pos : Int32, count : Int32) : Nil
@@ -1861,8 +2270,13 @@ module Zstd
         ll_len = seq.literals_length
         ll_code, ll_bits, ll_extra = ll_code_for(ll_len)
         ml_code, ml_bits, ml_extra = ml_code_for(seq.match_length)
-        offset_value = offset_value_for(seq.offset, ll_len, r1, r2, r3)
-        r1, r2, r3 = updated_repeats(offset_value, ll_len, r1, r2, r3)
+        offset_value = if @standalone_blocks
+                         seq.offset + 3
+                       else
+                         resolved = offset_value_for(seq.offset, ll_len, r1, r2, r3)
+                         r1, r2, r3 = updated_repeats(resolved, ll_len, r1, r2, r3)
+                         resolved
+                       end
         of_code, of_bits, of_extra = of_code_for(offset_value)
         extras_bits += ll_bits + ml_bits + of_bits
         ll_codes_ptr[i] = ll_code
@@ -1905,7 +2319,11 @@ module Zstd
       new_tables = tables.with_tables(ll_plan.table, of_plan.table, ml_plan.table)
       # A view into the reused @block_build_io; write_block copies it
       # into pending output before the next block build clears the IO.
-      {io.to_slice, {r1, r2, r3}, new_tables}
+      if @standalone_blocks
+        {io.to_slice, @repeat_offsets, SequencesState.new}
+      else
+        {io.to_slice, {r1, r2, r3}, new_tables}
+      end
     end
 
     # Reverse pass emitting per-sequence extra bits and FSE state update
