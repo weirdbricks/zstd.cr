@@ -13,6 +13,8 @@ human-readable record and is not read by the workflow.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
 ### Added
 
 - Multithreaded streaming compression (issue #107):
@@ -24,9 +26,11 @@ human-readable record and is not read by the workflow.
   effective_block_size)` blocks for smaller configured windows) is
   buffered. `workers: 1` and sub-threshold inputs keep the existing
   stateful single-thread path with byte-identical output; parallel
-  batches are deterministic block-aligned chunks in input order (first
-  batch the threshold count, later batches `max(workers, threshold
-  blocks)` blocks, bounding buffered input/output to O(workers) blocks)
+  batches are independent one-block jobs in input order (chunks never
+  span blocks, so for any `workers >= 2` output is independent of
+  worker count and feed chunking; first batch the threshold count,
+  later batches `max(workers, threshold blocks)` blocks, bounding
+  buffered input/output to O(workers) blocks)
   encoded as standalone blocks under one standard stock zstd frame
   decodable by `Zstd.decompress`, `StreamingDecoder`, and the `zstd`
   CLI. Existing streaming status/backpressure/open-frame/rsync and
@@ -38,6 +42,19 @@ human-readable record and is not read by the workflow.
   option, threshold, pool, memory bounds, caveats, and dictionary
   seeding in README (`Multithreaded compression`, `Streaming`, and
   `Dictionaries`) and `AGENTS.md`.
+
+### Consumer pin (openrsync and other shard consumers)
+
+Pin the released tag in the consumer's `shard.yml`:
+
+```yaml
+dependencies:
+  zstd:
+    github: weirdbricks/zstd.cr
+    tag: v0.3.0
+```
+
+(or `version: ~> 0.3.0`; then `shards install`).
 
 ## [0.2.3] - 2026-12-29
 
@@ -541,6 +558,7 @@ dependencies:
 
 (or `version: ~> 0.1.0`; then `shards install`).
 
+[0.3.0]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.3.0
 [0.2.3]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.2.3
 [0.2.2]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.2.2
 [0.2.1]: https://github.com/weirdbricks/zstd.cr/releases/tag/v0.2.1

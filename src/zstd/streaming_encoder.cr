@@ -484,25 +484,9 @@ module Zstd
       end
     end
 
-    private class ParallelSpinLock
-      def initialize
-        @locked = Atomic(Int32).new(0)
-      end
-
-      def synchronize(&)
-        while @locked.swap(1) != 0
-          Thread.yield
-        end
-        begin
-          yield
-        ensure
-          @locked.set(0)
-        end
-      end
-    end
-
     private class ParallelWorkerPool
-      @lock = ParallelSpinLock.new
+      @lock = Thread::Mutex.new
+      @condition = Thread::ConditionVariable.new
       @jobs = Array(ParallelChunk).new
       @results = Array(Bytes?).new(0, nil)
       @errors = Array(Exception?).new(0, nil)
@@ -526,10 +510,14 @@ module Zstd
           job : ParallelChunk? = nil
           stop = false
           @lock.synchronize do
-            stop = @shutdown
+            while @next_job >= @jobs.size && !@shutdown
+              @condition.wait(@lock)
+            end
             if @next_job < @jobs.size
               job = @jobs[@next_job]
               @next_job += 1
+            else
+              stop = @shutdown
             end
           end
           if current = job
@@ -545,33 +533,28 @@ module Zstd
               @results[current.index] = result
               @errors[current.index] = error
               @completed += 1
+              @condition.broadcast
             end
           elsif stop
             break
-          else
-            Thread.sleep(0.0002.seconds)
           end
         end
       end
 
       def run(chunks : Array(ParallelChunk)) : Array(Bytes)
         return [] of Bytes if chunks.empty?
+        outputs = Array(Bytes).new(chunks.size)
+        first_error : Exception? = nil
         @lock.synchronize do
           @jobs = chunks
           @results = Array(Bytes?).new(chunks.size, nil)
           @errors = Array(Exception?).new(chunks.size, nil)
           @next_job = 0
           @completed = 0
-        end
-        loop do
-          done = false
-          @lock.synchronize { done = @completed >= chunks.size }
-          break if done
-          Thread.sleep(0.0001.seconds)
-        end
-        outputs = Array(Bytes).new(chunks.size)
-        first_error : Exception? = nil
-        @lock.synchronize do
+          @condition.broadcast
+          while @completed < chunks.size
+            @condition.wait(@lock)
+          end
           chunks.size.times do |i|
             if ex = @errors[i]
               first_error ||= ex
@@ -579,42 +562,30 @@ module Zstd
               outputs << (@results[i] || Bytes.empty)
             end
           end
+          @jobs = Array(ParallelChunk).new
         end
         raise first_error if first_error
         outputs
       end
 
       def stop : Nil
-        @lock.synchronize { @shutdown = true }
+        @lock.synchronize do
+          @shutdown = true
+          @condition.broadcast
+        end
         @threads.each(&.join)
         @threads.clear
       end
     end
 
     # Deterministic partition of *block_count* whole/partial blocks
-    # across worker jobs. Up to two blocks use `min(workers,
-    # block_count)` one-block chunks; larger batches keep one job in
-    # reserve so at least one chunk spans blocks, making chunk
-    # boundaries depend on the worker count while staying within
-    # `workers` blocks per batch.
-    protected def self.parallel_chunk_ranges_for_blocks(block_count : Int32,
-                                                        workers : Int32) : Array(Tuple(Int32, Int32))
+    # into one-block worker jobs in input order. Every parallel chunk
+    # is exactly one block, so parallel output is independent of the
+    # worker count (and feed chunking) for any `workers >= 2`.
+    protected def self.parallel_chunk_ranges_for_blocks(block_count : Int32) : Array(Tuple(Int32, Int32))
       return [] of Tuple(Int32, Int32) if block_count <= 0
-      jobs = if workers <= 2 || block_count <= 2
-               Math.min(workers, block_count)
-             else
-               Math.min(workers - 1, block_count)
-             end
-      jobs = 1 if jobs < 1
-      base = block_count // jobs
-      remainder = block_count % jobs
-      ranges = [] of Tuple(Int32, Int32)
-      block = 0
-      jobs.times do |idx|
-        count = base + (idx < remainder ? 1 : 0)
-        ranges << {block, count}
-        block += count
-      end
+      ranges = Array(Tuple(Int32, Int32)).new(block_count)
+      block_count.times { |idx| ranges << {idx, 1} }
       ranges
     end
 
@@ -649,11 +620,14 @@ module Zstd
     # byte-identical. With `workers > 1`, once at least two whole
     # blocks (`PARALLEL_MIN_SIZE`, 262,144 bytes at the default block
     # size) are buffered, blocks are compressed across a reusable pool
-    # of Crystal `Thread` workers using deterministic block-aligned
-    # chunks in input order; batched blocks are a bounded multiple of
-    # `workers` blocks. A dictionary seeds only the first chunk when it
-    # starts the frame (the same policy as one-shot parallel mode).
-    # `workers < 1` raises `ArgumentError`.
+    # of Crystal `Thread` workers as independent one-block jobs in input
+    # order; batched blocks are a bounded multiple of `workers` blocks.
+    # Output is therefore independent of the worker count (and feed
+    # chunking) for any `workers >= 2`, depending only on the data,
+    # flush points, level, window, dictionary, and checksum. A
+    # dictionary seeds only the first chunk when it starts the frame
+    # (the same policy as one-shot parallel mode). `workers < 1` raises
+    # `ArgumentError`.
     def initialize(@level : Int32 = DEFAULT_LEVEL, @checksum : Bool = true,
                    window_size : UInt64? = nil, window_log : Int32? = nil,
                    dictionary : Bytes? = nil,
@@ -1630,7 +1604,7 @@ module Zstd
       data = @pending_input.to_slice
       block = effective_block_size
       block_count = (total + block - 1) // block
-      ranges = self.class.parallel_chunk_ranges_for_blocks(block_count, @workers)
+      ranges = self.class.parallel_chunk_ranges_for_blocks(block_count)
       chunks = Array(ParallelChunk).new(ranges.size)
       ranges.each_with_index do |(start_block, count), idx|
         start_byte = start_block * block
@@ -1647,6 +1621,13 @@ module Zstd
         Zstd.write_u32_le(@pending_output, (@xxh.digest & 0xFFFF_FFFF_u64).to_u32)
       end
       @frame_emitted_input += total.to_u64
+      # After the first parallel batch the outer encoder's ring/history
+      # is unused (every later emission is a standalone parallel batch),
+      # so this is only a clamp that keeps @abs_end clear of Int32
+      # overflow while preserving the window-capped history count.
+      if @abs_end > POSITION_REBASE_THRESHOLD - total
+        @abs_end = @history_size
+      end
       @abs_end += total
       update_history_size
       @pending_input.clear

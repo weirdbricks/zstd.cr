@@ -222,6 +222,10 @@ class StreamingMultithreadingPoolProbe < Zstd::StreamingEncoder
   def pool_id : UInt64
     parallel_pool_object_id
   end
+
+  def self.parallel_ranges(block_count : Int32) : Array(Tuple(Int32, Int32))
+    parallel_chunk_ranges_for_blocks(block_count)
+  end
 end
 
 describe "zstd streaming encoder multithreading" do
@@ -242,6 +246,31 @@ describe "zstd streaming encoder multithreading" do
       data, 70_000, 8192)
     assert_equal default, single, "workers: 1 matches default output"
     assert_equal data, Zstd.decompress(single), "single-threaded roundtrip"
+  end
+
+  it "partitions blocks into independent one-block chunks" do
+    assert_equal [] of Tuple(Int32, Int32),
+      StreamingMultithreadingPoolProbe.parallel_ranges(0)
+    assert_equal [{0, 1}], StreamingMultithreadingPoolProbe.parallel_ranges(1)
+    assert_equal [{0, 1}, {1, 1}, {2, 1}, {3, 1}],
+      StreamingMultithreadingPoolProbe.parallel_ranges(4)
+    assert_equal [{0, 1}, {1, 1}, {2, 1}, {3, 1}, {4, 1}],
+      StreamingMultithreadingPoolProbe.parallel_ranges(5)
+  end
+
+  it "roundtrips block-aligned parallel finish with a full-size last block" do
+    block = Zstd::MAX_BLOCK_SIZE
+    data = smt_fixture("random", 3 * block)
+    frame = smt_stream_encode(
+      Zstd::StreamingEncoder.new(level: 1, checksum: true, workers: 2),
+      data, block * 3, 4096)
+    assert_equal data, Zstd.decompress(frame), "decompress block-aligned finish"
+    assert_equal data, smt_decode_complete(frame, 3001, 2048),
+      "streaming decode block-aligned finish"
+    blocks = smt_frame_blocks(frame)
+    assert_equal 1, blocks.count { |b| b[0] }, "exactly one last block"
+    assert_equal({true, 0_u8, block}, blocks.last,
+      "full-size raw final block is marked last")
   end
 
   it "keeps sub-threshold inputs byte-identical to workers: 1" do
@@ -338,7 +367,7 @@ describe "zstd streaming encoder multithreading" do
     assert_equal data, Zstd.decompress(plain), "checksum-disabled parallel roundtrip"
   end
 
-  it "is deterministic per worker count and differs by worker count" do
+  it "is deterministic and worker-count invariant for workers >= 2" do
     data = smt_fixture("text-like", 700_000)
     outputs = [1, 2, 4, 8].map do |workers|
       smt_stream_encode(
@@ -353,8 +382,23 @@ describe "zstd streaming encoder multithreading" do
       assert_equal output, again, "workers=#{workers} deterministic"
     end
     assert outputs[0] != outputs[1], "workers 2 output differs from workers 1"
-    assert outputs[1] != outputs[2], "workers 4 output differs from workers 2"
-    assert outputs[2] != outputs[3], "workers 8 output differs from workers 4"
+    assert_equal outputs[1], outputs[2], "workers 4 matches workers 2"
+    assert_equal outputs[1], outputs[3], "workers 8 matches workers 2"
+    [17_000, 100_000, 200_000].each do |chunk|
+      invariant = smt_stream_encode(
+        Zstd::StreamingEncoder.new(level: 3, checksum: true, workers: 4),
+        data, chunk, 8192)
+      assert_equal outputs[2], invariant, "workers=4 output is feed-chunking invariant"
+    end
+    small_window_data = smt_fixture("text-like", 600_000)
+    small_outputs = [2, 4].map do |workers|
+      smt_stream_encode(
+        Zstd::StreamingEncoder.new(level: 3, checksum: true,
+          window_size: 65_536_u64, workers: workers),
+        small_window_data, 50_000, 4096)
+    end
+    assert_equal small_outputs[0], small_outputs[1],
+      "small-window parallel output is worker-count invariant"
   end
 
   it "produces identical output at tiny and large output caps" do

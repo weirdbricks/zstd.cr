@@ -156,7 +156,10 @@ The streaming encoder uses a reusable, lazily created worker pool that
 persists across `feed` calls within a frame and is stopped on
 `finish`/`close`/`abandon`/`reset` (no thread is spawned per tiny
 `feed`). Once at least the threshold block count is buffered, blocks
-are compressed as deterministic block-aligned chunks in input order.
+are compressed as independent one-block jobs in input order (chunks
+never span blocks), so for any `workers >= 2` output is independent of
+both worker count and `feed` chunking — it depends only on the data,
+flush points, level, window, dictionary, and checksum.
 The first parallel batch is the threshold block count; subsequent
 batches hold `max(workers, threshold blocks)` blocks (at the default
 window, `workers` blocks), so buffered input/output and in-flight work
@@ -168,10 +171,11 @@ repeat-offset codes across chunk boundaries). The output is one standard
 stock zstd frame (unknown content size, non-single-segment, configured
 window descriptor, optional checksum over the whole input), decodable
 by `Zstd.decompress`, `StreamingDecoder`, and the stock `zstd` CLI.
-Output is deterministic for fixed `workers` and input chunking, differs
-by worker count (and from single-threaded output) in chunk boundaries
-and block encodings, and has somewhat different ratio — the same
-fresh-history caveat as one-shot parallel mode.
+Output is deterministic and identical for all `workers >= 2` (worker
+count is purely a throughput knob); it differs from single-threaded
+output in chunk boundaries and block encodings, and has somewhat
+different ratio — the same fresh-history caveat as one-shot parallel
+mode.
 
 A raw or formatted dictionary still seeds normal pre-parallel blocks,
 and seeds the first parallel chunk only when that chunk starts at frame

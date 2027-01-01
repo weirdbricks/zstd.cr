@@ -230,8 +230,10 @@ Hard constraints:
   Once the threshold block count is buffered, blocks are compressed
   across a reusable lazily created `ParallelWorkerPool` of Crystal
   `Thread`s persisted across `feed` calls within a frame and stopped on
-  `finish`/`close`/`abandon`/`reset` (no thread per tiny feed) in
-  deterministic block-aligned chunks in input order. First parallel
+  `finish`/`close`/`abandon`/`reset` (no thread per tiny feed) as
+  independent one-block jobs in input order (chunks never span blocks,
+  so for any `workers >= 2` output is independent of worker count and
+  feed chunking). First parallel
   batch is the threshold block count; later batches hold
   `max(workers, threshold blocks)` blocks (default window: `workers`),
   bounding buffered input/output and in-flight work to O(workers)
@@ -241,10 +243,11 @@ Hard constraints:
   codes across chunk boundaries. Output is one standard stock frame
   (unknown content size, non-single-segment, configured window
   descriptor, optional checksum over all input), decodable by
-  `Zstd.decompress`/`StreamingDecoder`/CLI; deterministic for fixed
-  workers and input chunking, differs by worker count and from
-  single-threaded output in chunk boundaries/encodings with somewhat
-  different ratio (same caveat as one-shot parallel mode). The
+  `Zstd.decompress`/`StreamingDecoder`/CLI; deterministic and identical
+  for all `workers >= 2` (worker count is only a throughput knob),
+  differing from single-threaded output in chunk boundaries/encodings
+  with somewhat different ratio (same caveat as one-shot parallel
+  mode). The
   streaming contract is preserved (`feed`/`flush`/`finish`/`close`/
   `abandon` status semantics, capped backpressure, resume
   cursor/prefix behavior, open frames via `flush`/`close`, rsync
